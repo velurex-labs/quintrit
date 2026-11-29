@@ -60,11 +60,16 @@ converts them into packed matrices.
 
 ```python
 model = quintrit.Model.load("model.gguf")                # threads and kernel are chosen automatically
-print(model.generate("<|user|>\nWhat is ternary computing?\n<|assistant|>\n", max_tokens=48))
+prompt = model.format_chat([{"role": "user", "content": "What is ternary computing?"}])
+print(model.generate(prompt, max_tokens=48))
 
-for piece in model.stream("<|user|>\nHello\n<|assistant|>\n", max_tokens=48, temperature=0.8, top_k=40, seed=1):
+for piece in model.stream(prompt, max_tokens=48, temperature=0.8, top_k=40, seed=1):
     print(piece, end="", flush=True)
 ```
+
+Every model family has its own chat format, which `format_chat` applies; `model.chat(messages)` does both steps at
+once. A generation ends at the end-of-sequence token of the model, except in the `llama` format, which goes on to the
+next turn: pass `stop="###"` there.
 
 `model.tokenizer` encodes and decodes text. Loading prints nothing; pass `verbose=True` to `Model.load` to see the
 progress. Errors are exceptions: `quintrit.QuintritError` and its subclasses (a malformed GGUF file, an unsupported

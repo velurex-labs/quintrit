@@ -15,7 +15,11 @@
 
 mod q2;
 mod nemotron;
+mod prefill;
+mod prefill_q2;
 mod qwen35;
+
+pub use prefill::PREFILL_CHUNK;
 
 use crate::config::{ActivationType, ModelConfig, Numerics, RopeConfig, RopeMode};
 use crate::ops::{f16_to_f32, rope_cache};
@@ -96,6 +100,11 @@ pub struct GpuModel {
     cos_sin: DeviceBuffer<f32>,
     gemv: Gemv,
     layer: LayerKernels,
+    /// The projection and the layer kernels of the batched prompt pass (see `gpu/prefill.rs`).
+    prefill: quintrit_cuda::Prefill,
+    prefill_layer: quintrit_cuda::PrefillLayer,
+    prefill_q2: quintrit_cuda::PrefillQ2,
+    prefill_hybrid: quintrit_cuda::PrefillHybrid,
     device: Device,
     cfg: ModelConfig,
     rope_dims: usize,
@@ -113,6 +122,11 @@ pub struct GpuSession {
     k_cache: Vec<DeviceBuffer<u16>>,
     v_cache: Vec<DeviceBuffer<u16>>,
     buf: Buffers,
+    /// The buffers of a chunk of the batched prompt pass, allocated on first use.
+    batch: Option<prefill::BatchBuffers>,
+    batch_q2: Option<prefill_q2::Q2BatchBuffers>,
+    batch_hy: Option<qwen35::batch::HybridBatchBuffers>,
+    batch_nm: Option<nemotron::batch::NemotronBatchBuffers>,
     q2: Option<q2::Q2Buffers>,
     hy: Option<qwen35::HybridBuffers>,
     nm: Option<nemotron::NemotronBuffers>,
@@ -292,6 +306,10 @@ impl GpuModel {
             cos_sin,
             gemv,
             layer,
+            prefill: quintrit_cuda::Prefill::new(&device).map_err(err)?,
+            prefill_layer: quintrit_cuda::PrefillLayer::new(&device).map_err(err)?,
+            prefill_q2: quintrit_cuda::PrefillQ2::new(&device).map_err(err)?,
+            prefill_hybrid: quintrit_cuda::PrefillHybrid::new(&device).map_err(err)?,
             device,
             cfg: config.clone(),
             rope_dims,
@@ -387,6 +405,10 @@ impl GpuModel {
             k_cache,
             v_cache,
             buf,
+            batch: None,
+            batch_q2: None,
+            batch_hy: None,
+            batch_nm: None,
             q2,
             hy,
             nm,
@@ -615,14 +637,7 @@ impl GpuSession {
         self.emb_pin.copy_to_device_async(&self.buf.h, hidden, &self.stream).map_err(err)?;
         self.pos_pin.copy_to_device_async(&self.buf.pos, 1, &self.stream).map_err(err)?;
         if self.model.use_graph {
-            if self.graph_slot(head).is_none() {
-                self.stream.begin_capture().map_err(err)?;
-                let recorded = self.enqueue_any(head);
-                let captured: Result<Graph, _> = self.stream.end_capture();
-                recorded.map_err(err)?;
-                let exec = captured.map_err(err)?.instantiate().map_err(err)?;
-                *self.graph_slot(head) = Some(exec);
-            }
+            self.create_graph(head).map_err(err)?;
             let graph = if head { &self.graph } else { &self.graph_prefill };
             graph.as_ref().expect("graph was just created").launch(&self.stream).map_err(err)?;
         } else {
@@ -635,6 +650,19 @@ impl GpuSession {
             logits.copy_from_slice(&self.logits_pin.as_slice()[..vocab]);
         } else {
             self.stream.synchronize().map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Creates the CUDA graph of a token with (`head`) or without the vocabulary projection if it does not exist yet. The launches are recorded, not run.
+    fn create_graph(&mut self, head: bool) -> quintrit_cuda::Result<()> {
+        if self.graph_slot(head).is_none() {
+            self.stream.begin_capture()?;
+            let recorded = self.enqueue_any(head);
+            let captured: Result<Graph, _> = self.stream.end_capture();
+            recorded?;
+            let exec = captured?.instantiate()?;
+            *self.graph_slot(head) = Some(exec);
         }
         Ok(())
     }
@@ -703,6 +731,26 @@ impl GpuDecoder {
     /// See [`GpuSession::prefill_f32`].
     pub fn prefill_f32(&mut self, embedding: &[f32], pos: usize) -> Result<(), String> {
         self.session.prefill_f32(embedding, pos)
+    }
+
+    /// See [`GpuSession::batched_prefill_supported`].
+    pub fn batched_prefill_supported(&self) -> bool {
+        self.session.batched_prefill_supported()
+    }
+
+    /// See [`GpuSession::prefill_piece_tokens`].
+    pub fn prefill_piece_tokens(&self) -> Option<usize> {
+        self.session.prefill_piece_tokens()
+    }
+
+    /// See [`GpuSession::prefill_chunk`].
+    pub fn prefill_chunk(&mut self, embeddings: &[u16], pos0: usize) -> Result<(), String> {
+        self.session.prefill_chunk(embeddings, pos0)
+    }
+
+    /// See [`GpuSession::prefill_chunk_f32`].
+    pub fn prefill_chunk_f32(&mut self, embeddings: &[f32], pos0: usize) -> Result<(), String> {
+        self.session.prefill_chunk_f32(embeddings, pos0)
     }
 
     /// See [`GpuSession::time_token`].

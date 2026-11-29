@@ -482,6 +482,27 @@ impl BlockScaledLayer {
         );
     }
 
+    /// The job of a batched projection of `tokens` inputs (`Q8_0` codes `qs`, block scales `d`) into `out`.
+    pub(crate) fn batch_job<'a>(
+        &'a self,
+        qs: &'a [i8],
+        d: &'a [f32],
+        tokens: usize,
+        out: &'a mut [f32],
+    ) -> quintrit_core::block_scaled::BlockScaledJob<'a> {
+        let (rows, cols) = (self.rows, self.cols);
+        quintrit_core::block_scaled::BlockScaledJob {
+            packed: &self.packed,
+            w_scales: &self.scales,
+            tokens,
+            acts: &qs[..tokens * cols],
+            a_scales: &d[..tokens * cols / 32],
+            rows,
+            cols,
+            out: &mut out[..tokens * rows],
+        }
+    }
+
     /// Writes the dequantized row `r` (`trit * scale`, as ggml's `dequantize_row_q2_0`) into `out` (`cols` values).
     pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
         use quintrit_core::pack::{BLOCK_BYTES_5, BYTE_TO_TRITS, QK_5};
@@ -649,6 +670,99 @@ impl LinearLayer {
             Self::BlockScaled(l) => l.set_num_threads(t),
         }
     }
+}
+
+// ============================================================================
+// Batched projections (prompt processing)
+// ============================================================================
+
+impl LinearLayer {
+    /// Whether the batched projections of the prompt pass run this layer.
+    pub(crate) fn supports_batch(&self) -> bool {
+        match self {
+            Self::Quintrit(_) | Self::QuintritAVX512(_) | Self::BlockScaled(_) => true,
+            #[cfg(feature = "bitnet-baseline")]
+            Self::BitnetMad(_) => false,
+        }
+    }
+
+    /// The tiled weights of a `I2_S` layer and its rows per tile, columns, rows and weight scale.
+    fn tiles(&self) -> (&[u8], usize, usize, usize, f32) {
+        match self {
+            Self::Quintrit(l) => (&l.transformed_weights, 32, l.rows, l.cols, l.weight_scale),
+            Self::QuintritAVX512(l) => {
+                let tile_rows = if cfg!(target_arch = "x86_64") { 64 } else { 32 };
+                (&l.transformed_weights, tile_rows, l.rows, l.cols, l.weight_scale)
+            }
+            _ => panic!("a projection with int8 activations needs the weights of a LUT layer"),
+        }
+    }
+}
+
+/// [`LinearLayer::forward`] of several layers that share their input, for `tokens` activation vectors at once:
+/// `outs[i][t * rows ..]` receives layer `i` applied to `acts[t * cols ..]` with the activation scale `act_scales[t]`,
+/// bit for bit the value of the single-vector kernels. The products of all layers form one parallel region.
+pub(crate) fn forward_batch_int8(
+    layers: &[&LinearLayer],
+    outs: &mut [&mut [f32]],
+    acts: &[i8],
+    act_scales: &[f32],
+    tokens: usize,
+    threads: usize,
+) {
+    use quintrit_core::batch::{gemv_batch_with, BatchJob, BatchKernel};
+    use rayon::prelude::*;
+    assert_eq!(layers.len(), outs.len(), "one output per layer");
+    assert_eq!(act_scales.len(), tokens, "one activation scale per token");
+    let kernel = BatchKernel::best().unwrap_or(BatchKernel::Portable);
+    let jobs = layers
+        .iter()
+        .zip(outs.iter_mut())
+        .map(|(layer, out)| {
+            let (weights, tile_rows, rows, cols, _) = layer.tiles();
+            BatchJob { weights, tile_rows, rows, cols, acts: &acts[..tokens * cols], out: &mut out[..tokens * rows] }
+        })
+        .collect();
+    gemv_batch_with(kernel, jobs, tokens, threads);
+    // The post-scaling of `forward_with_lut`, one factor per token and layer.
+    quintrit_core::threading::get_thread_pool(threads).install(|| {
+        for (layer, out) in layers.iter().zip(outs.iter_mut()) {
+            let (_, _, rows, _, weight_scale) = layer.tiles();
+            out[..tokens * rows].par_chunks_mut(rows).zip(act_scales).for_each(|(out, &act_scale)| {
+                if act_scale > 0.0 {
+                    let post_scale = weight_scale / act_scale;
+                    for v in out.iter_mut() {
+                        *v *= post_scale;
+                    }
+                } else {
+                    out.fill(0.0);
+                }
+            });
+        }
+    });
+}
+
+/// [`LinearLayer::forward_q8`] of several block-scaled layers that share their input, for `tokens` inputs at once:
+/// `qs[t * cols ..]` and `d[t * cols / 32 ..]` hold the `Q8_0` codes and block scales of token `t`, and
+/// `outs[i][t * rows ..]` receives layer `i`. The products of all layers form one parallel region.
+pub(crate) fn forward_batch_q8(
+    layers: &[&LinearLayer],
+    outs: &mut [&mut [f32]],
+    qs: &[i8],
+    d: &[f32],
+    tokens: usize,
+    threads: usize,
+) {
+    assert_eq!(layers.len(), outs.len(), "one output per layer");
+    let jobs = layers
+        .iter()
+        .zip(outs.iter_mut())
+        .map(|(layer, out)| {
+            let LinearLayer::BlockScaled(l) = layer else { panic!("forward_batch_q8 needs block-scaled layers") };
+            l.batch_job(qs, d, tokens, out)
+        })
+        .collect();
+    quintrit_core::block_scaled::gemv_block_scaled_batch(jobs, threads);
 }
 
 /// Concurrently evaluates two linear layers sharing the exact same input activations.

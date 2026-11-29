@@ -20,3 +20,7 @@ harness = false
 [[bench]]
 name = "table_build"
 harness = false
+
+[[bench]]
+name = "batch_ladder"
+harness = false

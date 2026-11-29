@@ -2,6 +2,8 @@
 //! gated full-attention layer, `Q2_0` / `F32` / `BF16` projections, and the Hadamard-folded weights of the Ternary Bonsai 2 models. Every kernel is bit-identical to
 //! the CPU runtime (`hybrid.rs`; `quintrit-cuda`, `kernels/hybrid.cu`, `kernels/q2.cu` and the F32 attention of `kernels/layer.cu`).
 
+pub(super) mod batch;
+
 use super::q2::q2_tensor;
 use super::{err, GpuModel, GpuSession};
 use crate::config::{ModelArchitecture, ModelConfig, Numerics, RopeMode};

@@ -3,7 +3,7 @@
 //! C library of the machine, so on Windows (another `expf`) they would differ and are skipped there.
 #![cfg(feature = "cuda")]
 
-use quintrit_cuda::{kernels, DeltaNetLayout, Device, Error, HybridKernels, Stream, ValueHeadPermutation};
+use quintrit_cuda::{kernels, DeltaNetLayout, Device, DeviceBuffer, Error, HybridKernels, PrefillHybrid, Stream, ValueHeadPermutation};
 use quintrit_runtime::hybrid::Hadamard;
 use quintrit_runtime::ops::{
     bf16_to_f32, f32_to_bf16, ggml_vec_dot_bf16, ggml_vec_dot_f32, log1p_f32, rms_norm, sigmoid_f32, silu, softplus_f32,
@@ -351,4 +351,159 @@ fn invalid_hybrid_launches_are_rejected() {
     let layout = DeltaNetLayout { k_heads: 2, v_heads: 3, head_dim: 64, kernel: 4 };
     let pos = g.device.alloc_zeroed::<i32>(1).unwrap();
     assert!(g.hy.recurrence(&g.stream, layout, &x, &x, &x, &x, &x, &pos).is_err(), "3 value heads are not a multiple of 2 key heads");
+}
+
+fn random_f32(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((x >> 33) % 2_000_001) as f32 / 1_000_000.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+/// The Gated DeltaNet layer of a batch against the single-token kernels, token by token over two chunks (the first from the start of the sequence, the second
+/// continuing from the state the first left): gates, convolution, L2 norm, recurrence and gated norm, with both states compared after each chunk.
+#[test]
+fn batched_gated_delta_net_equals_the_single_token_kernels() {
+    let Some(g) = gpu() else { return };
+    let batched = PrefillHybrid::new(&g.device).unwrap();
+    for (layout, seed) in [(DeltaNetLayout { k_heads: 2, v_heads: 4, head_dim: 32, kernel: 4 }, 3u64), (DeltaNetLayout { k_heads: 4, v_heads: 8, head_dim: 128, kernel: 3 }, 5)] {
+        let (ch, nv, hd) = (layout.channels(), layout.v_heads, layout.head_dim);
+        let value_dim = nv * hd;
+        let up = |v: &[f32]| g.device.upload(v).unwrap();
+        let zero = |n: usize| g.device.alloc_zeroed::<f32>(n).unwrap();
+        let conv_w = up(&random_f32(ch * layout.kernel, seed + 1, 0.4));
+        let norm_w = up(&random_f32(hd, seed + 2, 2.0));
+        let dt_bias = up(&random_f32(nv, seed + 3, 3.0));
+        let a_param = up(&random_f32(nv, seed + 4, 1.0));
+        // Two independent copies of the states: the single-token path and the batched path.
+        let (conv_one, ssm_one) = (zero(layout.conv_state_len()), zero(layout.ssm_state_len()));
+        let (conv_bat, ssm_bat) = (zero(layout.conv_state_len()), zero(layout.ssm_state_len()));
+        // Garbage in the batched states shows that the start of a sequence ignores them.
+        conv_bat.copy_from_host(&random_f32(layout.conv_state_len(), seed + 5, 5.0)).unwrap();
+        ssm_bat.copy_from_host(&random_f32(layout.ssm_state_len(), seed + 6, 5.0)).unwrap();
+        let mut position = 0usize;
+        for (chunk, tokens) in [(0usize, 7usize), (1, 1), (2, 13)] {
+            let input = random_f32(tokens * ch, seed + 10 + chunk as u64, 2.0);
+            let beta_raw = random_f32(tokens * nv, seed + 20 + chunk as u64, 4.0);
+            let alpha_raw = random_f32(tokens * nv, seed + 30 + chunk as u64, 4.0);
+            let z = random_f32(tokens * value_dim, seed + 40 + chunk as u64, 3.0);
+            // Batched.
+            let (a_b, br_b, ar_b, z_b) = (up(&input), up(&beta_raw), up(&alpha_raw), up(&z));
+            let (beta_b, gate_b, conv_b, rec_b, gated_b) = (zero(tokens * nv), zero(tokens * nv), zero(tokens * ch), zero(tokens * value_dim), zero(tokens * value_dim));
+            batched.gates(&g.stream, tokens, &br_b, &ar_b, &dt_bias, &a_param, &beta_b, &gate_b, nv).unwrap();
+            batched.conv(&g.stream, tokens, layout, &a_b, &conv_bat, &conv_w, &conv_b, position == 0).unwrap();
+            batched.l2_norm(&g.stream, tokens, layout, &conv_b, 1e-6).unwrap();
+            batched.recurrence(&g.stream, tokens, layout, &ssm_bat, &conv_b, &beta_b, &gate_b, &rec_b, position == 0).unwrap();
+            batched.gated_norm(&g.stream, tokens, layout, &rec_b, &norm_w, &z_b, &gated_b, 1e-6).unwrap();
+            g.stream.synchronize().unwrap();
+            // Token by token.
+            let one: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = (0..tokens)
+                .map(|t| {
+                    let pos = g.device.upload(&[(position + t) as i32]).unwrap();
+                    let (a1, br1, ar1, z1) = (up(&input[t * ch..(t + 1) * ch]), up(&beta_raw[t * nv..(t + 1) * nv]), up(&alpha_raw[t * nv..(t + 1) * nv]), up(&z[t * value_dim..(t + 1) * value_dim]));
+                    let (beta1, gate1, conv1, rec1, gated1) = (zero(nv), zero(nv), zero(ch), zero(value_dim), zero(value_dim));
+                    g.hy.gates(&g.stream, &br1, &ar1, &dt_bias, &a_param, &beta1, &gate1, nv).unwrap();
+                    g.hy.conv(&g.stream, layout, &a1, &conv_one, &conv_w, &conv1, &pos).unwrap();
+                    g.hy.l2_norm(&g.stream, layout, &conv1, 1e-6).unwrap();
+                    g.hy.recurrence(&g.stream, layout, &ssm_one, &conv1, &beta1, &gate1, &rec1, &pos).unwrap();
+                    g.hy.gated_norm(&g.stream, layout, &rec1, &norm_w, &z1, &gated1, 1e-6).unwrap();
+                    g.stream.synchronize().unwrap();
+                    (conv1.to_vec().unwrap(), rec1.to_vec().unwrap(), gated1.to_vec().unwrap())
+                })
+                .collect();
+            let rows = |b: &DeviceBuffer<f32>| b.to_vec().unwrap();
+            let (conv_all, rec_all, gated_all) = (rows(&conv_b), rows(&rec_b), rows(&gated_b));
+            for (t, (conv1, rec1, gated1)) in one.iter().enumerate() {
+                same(&conv_all[t * ch..(t + 1) * ch], conv1, &format!("convolution, chunk {chunk}, token {t}"));
+                same(&rec_all[t * value_dim..(t + 1) * value_dim], rec1, &format!("recurrence, chunk {chunk}, token {t}"));
+                same(&gated_all[t * value_dim..(t + 1) * value_dim], gated1, &format!("gated norm, chunk {chunk}, token {t}"));
+            }
+            same(&rows(&conv_bat), &rows(&conv_one), &format!("convolution state after chunk {chunk}"));
+            same(&rows(&ssm_bat), &rows(&ssm_one), &format!("recurrent state after chunk {chunk}"));
+            position += tokens;
+        }
+    }
+}
+
+/// The batched Hadamard transform, F32 and BF16 projections (with an output stride), the head norm of the joint projection and the attention gate against the
+/// single-token kernels.
+#[test]
+fn batched_hybrid_projections_equal_the_single_token_kernels() {
+    let Some(g) = gpu() else { return };
+    let batched = PrefillHybrid::new(&g.device).unwrap();
+    let tokens = 5usize;
+    let up = |v: &[f32]| g.device.upload(v).unwrap();
+    let zero = |n: usize| g.device.alloc_zeroed::<f32>(n).unwrap();
+
+    // Hadamard with signs and a value-head permutation.
+    let (n, block) = (2048usize, 256usize);
+    let x = random_f32(tokens * n, 61, 2.0);
+    let signs: Vec<f32> = random_f32(n, 62, 1.0).iter().map(|v| if *v < 0.0 { -1.0 } else { 1.0 }).collect();
+    let perm = ValueHeadPermutation { head_dim: 64, k_heads: 8, repeats: 4 };
+    let (xb, sb, out) = (up(&x), up(&signs), zero(tokens * n));
+    batched.hadamard(&g.stream, tokens, &xb, &out, n, block, Some(&sb), Some(perm)).unwrap();
+    g.stream.synchronize().unwrap();
+    let got = out.to_vec().unwrap();
+    for t in 0..tokens {
+        let (one_x, one_out) = (up(&x[t * n..(t + 1) * n]), zero(n));
+        g.hy.hadamard(&g.stream, &one_x, &one_out, n, block, Some(&sb), Some(perm)).unwrap();
+        g.stream.synchronize().unwrap();
+        same(&got[t * n..(t + 1) * n], &one_out.to_vec().unwrap(), &format!("Hadamard, token {t}"));
+    }
+
+    // F32 and BF16 projections writing into a wider row.
+    let (rows, cols, stride, off) = (21usize, 320usize, 40usize, 3usize);
+    let wf = up(&random_f32(rows * cols, 63, 0.5));
+    let wh: Vec<u16> = random_f32(rows * cols, 64, 0.5).iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let wb = g.device.upload(&wh).unwrap();
+    let x = random_f32(tokens * cols, 65, 2.0);
+    let xb = up(&x);
+    for bf16 in [false, true] {
+        let out = zero(off + tokens * stride);
+        if bf16 {
+            batched.gemv_bf16(&g.stream, tokens, &wb, &xb, &out, off, stride, rows, cols).unwrap();
+        } else {
+            batched.gemv_f32(&g.stream, tokens, &wf, &xb, &out, off, stride, rows, cols).unwrap();
+        }
+        g.stream.synchronize().unwrap();
+        let got = out.to_vec().unwrap();
+        for t in 0..tokens {
+            let (one_x, one_out) = (up(&x[t * cols..(t + 1) * cols]), zero(rows));
+            if bf16 {
+                g.hy.gemv_bf16(&g.stream, &wb, &one_x, &one_out, 0, rows, cols).unwrap();
+            } else {
+                g.hy.gemv_f32(&g.stream, &wf, &one_x, &one_out, 0, rows, cols).unwrap();
+            }
+            g.stream.synchronize().unwrap();
+            same(&got[off + t * stride..off + t * stride + rows], &one_out.to_vec().unwrap(), &format!("projection, bf16 {bf16}, token {t}"));
+        }
+    }
+
+    // The head norm of the joint q and gate projection and the attention gate.
+    let (heads, hd) = (4usize, 64usize);
+    let (q_dim, joint_stride, out_stride) = (heads * hd, 2 * heads * hd, heads * hd + 96);
+    let joint = random_f32(tokens * joint_stride, 66, 2.0);
+    let att = random_f32(tokens * q_dim, 67, 2.0);
+    let weights = up(&random_f32(hd, 68, 2.0));
+    let (jb, ab, normed) = (up(&joint), up(&att), zero(tokens * out_stride));
+    batched.norm_joint(&g.stream, tokens, &jb, &weights, &normed, heads, hd, 1e-6, joint_stride, out_stride).unwrap();
+    batched.attention_gate(&g.stream, tokens, &ab, &jb, heads, hd).unwrap();
+    g.stream.synchronize().unwrap();
+    let (normed, gated) = (normed.to_vec().unwrap(), ab.to_vec().unwrap());
+    for t in 0..tokens {
+        // The reference of the head norm: rms_norm of every query head of the joint projection.
+        for h in 0..heads {
+            let row = &joint[t * joint_stride + 2 * h * hd..t * joint_stride + (2 * h + 1) * hd];
+            let mut want = vec![0f32; hd];
+            quintrit_runtime::ops::rms_norm(row, &weights.to_vec().unwrap(), 1e-6, &mut want);
+            same(&normed[t * out_stride + h * hd..t * out_stride + (h + 1) * hd], &want, &format!("joint norm, token {t}, head {h}"));
+        }
+        let (one_att, one_joint) = (up(&att[t * q_dim..(t + 1) * q_dim]), up(&joint[t * joint_stride..(t + 1) * joint_stride]));
+        g.hy.attention_gate(&g.stream, &one_att, &one_joint, heads, hd).unwrap();
+        g.stream.synchronize().unwrap();
+        same(&gated[t * q_dim..(t + 1) * q_dim], &one_att.to_vec().unwrap(), &format!("attention gate, token {t}"));
+    }
 }

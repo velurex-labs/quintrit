@@ -34,12 +34,17 @@ pub mod kernels;
 pub mod layer;
 pub mod nemotron;
 pub mod pack;
+pub mod prefill;
+pub mod prefill_hybrid;
+pub mod prefill_layer;
+pub mod prefill_nemotron;
+pub mod prefill_q2;
 pub mod q2;
 pub mod profile;
 
 pub use device::{
-    device_count, Args, Device, DeviceBuffer, DeviceInfo, DevicePtr, Event, Function, Graph, GraphExec, Module, PinnedBuffer, Stream,
-    MIN_COMPUTE_CAPABILITY, MIN_SHARED_MEMORY_OPTIN,
+    device_count, Args, Arena, Device, DeviceBuffer, DeviceInfo, DevicePtr, Event, Function, Graph, GraphExec, Module, PinnedBuffer, Stream, Upload,
+    ARENA_ALIGN, MIN_COMPUTE_CAPABILITY, MIN_SHARED_MEMORY_OPTIN,
 };
 pub use error::{Error, Result};
 pub use gemv::{Activation, Gemv, RopeLayout};
@@ -47,6 +52,11 @@ pub use nemotron::{BlockScaledExperts, MambaLayout, NemotronKernels, Q8Matrix};
 pub use hybrid::{DeltaNetLayout, HybridKernels, ValueHeadPermutation, MAX_HADAMARD_BLOCK};
 pub use q2::{BlockScaledKernels, BlockScaledMatrix};
 pub use layer::{AttentionLayout, AttentionWorkspace, LayerKernels, RopeKvLayout, RopeMode};
+pub use prefill::Prefill;
+pub use prefill_hybrid::PrefillHybrid;
+pub use prefill_layer::{AttentionBatchWorkspace, PrefillLayer};
+pub use prefill_nemotron::{expert_tile_bound, expert_tile_words, PrefillNemotron};
+pub use prefill_q2::{activation_pair_words, PrefillQ2, EXPERT_TILE_ENTRIES};
 pub use profile::{DeviceProfile, GemvConfig, Role};
 
 /// Compiles the Rust examples of the crate README as doctests, so that they cannot drift from the API.

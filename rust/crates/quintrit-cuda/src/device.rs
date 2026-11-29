@@ -2,6 +2,7 @@
 
 use crate::driver::{self as drv, Api, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule, CuStream};
 use crate::error::{Error, Result};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::marker::PhantomData;
@@ -270,7 +271,12 @@ impl Device {
         let mut ptr: CuDevicePtr = 0;
         // SAFETY: `ptr` is a valid out pointer; a zero-sized request is rounded up to one byte because the driver rejects it.
         drv::check("cuMemAlloc", unsafe { (api.mem_alloc)(&mut ptr, bytes.max(1)) })?;
-        Ok(DeviceBuffer { ptr, len, dev: self.inner.clone(), _elem: PhantomData })
+        Ok(DeviceBuffer { ptr, len, dev: self.inner.clone(), block: None, _elem: PhantomData })
+    }
+
+    /// Allocates one block of device memory of `bytes` bytes from which buffers are taken one after the other (see [`Arena`]).
+    pub fn arena(&self, bytes: usize) -> Result<Arena> {
+        Ok(Arena { block: Arc::new(self.alloc::<u8>(bytes)?), used: Cell::new(0) })
     }
 
     /// Allocates `len` elements and sets every byte to zero.
@@ -342,6 +348,8 @@ pub struct DeviceBuffer<T: Copy> {
     ptr: CuDevicePtr,
     len: usize,
     dev: Arc<DeviceInner>,
+    /// The block of an [`Arena`] the buffer lies in; the block is freed with its last buffer. `None`: the buffer is its own allocation.
+    block: Option<Arc<DeviceBuffer<u8>>>,
     _elem: PhantomData<T>,
 }
 
@@ -413,12 +421,75 @@ impl<T: Copy> DeviceBuffer<T> {
 
 impl<T: Copy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
+        // A buffer of an arena owns nothing: the reference to the block is dropped with the field.
+        if self.block.is_some() {
+            return;
+        }
         if self.dev.bind().is_ok() {
             if let Ok(api) = drv::api() {
                 // SAFETY: the pointer came from `cuMemAlloc` and is freed once.
                 unsafe { (api.mem_free)(self.ptr) };
             }
         }
+    }
+}
+
+/// Alignment of the buffers of an [`Arena`] in bytes: that of the driver's own allocations, so that the loads of a kernel see the same memory lines.
+pub const ARENA_ALIGN: usize = 512;
+
+/// One allocation of device memory shared by many buffers.
+///
+/// The driver rounds every allocation of its own up to its granularity, which costs a model with hundreds of tensors a few percent of the memory it needs
+/// (about 200 MiB for a model of 7 GiB). The buffers of an arena lie one after the other in a single block instead. The block is freed when the arena and
+/// every buffer taken from it are gone; the space of a dropped buffer is not used again.
+pub struct Arena {
+    block: Arc<DeviceBuffer<u8>>,
+    used: Cell<usize>,
+}
+
+impl Arena {
+    /// The bytes a buffer of `bytes` bytes takes of an arena.
+    pub fn bytes_for(bytes: usize) -> usize {
+        bytes.max(1).div_ceil(ARENA_ALIGN) * ARENA_ALIGN
+    }
+
+    /// Bytes not yet taken.
+    pub fn remaining(&self) -> usize {
+        self.block.len - self.used.get()
+    }
+
+    /// Takes the next `len` uninitialized elements of the block.
+    pub fn alloc<T: Copy>(&self, len: usize) -> Result<DeviceBuffer<T>> {
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| Error::InvalidArgument("allocation size overflows".into()))?;
+        let take = Arena::bytes_for(bytes);
+        if take > self.remaining() {
+            return Err(Error::InvalidArgument(format!("the arena has {} bytes left, {take} are needed", self.remaining())));
+        }
+        let ptr = self.block.ptr + self.used.get() as CuDevicePtr;
+        self.used.set(self.used.get() + take);
+        Ok(DeviceBuffer { ptr, len, dev: self.block.dev.clone(), block: Some(self.block.clone()), _elem: PhantomData })
+    }
+}
+
+/// Where the buffers of weights are uploaded to: a [`Device`] (an allocation per buffer) or an [`Arena`] (a piece of its block).
+pub trait Upload {
+    /// A buffer holding a copy of `data`.
+    fn upload<T: Copy>(&self, data: &[T]) -> Result<DeviceBuffer<T>>;
+}
+
+impl Upload for Device {
+    fn upload<T: Copy>(&self, data: &[T]) -> Result<DeviceBuffer<T>> {
+        Device::upload(self, data)
+    }
+}
+
+impl Upload for Arena {
+    fn upload<T: Copy>(&self, data: &[T]) -> Result<DeviceBuffer<T>> {
+        let buf = self.alloc::<T>(data.len())?;
+        buf.copy_from_host(data)?;
+        Ok(buf)
     }
 }
 

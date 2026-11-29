@@ -17,6 +17,7 @@ use crate::util::{
 };
 use quintrit_format::GgufFile;
 use quintrit_runtime::engine::find_safe_flush_index;
+use quintrit_runtime::batch::{batched_len, BatchScratch};
 use quintrit_runtime::scratchpad::InferenceScratchpad;
 use quintrit_runtime::{
     format_chat_prompt, ChatMessage, InferenceEngine, KVCache, ModelArchitecture, QuintritModel, QuintritTokenizer, Sampler,
@@ -170,6 +171,8 @@ struct SessionState {
     model: Arc<ModelInner>,
     kv: KVCache,
     scratch: InferenceScratchpad,
+    /// Buffers of the batched prompt pass on the CPU (empty until it runs).
+    batch: BatchScratch,
     logits: Vec<f32>,
     ctx_len: usize,
     /// The device state (KV cache, buffers, graph) of a session of a GPU model; `kv` is then only the bookkeeping of the positions.
@@ -441,7 +444,37 @@ fn generate(
     let eos = model.tokenizer.eos_token_id();
     let llama_like = matches!(model.model.config.architecture, ModelArchitecture::BitNet | ModelArchitecture::Llama);
 
-    for (i, &tok) in tokens.iter().enumerate() {
+    // The head of the prompt goes through all layers in chunks where the device has a batched pass (bit-identical to
+    // token by token): a GPU model with per-tensor weight scales, or a dense model on a CPU with a batched kernel.
+    let mut done = 0;
+    #[cfg(feature = "cuda")]
+    let on_gpu = st.gpu.is_some();
+    #[cfg(not(feature = "cuda"))]
+    let on_gpu = false;
+    let cpu_len = batched_len(tokens.len() - 1);
+    if !on_gpu && cpu_len >= 2 && model.model.batched_prefill_supported() {
+        model.model.prefill_batch(&tokens[..cpu_len], pos0, &mut st.kv, &mut st.batch);
+        done = cpu_len;
+    }
+    #[cfg(feature = "cuda")]
+    if let Some(gpu) = st.gpu.as_mut() {
+        let head_len = tokens.len() - 1;
+        if head_len >= 2 && gpu.batched_prefill_supported() {
+            let hidden = model.model.config.hidden_size;
+            let mut rows: Vec<u16> = Vec::with_capacity(quintrit_runtime::gpu::PREFILL_CHUNK * hidden);
+            for chunk in tokens[..head_len].chunks(quintrit_runtime::gpu::PREFILL_CHUNK) {
+                rows.clear();
+                for &tok in chunk {
+                    let off = tok as usize * hidden;
+                    rows.extend_from_slice(&model.model.token_embeddings[off..off + hidden]);
+                }
+                gpu.prefill_chunk(&rows, pos0 + done).map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
+                done += chunk.len();
+                st.kv.mark_position(pos0 + done - 1);
+            }
+        }
+    }
+    for (i, &tok) in tokens.iter().enumerate().skip(done) {
         forward_one(&model, st, tok, pos0 + i, i + 1 == tokens.len())?;
     }
     let mut pos = pos0 + tokens.len();
@@ -627,7 +660,7 @@ pub unsafe extern "C" fn quintrit_model_info(model: *const ModelHandle, out_info
             num_kv_heads: c.num_key_value_heads as u32,
             head_dim: c.head_dim as u32,
             vocab_size: c.vocab_size as u64,
-            context_length: c.max_position_embeddings as u64,
+            context_length: m.model.max_context() as u64,
             bos_token_id: m.tokenizer.bos_token_id().map_or(-1, |v| v as i64),
             eos_token_id: m.tokenizer.eos_token_id().map_or(-1, |v| v as i64),
             architecture,
@@ -805,6 +838,7 @@ pub unsafe extern "C" fn quintrit_session_create(
             let state = SessionState {
                 kv: KVCache::try_new(1, ctx, 1, 2).map_err(|m| Failure::new(QUINTRIT_ERR_INVALID_ARGUMENT, m))?,
                 scratch: InferenceScratchpad::new(c, 1),
+                batch: BatchScratch::default(),
                 logits: vec![0.0; c.vocab_size],
                 ctx_len: ctx,
                 model: m.clone(),
@@ -814,7 +848,7 @@ pub unsafe extern "C" fn quintrit_session_create(
             unsafe { out_session.write(Box::into_raw(handle)) };
             return Ok(());
         }
-        let max_ctx = c.max_position_embeddings;
+        let max_ctx = m.model.max_context();
         let ctx = match opts.map_or(0, |o| o.context_length as usize) {
             0 => max_ctx,
             n if n <= max_ctx => n,
@@ -826,11 +860,11 @@ pub unsafe extern "C" fn quintrit_session_create(
         if kv_bytes.is_none_or(|b| b > (1usize << 42)) {
             fail!(QUINTRIT_ERR_INVALID_ARGUMENT, "a context of {ctx} tokens needs an unreasonably large KV cache");
         }
-        let kv = KVCache::try_new(c.num_hidden_layers, ctx, c.num_key_value_heads, c.head_dim)
-            .map_err(|m| Failure::new(QUINTRIT_ERR_INVALID_ARGUMENT, m))?;
+        let kv = m.model.new_kv_cache(ctx).map_err(|m| Failure::new(QUINTRIT_ERR_INVALID_ARGUMENT, m))?;
         let state = SessionState {
             kv,
             scratch: InferenceScratchpad::new(c, ctx),
+            batch: BatchScratch::default(),
             logits: vec![0.0; c.vocab_size],
             ctx_len: ctx,
             model: m.clone(),

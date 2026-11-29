@@ -7,6 +7,9 @@
 //! projections and the recurrence, `ggml_vec_dot_bf16` for BF16 projections, the normalized Walsh-Hadamard transform
 //! of the PrismML Hadamard-folded weights (`prism.hadamard.*`), and flash attention with FP32 value accumulators.
 
+mod batch;
+pub use batch::HybridBatch;
+
 use crate::attention::{attend_heads, HeadsLayout};
 use crate::config::{ModelConfig, RopeConfig};
 use crate::dispatch::multiversion;
@@ -815,17 +818,16 @@ fn relu_sqr(v: &mut [f32]) {
 }
 
 impl Moe {
-    fn forward(&self, x: &[f32], out: &mut [f32], s: &mut HybridScratch) {
-        let ne = self.up.len();
-        let h = out.len();
-        s.small.resize(ne, 0.0);
-        self.router.forward(x, &mut s.small[..ne], &mut s.proj);
-        let probs: Vec<f32> = s.small[..ne].iter().map(|&l| sigmoid_f32(l)).collect();
+    /// The experts that the router logits of one token select, in the reference's order, and their weights.
+    fn select(&self, logits: &[f32]) -> (Vec<usize>, Vec<f32>) {
+        let ne = logits.len();
+        let probs: Vec<f32> = logits.iter().map(|&l| sigmoid_f32(l)).collect();
         let sel: Vec<f32> = probs.iter().zip(&self.probs_bias).map(|(p, b)| p + b).collect();
         // ggml_argsort (descending) runs std::sort; ties are broken exactly like the reference's standard library.
         let mut order: Vec<usize> = (0..ne).collect();
         crate::refsort::reference_sort(&mut order, &|a: usize, b: usize| sel[a] > sel[b]);
-        let chosen = &order[..self.n_used];
+        order.truncate(self.n_used);
+        let chosen = order;
         let mut w: Vec<f32> = chosen.iter().map(|&e| probs[e]).collect();
         if self.norm_weights {
             let sum = w.iter().map(|&v| v as f64).sum::<f64>() as f32;
@@ -839,6 +841,15 @@ impl Moe {
                 *v *= self.weights_scale;
             }
         }
+        (chosen, w)
+    }
+
+    fn forward(&self, x: &[f32], out: &mut [f32], s: &mut HybridScratch) {
+        let ne = self.up.len();
+        let h = out.len();
+        s.small.resize(ne, 0.0);
+        self.router.forward(x, &mut s.small[..ne], &mut s.proj);
+        let (chosen, w) = self.select(&s.small[..ne]);
         s.e.resize(h, 0.0);
         s.head.resize(h, 0.0);
         for (i, &e) in chosen.iter().enumerate() {
@@ -951,6 +962,12 @@ impl HybridModel {
         v
     }
 
+    /// An empty cache of `positions` positions for this stack: the keys and values of its attention layers and the
+    /// recurrent state of the other layers.
+    pub fn new_kv_cache(&self, config: &ModelConfig, positions: usize) -> Result<KVCache, String> {
+        KVCache::try_new_hybrid(self.attn_layers, positions, config.num_key_value_heads, config.head_dim, &self.recurrent_lens)
+    }
+
     pub fn set_num_threads(&mut self, threads: usize) {
         for p in self.projections_mut() {
             p.set_num_threads(threads);
@@ -1038,6 +1055,7 @@ impl HybridModel {
 // ============================================================================
 // Loading
 // ============================================================================
+
 
 struct Loader<'a> {
     g: &'a GgufFile,
@@ -1223,12 +1241,13 @@ pub fn load_qwen35(
     };
 
     let embedding = ld.table("token_embd.weight", config.vocab_size, h)?;
-    let kv = KVCache::try_new_hybrid(attn_layers, context_len(config), nkv, hd, &recurrent_lens)?;
-    Ok((HybridModel { layers, embedding, embedding_inverse, output, attn_layers, recurrent_lens }, kv))
+    let model = HybridModel { layers, embedding, embedding_inverse, output, attn_layers, recurrent_lens };
+    let kv = model.new_kv_cache(config, context_len(config))?;
+    Ok((model, kv))
 }
 
 /// Context window of the KV cache: the model's, at most [`MAX_HYBRID_CONTEXT`] positions.
-fn context_len(config: &ModelConfig) -> usize {
+pub(crate) fn context_len(config: &ModelConfig) -> usize {
     config.max_position_embeddings.min(MAX_HYBRID_CONTEXT)
 }
 
@@ -1341,8 +1360,10 @@ pub fn load_nemotron_h_moe(g: &GgufFile, config: &ModelConfig, threads: usize) -
     let output_name = if g.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
     let output = ld.table(output_name, config.vocab_size, h)?;
     let embedding = ld.table("token_embd.weight", config.vocab_size, h)?;
-    let kv = KVCache::try_new_hybrid(attn_layers, context_len(config), n_kv_attn.max(1), hd, &recurrent_lens)?;
-    Ok((HybridModel { layers, embedding, embedding_inverse: None, output, attn_layers, recurrent_lens }, kv))
+    let model = HybridModel { layers, embedding, embedding_inverse: None, output, attn_layers, recurrent_lens };
+    // All attention layers have the same number of KV heads, which is the largest entry of the per-layer list and so the count of the configuration.
+    let kv = model.new_kv_cache(config, context_len(config))?;
+    Ok((model, kv))
 }
 
 /// The token embedding of a Qwen3.5 model on the host, for the GPU decoder: a row of the (block-scaled) table dequantized, and, when the table is stored in the

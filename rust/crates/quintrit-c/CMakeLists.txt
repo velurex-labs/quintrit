@@ -6,6 +6,8 @@
 #
 # Other projects can use this file as a package: add_subdirectory(<path to this directory>) and link
 # quintrit::quintrit (shared) or quintrit::quintrit_static. Set QUINTRIT_BUILD_TESTS=OFF to skip the test programs.
+# A prebuilt library of a release needs neither cargo nor this file: it brings its own package file for
+# find_package(quintrit), see packaging/quintrit-config.cmake, which defines the same two targets.
 cmake_minimum_required(VERSION 3.14)
 project(quintrit_c LANGUAGES C CXX)
 
@@ -48,26 +50,6 @@ else()
   set(_static "${_lib_dir}/libquintrit_c.a")
 endif()
 
-# On Unix, ensure the shared object embeds an ELF SONAME (or Mach-O install_name) so that
-# downstreams linking against it record only the library name in DT_NEEDED instead of a relative path.
-if(APPLE)
-  set(_extra_rustflags "-C link-arg=-Wl,-install_name,@rpath/libquintrit_c.dylib")
-elseif(UNIX)
-  set(_extra_rustflags "-C link-arg=-Wl,-soname,libquintrit_c.so")
-else()
-  set(_extra_rustflags "")
-endif()
-
-if(_extra_rustflags)
-  if(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "")
-    set(_cargo_env ${CMAKE_COMMAND} -E env "RUSTFLAGS=$ENV{RUSTFLAGS} ${_extra_rustflags}")
-  else()
-    set(_cargo_env ${CMAKE_COMMAND} -E env "RUSTFLAGS=${_extra_rustflags}")
-  endif()
-else()
-  set(_cargo_env)
-endif()
-
 set(_cargo_feature_args)
 if(QUINTRIT_CUDA)
   set(_cargo_feature_args --features cuda)
@@ -75,7 +57,7 @@ endif()
 
 # Always run cargo; it is a no-op when nothing changed. Both library kinds are produced by one invocation.
 add_custom_target(quintrit_cargo ALL
-  COMMAND ${_cargo_env} ${QUINTRIT_CARGO} build -p quintrit-c ${_cargo_profile_args} ${_cargo_feature_args} --target-dir "${QUINTRIT_TARGET_DIR}"
+  COMMAND ${QUINTRIT_CARGO} build -p quintrit-c ${_cargo_profile_args} ${_cargo_feature_args} --target-dir "${QUINTRIT_TARGET_DIR}"
   WORKING_DIRECTORY "${QUINTRIT_WORKSPACE}"
   BYPRODUCTS "${_shared}" "${_static}"
   COMMENT "cargo build -p quintrit-c (${QUINTRIT_CARGO_PROFILE})"

@@ -8,6 +8,7 @@
 //  * attention: the flash attention of the reference runtime (ggml_compute_forward_flash_attn_ext_f16_one_chunk as bitnet.cpp runs it), see attention_body.
 //  * final_norm and lm_head: F16 output head in the operation order of ggml_vec_dot_f16.
 #include "glibc_expf.cuh"
+#include "post_scale.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -18,11 +19,13 @@
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
 // MAXPT is the number of vector elements one thread keeps in registers (cols <= MAXPT * blockDim.x when norm != 0); ys is shared memory for `cols` floats.
-template <int MAXPT>
+// NAT selects the layout of the batched prompt pass (prefill_layer.cu): `act_perm` is then a plain int8 row of ceil(cols / 160) * 160 values (the quantized
+// column i at index i, padding zero) instead of the permuted 8-byte entries; the arithmetic is the same.
+template <int MAXPT, bool NAT = false>
 __device__ __forceinline__ void rq_body(float* __restrict__ x, const float* __restrict__ gamma, uint2* __restrict__ act_perm, int* __restrict__ act_sum,
                                         float* __restrict__ act_scale, int cols, float eps, int norm, const int* __restrict__ delta, float ws, float* ys) {
     // The scale of the previous quantization is read before this kernel overwrites it.
-    const float ps_res = delta ? ws / act_scale[0] : 0.f;
+    const float ps_res = delta ? post_scale(ws, act_scale[0]) : 0.f;
     __shared__ double red_d[32];
     __shared__ float red_f[32];
     __shared__ int red_i[32];
@@ -79,18 +82,31 @@ __device__ __forceinline__ void rq_body(float* __restrict__ x, const float* __re
     if (tid == 0) act_scale[0] = s;
     const int entries = ((cols + 159) / 160) * 32;
     int sum = 0;
-    for (int e = tid; e < entries; e += blockDim.x) {
-        int8_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-        for (int p = 0; p < 5; ++p) {
-            const int i = (e >> 5) * 160 + p * 32 + (e & 31);
+    if (NAT) {
+        int8_t* nat = reinterpret_cast<int8_t*>(act_perm);
+        for (int i = tid; i < entries * 5; i += blockDim.x) {
+            int8_t q = 0;
             if (i < cols) {
                 const float r = roundf(ys[i] * s);
-                q[p] = static_cast<int8_t>(max(-128, min(127, static_cast<int>(r))));
-                sum += q[p];
+                q = static_cast<int8_t>(max(-128, min(127, static_cast<int>(r))));
+                sum += q;
             }
+            nat[i] = q;
         }
-        act_perm[e] = *reinterpret_cast<uint2*>(q);
+    } else {
+        for (int e = tid; e < entries; e += blockDim.x) {
+            int8_t q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int p = 0; p < 5; ++p) {
+                const int i = (e >> 5) * 160 + p * 32 + (e & 31);
+                if (i < cols) {
+                    const float r = roundf(ys[i] * s);
+                    q[p] = static_cast<int8_t>(max(-128, min(127, static_cast<int>(r))));
+                    sum += q[p];
+                }
+            }
+            act_perm[e] = *reinterpret_cast<uint2*>(q);
+        }
     }
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
     if (lane == 0) red_i[wid] = sum;
@@ -172,7 +188,7 @@ extern "C" __global__ void __launch_bounds__(256) quant_cells(const float* __res
 // h += float(delta) * (ws / act_scale), the product rounded before the add (no fused multiply-add).
 extern "C" __global__ void __launch_bounds__(1024) residual_add(float* __restrict__ h, const int* __restrict__ delta, const float* __restrict__ act_scale,
                                                                 float ws, int n) {
-    const float ps = ws / act_scale[0];
+    const float ps = post_scale(ws, act_scale[0]);
     for (int i = threadIdx.x; i < n; i += blockDim.x) h[i] = __fadd_rn(h[i], __fmul_rn(static_cast<float>(delta[i]), ps));
 }
 
@@ -225,12 +241,12 @@ extern "C" __global__ void __launch_bounds__(256) lm_head(const __half* __restri
 // qkv: the int32 result of the stacked q, k, v projection (rows q | k | v). Post-scale (weight scale / act scale), rotation of the first rope_dims coordinates of
 // every q and k head (neox == 0: pairs (2i, 2i + 1); neox != 0: pairs (i, i + rope_dims / 2)), key and value appended as F16 at position *pos_dev of
 // [kv_head][cache_len][head_dim]. cs_all holds rope_dims floats per position (cos at 2i, sin at 2i + 1). One block.
-extern "C" __global__ void __launch_bounds__(256) rope_kv(const int* __restrict__ qkv, const float* __restrict__ act_scale,
-                                                          float ws_q, float ws_k, float ws_v, const float* __restrict__ cs_all, const int* __restrict__ pos_dev,
-                                                          float* __restrict__ q_out, __half* __restrict__ Kc, __half* __restrict__ Vc, int q_heads, int kv_heads,
-                                                          int head_dim, int rope_dims, int neox, int cache_len) {
+__device__ __forceinline__ void rope_kv_body(const int* __restrict__ qkv, const float* __restrict__ act_scale, float ws_q, float ws_k, float ws_v,
+                                             const float* __restrict__ cs_all, const int* __restrict__ pos_dev, float* __restrict__ q_out,
+                                             __half* __restrict__ Kc, __half* __restrict__ Vc, int q_heads, int kv_heads, int head_dim, int rope_dims, int neox,
+                                             int cache_len) {
     const float s = act_scale[0];
-    const float ps_q = ws_q / s, ps_k = ws_k / s, ps_v = ws_v / s;
+    const float ps_q = post_scale(ws_q, s), ps_k = post_scale(ws_k, s), ps_v = post_scale(ws_v, s);
     const int pos = pos_dev[0];
     const float* cs = cs_all + (size_t)pos * rope_dims;
     const int q_rows = q_heads * head_dim, kv_rows = kv_heads * head_dim;
@@ -270,6 +286,13 @@ extern "C" __global__ void __launch_bounds__(256) rope_kv(const int* __restrict_
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256) rope_kv(const int* __restrict__ qkv, const float* __restrict__ act_scale,
+                                                          float ws_q, float ws_k, float ws_v, const float* __restrict__ cs_all, const int* __restrict__ pos_dev,
+                                                          float* __restrict__ q_out, __half* __restrict__ Kc, __half* __restrict__ Vc, int q_heads, int kv_heads,
+                                                          int head_dim, int rope_dims, int neox, int cache_len) {
+    rope_kv_body(qkv, act_scale, ws_q, ws_k, ws_v, cs_all, pos_dev, q_out, Kc, Vc, q_heads, kv_heads, head_dim, rope_dims, neox, cache_len);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // Attention
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -295,6 +318,8 @@ extern "C" __global__ void __launch_bounds__(256) rope_kv(const int* __restrict_
 
 // Timing experiment (not for production): building with -DATTN_STOP=1, 2 or 3 (through QUINTRIT_CUDA_NVCC_FLAGS) leaves the kernel after the scores, after the
 // prefix maximum and ms / vs, or after the chain; the results are wrong and only the time of the phases is meaningful.
+// NTH is the number of threads per block, NT in the decode path; the batched prompt pass takes fewer for some head dimensions (prefill_layer.cu), which
+// does not change any result: the work is only split differently.
 // Threads per block: 384. The chain needs only HD / 2 of them (128 for the head dimension 256), the other warps work in the score phase; on the RTX 3070
 // and the RTX 4060 384 are faster than 512 (-1.9 % / -3.2 % at 2048 / 3900 tokens on the 3070, -1.5 % / -2.6 % on the 4060), 256 and the sizes in between
 // are slower. HD <= NT is required.
@@ -334,11 +359,12 @@ __device__ __forceinline__ void load_halves(const __half* p, float* v) {
 constexpr int EPT = 2;
 
 // F32 selects the arithmetic of upstream llama.cpp (query kept in F32, scores as ggml_vec_dot_f16_f32, F32 value accumulator) instead of the bitnet.cpp one.
-template <int HD, bool F32>
+template <int HD, bool F32, int NTH = NT>
 __device__ __forceinline__ void attention_body(const __half* __restrict__ K, const __half* __restrict__ V, const float* __restrict__ q, float* __restrict__ out,
                                                float* __restrict__ part, unsigned* __restrict__ arrivals, int gqa, int cache_len, float scale,
                                                const int* __restrict__ pos_dev, int l_chunk) {
     constexpr int CPR = HD / 8;  // 16-byte chunks per row of K or V
+    static_assert(HD <= NTH && NTH % 32 == 0, "a block holds one lane per element of the head dimension, in whole warps");
     extern __shared__ __align__(16) float sm[];
     const int L = pos_dev[0] + 1;
     const int n_kv = min(cache_len, max(ATTN_PAD, (L + ATTN_PAD - 1) / ATTN_PAD * ATTN_PAD));
@@ -352,7 +378,7 @@ __device__ __forceinline__ void attention_body(const __half* __restrict__ K, con
     float* msa = sm + l_chunk;
     float2* mv = reinterpret_cast<float2*>(sm);  // after the ms / vs phase: {ms, vs} of every position of the chunk
     __shared__ __align__(16) float qs[HD];
-    __shared__ float warp_max[NT / 32];
+    __shared__ float warp_max[NTH / 32];
     __shared__ bool is_last;
     __shared__ int tile_rescale[ATTN_MAX_L / ATTN_CHUNKS / 32 + 2];  // per tile of 32 positions: does any position grow the running maximum (ms != 1)?
     const int h = blockIdx.x, kvh = h / gqa, d = threadIdx.x, warp = d >> 5, lane = d & 31;
@@ -373,7 +399,7 @@ __device__ __forceinline__ void attention_body(const __half* __restrict__ K, con
             // of the CPU's dot product (lane = 8 * accumulator + element of the 256-bit register), and sums them over the blocks in order.
             constexpr int NB = HD / 32;
             const int t = lane & 3, qd = lane >> 2;
-            for (int pb = cs + warp * 8; pb < ce; pb += (NT / 32) * 8) {
+            for (int pb = cs + warp * 8; pb < ce; pb += (NTH / 32) * 8) {
                 const int p = min(pb + qd, ce - 1);
                 const uint4* kr = reinterpret_cast<const uint4*>(K + ((size_t)kvh * cache_len + p) * HD) + t;
                 uint4 raw[NB];
@@ -420,7 +446,7 @@ __device__ __forceinline__ void attention_body(const __half* __restrict__ K, con
 #endif
 
         // Prefix maximum of the scores of the chunk.
-        const int per = (n + NT - 1) / NT;
+        const int per = (n + NTH - 1) / NTH;
         const int lo = min(d * per, n), hi = min(lo + per, n);
         float m = -INFINITY;
         for (int p = lo; p < hi; ++p) {
@@ -444,8 +470,8 @@ __device__ __forceinline__ void attention_body(const __half* __restrict__ K, con
         __syncthreads();
         m_chunk = msa[n - 1];
         // ms / vs of every position of the chunk.
-        float loc_ms[ATTN_MAX_L / ATTN_CHUNKS / NT + 1], loc_vs[ATTN_MAX_L / ATTN_CHUNKS / NT + 1];
-        for (int p = d, i = 0; p < n; p += NT, ++i) {
+        float loc_ms[ATTN_MAX_L / ATTN_CHUNKS / NTH + 1], loc_vs[ATTN_MAX_L / ATTN_CHUNKS / NTH + 1];
+        for (int p = d, i = 0; p < n; p += NTH, ++i) {
             const float score = vsa[p], pm = msa[p];
             const float prev = p == 0 ? -INFINITY : msa[p - 1];
             float ms = 1.0f, vs = 1.0f;
@@ -456,7 +482,7 @@ __device__ __forceinline__ void attention_body(const __half* __restrict__ K, con
             if (ms != 1.0f) tile_rescale[p >> 5] = 1;
         }
         __syncthreads();
-        for (int p = d, i = 0; p < n; p += NT, ++i) {
+        for (int p = d, i = 0; p < n; p += NTH, ++i) {
             mv[p] = make_float2(loc_ms[i], loc_vs[i]);
         }
         __syncthreads();

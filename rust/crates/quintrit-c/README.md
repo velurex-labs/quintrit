@@ -28,6 +28,10 @@ Quintrit stores five ternary weights `{-1, 0, +1}` in one byte (velurex encoding
 
 Every function is declared in `quintrit.h` with its contract; the sections below explain the rules that apply to all of them.
 
+## Prebuilt library
+
+The releases on [GitHub](https://github.com/velurex-labs/quintrit/releases) hold the archives `quintrit-c-<platform>` for Linux (x86-64, ARM64; glibc 2.35 or newer) and Windows (x86-64), which need no Rust toolchain: headers, shared and static library, a `README.txt` with the compile and link commands, a package file for `find_package(quintrit)`, `quintrit.pc` for pkg-config (Linux) and the C and C++ examples with a `Makefile` and a `CMakeLists.txt`. The archives of release 0.2.0 hold only the headers and the libraries; the other files come with release 0.3.0 and later. The [C and C++ guide](https://github.com/velurex-labs/quintrit/blob/main/docs/guides/c-cpp.md) explains each way to link them. These libraries run on the CPU.
+
 ## Build
 
 ```bash
@@ -51,7 +55,7 @@ target_link_libraries(my_app PRIVATE quintrit::quintrit)          # shared
 # target_link_libraries(my_app PRIVATE quintrit::quintrit_static) # static
 ```
 
-Linking by hand: add `include/` to the include path and link `quintrit_c.dll.lib` (Windows), `-lquintrit_c` (Unix); the DLL/shared object must be found at run time. The static library contains the Rust standard library; `rustc --print native-static-libs` lists the system libraries it needs on your target (on Windows MSVC: `kernel32 ntdll userenv ws2_32 dbghelp synchronization`, with the dynamic CRT `/MD`; some Windows SDK versions need `synchronization` although `rustc` does not list it).
+Linking by hand: add `include/` to the include path and link `quintrit_c.dll.lib` (Windows), `-lquintrit_c` (Unix); the DLL/shared object must be found at run time. The shared object carries its name (`SONAME` on Linux, an `@rpath` install name on macOS), so a program records the name and not the path of the library. The static library contains the Rust standard library; `rustc --print native-static-libs` lists the system libraries it needs on your target (on Windows MSVC: `kernel32 ntdll userenv ws2_32 dbghelp synchronization`, with the dynamic CRT `/MD`; some Windows SDK versions need `synchronization` although `rustc` does not list it).
 
 ## Conventions
 
@@ -130,9 +134,14 @@ int main(void) {
     quintrit_generate_params_default(&params);   /* greedy, 128 tokens */
     params.max_tokens = 64;
 
-    const char* prompt = "<|user|>\nWhat is ternary computing?\n<|assistant|>\n";
+    /* The question in the chat format of the model. A buffer that is too small is reported, not truncated. */
+    quintrit_chat_message_t message = { "user", "What is ternary computing?" };
+    char prompt[1024];
+    size_t prompt_len = 0;
+    if (quintrit_model_format_chat(model, &message, 1, prompt, sizeof prompt, &prompt_len) != QUINTRIT_OK) goto fail;
+
     quintrit_generate_result_t result = { sizeof result };
-    if (quintrit_session_generate(session, prompt, strlen(prompt), &params, on_text, NULL, NULL, 0, NULL, &result) != QUINTRIT_OK) goto fail;
+    if (quintrit_session_generate(session, prompt, prompt_len, &params, on_text, NULL, NULL, 0, NULL, &result) != QUINTRIT_OK) goto fail;
 
     quintrit_session_free(session);
     quintrit_model_free(model);
@@ -145,7 +154,7 @@ fail:
 }
 ```
 
-`quintrit_model_format_chat` builds the prompt of the model's architecture from `{role, content}` messages. With `QUINTRIT_GENERATE_KEEP_CONTEXT` a call continues after the tokens already in the KV cache (no reset, no BOS), so a chat does not re-process the history; `quintrit_session_reset` forgets it.
+`quintrit_model_format_chat` builds the prompt of the model's architecture from `{role, content}` messages. A generation ends at the end-of-sequence token of the model, except in the format of the `llama` architecture, which goes on to the next turn: pass `###` as a stop sequence there. With `QUINTRIT_GENERATE_KEEP_CONTEXT` a call continues after the tokens already in the KV cache (no reset, no BOS), so a chat does not re-process the history; `quintrit_session_reset` forgets it.
 
 ## Example: C++
 
@@ -227,8 +236,9 @@ and the examples `generate_gpu.c` and `generate_gpu.cpp`.
 
 ## Models and files
 
-- `quintrit_gguf_*` and `quintrit_model_open` read GGUF v2/v3 files (BitNet b1.58, Falcon3 and LLaMA-style models with `I2_S`, `TQ1_0` or `TQ2_0` ternary tensors). There is no separate on-disk quintrit weight format yet: the tiled layout is produced in memory by `quintrit_gguf_convert_tensor` and `quintrit_model_open`.
+- `quintrit_gguf_*` and `quintrit_model_open` read GGUF v2/v3 files: BitNet b1.58, Falcon3, Falcon-E and LLaMA-style models with `I2_S`, `TQ1_0` or `TQ2_0` ternary tensors, and models with block-scaled `Q2_0` weights (Ternary Bonsai, Ternary Bonsai 2, Ternary Nemotron). `quintrit_gguf_convert_tensor` converts the first three tensor types. There is no separate on-disk quintrit weight format yet: the tiled layout is produced in memory by `quintrit_gguf_convert_tensor` and `quintrit_model_open`.
 - The GGUF reader of `quintrit-format` bounds-checks every count, length, shape, offset and the alignment against the file size before it allocates anything, and a model's hyper-parameters and tensor sizes are validated before loading, so truncated, inconsistent or hostile files are reported as `QUINTRIT_ERR_FORMAT` / `QUINTRIT_ERR_MODEL`. This is a sanity check, not a security boundary: load model files from sources you trust. A path that is not a regular file is reported as `QUINTRIT_ERR_IO`.
+- The hybrid models (`qwen35`: Qwen3.5 and Ternary Bonsai 2; `nemotron_h_moe`) keep a recurrent state next to the KV cache. `quintrit_session_reset` and a generation without `QUINTRIT_GENERATE_KEEP_CONTEXT` clear it. A session of such a model holds at most 32768 tokens, which `quintrit_model_info` reports as `context_length`.
 - `quintrit_model_open` is silent (it takes seconds to minutes to transcode the weights of a large model). Set `QUINTRIT_MODEL_OPEN_VERBOSE` in `quintrit_model_options_t::flags` to print progress lines to the standard output; unknown flag bits are rejected with `QUINTRIT_ERR_INVALID_ARGUMENT`.
 - `shape[0]` of a tensor is its innermost dimension, so a weight matrix is `[cols, rows]`.
 - Decoding with `temperature = 0` is deterministic and bit-identical for every kernel. Sampling with `temperature > 0` is reproducible for a fixed `seed`.

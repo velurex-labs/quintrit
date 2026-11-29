@@ -5,7 +5,10 @@
 
 use quintrit_core::block_scaled::gemv_block_scaled_1xn;
 use quintrit_core::pack::pack_matrix;
-use quintrit_cuda::{kernels, BlockScaledExperts, BlockScaledKernels, Device, Error, MambaLayout, NemotronKernels, Q8Matrix, Stream};
+use quintrit_cuda::{
+    activation_pair_words, expert_tile_bound, expert_tile_words, kernels, BlockScaledExperts, BlockScaledKernels, Device, Error, MambaLayout, NemotronKernels, PrefillNemotron,
+    PrefillQ2, Q8Matrix, Stream, EXPERT_TILE_ENTRIES,
+};
 use quintrit_runtime::hybrid::dot_q8_0;
 use quintrit_runtime::ops::{f16_to_f32, f32_to_f16, ggml_vec_dot_f32, quantize_q8_0_scalar, sigmoid_f32, silu};
 use quintrit_runtime::refsort::reference_sort;
@@ -412,4 +415,226 @@ fn key_value_append_matches_the_cpu() {
             assert_eq!(gv[at], f32_to_f16(qkv[q_dim + kv_dim + h * hd + e]), "v head {h} element {e}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The batched prompt pass: every batched kernel gives for every token what the single-token kernel (checked against the CPU above) gives for it.
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+fn random(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
+    (0..n).map(|_| rng.unit() * scale).collect()
+}
+
+/// A Mamba-2 layer over pieces of a chunk (the states carried from piece to piece) against the single-token kernels, for every number of channels per warp of the
+/// state update, the geometry of Nemotron 3.5 Lightning, long state rows, and heads whose channels only 2 or 1 per warp divide.
+#[test]
+fn batched_mamba_layer_equals_the_single_token_kernels() {
+    let Some(g) = gpu() else { return };
+    let pn = PrefillNemotron::new(&g.device).unwrap();
+    let mut rng = Rng(43);
+    for &(d_inner, d_state, n_group, n_head, kernel) in &[(4096usize, 128usize, 8usize, 64usize, 4usize), (512, 256, 2, 8, 4), (384, 64, 2, 64, 3), (192, 32, 4, 64, 2)] {
+        let layout = MambaLayout { d_inner, d_state, n_group, n_head, kernel };
+        let (ch, n_in, gsz) = (layout.channels(), layout.in_proj_rows(), d_inner / n_group);
+        let up = |v: &[f32]| g.device.upload(v).unwrap();
+        let zeros = |n: usize| g.device.alloc_zeroed::<f32>(n).unwrap();
+        let (cw, cb) = (up(&random(&mut rng, ch * kernel, 0.5)), up(&random(&mut rng, ch, 0.1)));
+        let dtb = up(&random(&mut rng, n_head, 0.5));
+        let a_param = up(&(0..n_head).map(|_| -rng.unit().abs() * 6.0 - 0.05).collect::<Vec<_>>());
+        let d_param = up(&random(&mut rng, n_head, 1.0));
+        let norm = up(&(0..d_inner).map(|_| 0.5 + rng.unit().abs()).collect::<Vec<_>>());
+        for channels in [1usize, 2, 4] {
+            if (d_inner / n_head) % channels != 0 {
+                continue;
+            }
+            // The device states start with garbage: the first piece starts the sequence.
+            let one_states = (up(&vec![9.0f32; layout.conv_state_len()]), up(&vec![-4.0f32; layout.ssm_state_len()]));
+            let batch_states = (up(&vec![7.0f32; layout.conv_state_len()]), up(&vec![5.0f32; layout.ssm_state_len()]));
+            let mut pos = 0usize;
+            for &tokens in &[1usize, 7, 20, 3] {
+                let a: Vec<f32> = (0..tokens * n_in).map(|i| rng.unit() * if i % n_in >= n_in - n_head { 3.0 } else { 2.0 }).collect();
+                let what = format!("{d_inner}/{d_state}, {channels} channels per warp, piece of {tokens} at {pos}");
+                // Token by token.
+                let (mut want_conv, mut want_y, mut want_gated) = (Vec::new(), Vec::new(), Vec::new());
+                for t in 0..tokens {
+                    let ab = up(&a[t * n_in..(t + 1) * n_in]);
+                    let pos_dev = g.device.upload(&[(pos + t) as i32]).unwrap();
+                    let (conv_out, y, gated, normed) = (zeros(ch), zeros(d_inner), zeros(d_inner), zeros(d_inner));
+                    g.nem.conv(&g.stream, layout, &ab, &one_states.0, &cw, &cb, &conv_out, &pos_dev).unwrap();
+                    g.nem.scan(&g.stream, layout, &one_states.1, &conv_out, &ab, &dtb, &a_param, &d_param, &y, &pos_dev).unwrap();
+                    g.nem.swiglu(&g.stream, &ab, &y, &gated, d_inner).unwrap();
+                    g.q2.rms_norm_grouped(&g.stream, &gated, 0, gsz, &norm, gsz, &normed, 0, gsz, n_group, gsz, 1e-5).unwrap();
+                    g.stream.synchronize().unwrap();
+                    want_conv.extend(conv_out.to_vec().unwrap());
+                    want_y.extend(y.to_vec().unwrap());
+                    want_gated.extend(normed.to_vec().unwrap());
+                }
+                // The piece at once.
+                let ab = up(&a);
+                let (conv_out, y, gated) = (zeros(tokens * ch), zeros(tokens * d_inner), zeros(tokens * d_inner));
+                let (sp, da) = (zeros(tokens * n_head), zeros(tokens * n_head));
+                pn.conv(&g.stream, tokens, layout, &ab, &batch_states.0, &cw, &cb, &conv_out, pos == 0).unwrap();
+                pn.step_widths(&g.stream, tokens, layout, &ab, &dtb, &a_param, &sp, &da).unwrap();
+                pn.scan_with(&g.stream, channels, tokens, layout, &batch_states.1, &conv_out, &sp, &da, &d_param, &y, pos == 0).unwrap();
+                pn.swiglu(&g.stream, tokens, &ab, n_in, &y, &gated, d_inner).unwrap();
+                pn.rms_norm_groups(&g.stream, tokens, &gated, &norm, n_group, gsz, 1e-5).unwrap();
+                g.stream.synchronize().unwrap();
+                same(&conv_out.to_vec().unwrap(), &want_conv, &format!("convolution, {what}"));
+                same(&y.to_vec().unwrap(), &want_y, &format!("state update, {what}"));
+                same(&gated.to_vec().unwrap(), &want_gated, &format!("gate and norm, {what}"));
+                same(&batch_states.0.to_vec().unwrap(), &one_states.0.to_vec().unwrap(), &format!("convolution state, {what}"));
+                same(&batch_states.1.to_vec().unwrap(), &one_states.1.to_vec().unwrap(), &format!("state, {what}"));
+                pos += tokens;
+            }
+        }
+    }
+}
+
+/// The router and the combination of the experts for a batch, against the single-token kernels, with many tied scores.
+#[test]
+fn batched_router_and_combination_equal_the_single_token_kernels() {
+    let Some(g) = gpu() else { return };
+    let pn = PrefillNemotron::new(&g.device).unwrap();
+    let mut rng = Rng(47);
+    let (ne, used, tokens, n) = (128usize, 6usize, 70usize, 2688usize);
+    let logits: Vec<f32> = (0..tokens * ne)
+        .map(|i| {
+            let levels = [3u64, 8, 40, 1 << 20][(i / ne) % 4];
+            (rng.next() % levels) as f32 / levels as f32 * 6.0 - 3.0
+        })
+        .collect();
+    let bias: Vec<f32> = (0..ne).map(|_| (rng.next() % 4) as f32 * 0.25).collect();
+    let (lb, bb) = (g.device.upload(&logits).unwrap(), g.device.upload(&bias).unwrap());
+    let (chosen, weights) = (g.device.alloc_zeroed::<i32>(tokens * used).unwrap(), g.device.alloc_zeroed::<f32>(tokens * used).unwrap());
+    pn.route(&g.stream, tokens, &lb, &bb, &chosen, &weights, ne, used, true, 2.5).unwrap();
+    g.stream.synchronize().unwrap();
+    let (mut want_chosen, mut want_weights) = (Vec::new(), Vec::new());
+    for t in 0..tokens {
+        let lt = g.device.upload(&logits[t * ne..(t + 1) * ne]).unwrap();
+        let (c, w) = (g.device.alloc_zeroed::<i32>(used).unwrap(), g.device.alloc_zeroed::<f32>(used).unwrap());
+        g.nem.route(&g.stream, &lt, &bb, &c, &w, ne, used, true, 2.5).unwrap();
+        g.stream.synchronize().unwrap();
+        want_chosen.extend(c.to_vec().unwrap());
+        want_weights.extend(w.to_vec().unwrap());
+    }
+    assert_eq!(chosen.to_vec().unwrap(), want_chosen, "chosen experts");
+    same(&weights.to_vec().unwrap(), &want_weights, "expert weights");
+
+    let heads = random(&mut rng, tokens * used * n, 3.0);
+    let shared = random(&mut rng, tokens * n, 2.0);
+    let (hb, sb, ob) = (g.device.upload(&heads).unwrap(), g.device.upload(&shared).unwrap(), g.device.alloc_zeroed::<f32>(tokens * n).unwrap());
+    pn.combine(&g.stream, tokens, &hb, &weights, &sb, &ob, n, used).unwrap();
+    g.stream.synchronize().unwrap();
+    let mut want = Vec::new();
+    for t in 0..tokens {
+        let h = g.device.upload(&heads[t * used * n..(t + 1) * used * n]).unwrap();
+        let w = g.device.upload(&want_weights[t * used..(t + 1) * used]).unwrap();
+        let s = g.device.upload(&shared[t * n..(t + 1) * n]).unwrap();
+        let o = g.device.alloc_zeroed::<f32>(n).unwrap();
+        g.nem.combine(&g.stream, &h, &w, &s, &o, n, used).unwrap();
+        g.stream.synchronize().unwrap();
+        want.extend(o.to_vec().unwrap());
+    }
+    same(&ob.to_vec().unwrap(), &want, "combination of the experts");
+}
+
+/// The experts of a batch: the grouping by expert covers every entry once in tiles of one expert, and the projections of both directions (an input per token, an
+/// input per entry) equal the single-token ones, with experts that more entries chose than a tile holds and experts that none did.
+#[test]
+fn batched_expert_projections_equal_the_single_token_kernel() {
+    let Some(g) = gpu() else { return };
+    let pn = PrefillNemotron::new(&g.device).unwrap();
+    let pq = PrefillQ2::new(&g.device).unwrap();
+    let mut rng = Rng(53);
+    let (n_experts, used) = (11usize, 6usize);
+    for &(rows, cols) in &[(1856usize, 2688usize), (2688, 1856), (130, 192)] {
+        let (mut packed, mut scales) = (Vec::new(), Vec::new());
+        for _ in 0..n_experts {
+            let trits: Vec<i8> = (0..rows * cols).map(|_| rng.trit()).collect();
+            packed.extend_from_slice(&pack_matrix(&trits, rows, cols));
+            scales.extend((0..rows * cols / 64).map(|_| f32_to_f16(rng.unit() * 0.1)));
+        }
+        let experts = BlockScaledExperts::new(&g.device, &packed, &scales, n_experts, rows, cols).unwrap();
+        for &tokens in &[1usize, 5, 40, 100] {
+            let n = tokens * used;
+            // Expert 3 takes the first slot of every token, expert 7 is never chosen.
+            let chosen_host: Vec<i32> =
+                (0..n).map(|e| if e % used == 0 { 3 } else { [0, 1, 2, 4, 5, 6, 8, 9, 10][(rng.next() % 9) as usize] }).collect();
+            let chosen = g.device.upload(&chosen_host).unwrap();
+            for per_entry in [false, true] {
+                let inputs = if per_entry { n } else { tokens };
+                let x: Vec<f32> = (0..inputs * cols).map(|i| rng.unit() * if i % 71 == 5 { 20.0 } else { 2.0 }).collect();
+                let xb = g.device.upload(&x).unwrap();
+                // Token by token.
+                let mut want = Vec::new();
+                for t in 0..tokens {
+                    let slots = if per_entry { used } else { 1 };
+                    let first = if per_entry { t * used } else { t };
+                    let (qs, d) = (g.device.alloc_zeroed::<i8>(slots * cols).unwrap(), g.device.alloc_zeroed::<f32>(slots * cols / 32).unwrap());
+                    let xt = g.device.upload(&x[first * cols..(first + slots) * cols]).unwrap();
+                    g.q2.quantize(&g.stream, &xt, &qs, &d, slots * cols).unwrap();
+                    let c = g.device.upload(&chosen_host[t * used..(t + 1) * used]).unwrap();
+                    let out = g.device.alloc_zeroed::<f32>(used * rows).unwrap();
+                    let (qs_stride, d_stride) = if per_entry { (cols, cols / 32) } else { (0, 0) };
+                    g.nem.expert_gemv(&g.stream, &experts, &c, used, &qs, qs_stride, &d, d_stride, &out, rows).unwrap();
+                    g.stream.synchronize().unwrap();
+                    want.extend(out.to_vec().unwrap());
+                }
+                // The batch.
+                let acts = g.device.alloc_zeroed::<u32>(activation_pair_words(inputs, cols)).unwrap();
+                pq.quantize(&g.stream, &xb, &acts, inputs, cols).unwrap();
+                let tile = EXPERT_TILE_ENTRIES;
+                let entries = g.device.upload(&vec![-1i32; n]).unwrap();
+                let tiles = g.device.upload(&vec![-1i32; expert_tile_words(n, n_experts, tile)]).unwrap();
+                pn.group(&g.stream, &chosen, &entries, &tiles, n, n_experts, tile).unwrap();
+                let out = g.device.upload(&vec![f32::NAN; n * rows]).unwrap();
+                let act_div = if per_entry { 1 } else { used };
+                pq.gemm_experts(&g.stream, &experts, n, &tiles, &entries, &acts, act_div, &out, rows).unwrap();
+                g.stream.synchronize().unwrap();
+                let what = format!("{rows} x {cols}, {tokens} tokens, input per {}", if per_entry { "entry" } else { "token" });
+                let (ev, tv) = (entries.to_vec().unwrap(), tiles.to_vec().unwrap());
+                let count = tv[0] as usize;
+                assert!(count <= expert_tile_bound(n, n_experts, tile), "{what}: {count} tiles");
+                let mut seen = vec![false; n];
+                for k in 0..count {
+                    let (expert, first, len) = (tv[4 + 4 * k], tv[5 + 4 * k] as usize, tv[6 + 4 * k] as usize);
+                    assert!(len >= 1 && len <= tile, "{what}: tile {k} holds {len} entries");
+                    for &e in &ev[first..first + len] {
+                        assert_eq!(chosen_host[e as usize], expert, "{what}: entry {e} in tile {k}");
+                        assert!(!seen[e as usize], "{what}: entry {e} twice");
+                        seen[e as usize] = true;
+                    }
+                }
+                assert!(seen.iter().all(|&s| s), "{what}: an entry is in no tile");
+                same(&out.to_vec().unwrap(), &want, &what);
+            }
+        }
+    }
+}
+
+/// The key-value append of a batch against the single-token kernel, and the copy of the queries.
+#[test]
+fn batched_key_value_append_equals_the_single_token_kernel() {
+    let Some(g) = gpu() else { return };
+    let pn = PrefillNemotron::new(&g.device).unwrap();
+    let mut rng = Rng(59);
+    let (nkv, hd, cache_len, q_dim, tokens, first) = (2usize, 128usize, 64usize, 32 * 128usize, 13usize, 30usize);
+    let rows = q_dim + 2 * nkv * hd;
+    let qkv = random(&mut rng, tokens * rows, 4.0);
+    let cache = || g.device.alloc_zeroed::<u16>(nkv * cache_len * hd).unwrap();
+    let (one_k, one_v, k, v) = (cache(), cache(), cache(), cache());
+    for t in 0..tokens {
+        let qb = g.device.upload(&qkv[t * rows..(t + 1) * rows]).unwrap();
+        let pb = g.device.upload(&[(first + t) as i32]).unwrap();
+        g.nem.kv_append(&g.stream, &qb, &pb, &one_k, &one_v, nkv, hd, cache_len, q_dim).unwrap();
+        g.stream.synchronize().unwrap();
+    }
+    let qb = g.device.upload(&qkv).unwrap();
+    let pb = g.device.upload(&(0..tokens).map(|t| (first + t) as i32).collect::<Vec<_>>()).unwrap();
+    let q = g.device.alloc_zeroed::<f32>(tokens * q_dim).unwrap();
+    pn.kv_append(&g.stream, tokens, &qb, &pb, &q, &k, &v, nkv, hd, cache_len, q_dim).unwrap();
+    g.stream.synchronize().unwrap();
+    assert_eq!(k.to_vec().unwrap(), one_k.to_vec().unwrap(), "key cache");
+    assert_eq!(v.to_vec().unwrap(), one_v.to_vec().unwrap(), "value cache");
+    let want_q: Vec<f32> = qkv.chunks_exact(rows).flat_map(|r| r[..q_dim].to_vec()).collect();
+    same(&q.to_vec().unwrap(), &want_q, "queries");
 }

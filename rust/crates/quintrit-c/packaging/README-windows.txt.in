@@ -1,0 +1,32 @@
+Quintrit C library @VERSION@ (@PLATFORM@)
+
+Ternary language models on CPUs, from C and C++. No Rust toolchain is needed to use this library.
+
+Contents
+  include\     quintrit.h (C99 and C++), quintrit.hpp (optional header-only C++11 wrapper)
+  lib\         quintrit_c.dll with its import library quintrit_c.dll.lib, the static library quintrit_c.lib,
+               files for CMake
+  examples\    C and C++ programs with a CMakeLists.txt
+
+Requirements: a 64-bit Windows and the MSVC compiler (Visual Studio or its Build Tools). The instruction set (AVX2 or
+AVX-512) is chosen when the program starts. This library runs on the CPU; NVIDIA GPU support needs a build from source.
+
+Try it with CMake 3.14 or newer, from the directory of this file
+  cmake -S examples -B build
+  cmake --build build --config Release
+  ctest --test-dir build -C Release --output-on-failure     (CMake 3.20 or newer; otherwise run ctest inside build\)
+  build\Release\c_generate.exe model.gguf
+  build\Release\cpp_generate.exe model.gguf "Why is the sky blue?"
+
+Your own program, in an "x64 Native Tools Command Prompt", from the directory of this file
+  C, DLL               cl /O2 /Iinclude app.c lib\quintrit_c.dll.lib
+                       copy lib\quintrit_c.dll .          (the DLL must be next to app.exe or on the PATH)
+  C, static library    cl /O2 /Iinclude app.c lib\quintrit_c.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib
+  C++                  add /EHsc, for example: cl /O2 /EHsc /Iinclude app.cpp lib\quintrit_c.dll.lib
+
+CMake: pass -DCMAKE_PREFIX_PATH=<directory of this file> and write
+  find_package(quintrit CONFIG REQUIRED)
+  target_link_libraries(app PRIVATE quintrit::quintrit)            (or quintrit::quintrit_static)
+
+Documentation: https://github.com/velurex-labs/quintrit/blob/main/docs/guides/c-cpp.md
+License: Apache-2.0, see LICENSE, NOTICE and THIRD_PARTY_LICENSES.md.

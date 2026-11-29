@@ -20,6 +20,7 @@
 //! Loading a model prints nothing unless the application calls [`set_verbose`]`(true)`; the `quintrit` CLI does.
 
 pub mod attention;
+pub mod batch;
 pub mod config;
 pub(crate) mod dispatch;
 pub mod engine;
@@ -38,7 +39,10 @@ pub mod validate;
 pub mod verbosity;
 
 pub use config::{ActivationType, ModelArchitecture, ModelConfig, Numerics, RopeConfig, RopeMode};
-pub use engine::{format_chat_prompt, BenchmarkReport, ChatMessage, GenerationStats, InferenceEngine};
+pub use engine::{
+    default_chat_stop_sequences, format_chat_prompt, BenchmarkReport, ChatMessage, FinishReason, GenerationOutcome,
+    GenerationStats, InferenceEngine,
+};
 pub use kv_cache::KVCache;
 pub use layer::{
     dispatch_ternary_layer, dispatch_weight_from_i2_s, LinearLayer, QuintritLayer, TernaryGemvLayer,

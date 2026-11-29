@@ -10,13 +10,28 @@ text). The runtime examples need a ternary GGUF model; the kernel examples need 
 | Language | Kernel level | Runtime level | Build and run |
 |---|---|---|---|
 | Rust | [`rust/src/bin/gemv.rs`](rust/src/bin/gemv.rs) | [`rust/src/bin/generate.rs`](rust/src/bin/generate.rs), on a GPU: [`rust/src/bin/generate_gpu.rs`](rust/src/bin/generate_gpu.rs) | `cd rust && cargo run --release --bin gemv` and `cargo run --release --bin generate -- model.gguf` |
-| C | [`c/gemv.c`](c/gemv.c) | [`c/generate.c`](c/generate.c), on a GPU: [`c/generate_gpu.c`](c/generate_gpu.c) | CMake, see below |
-| C++ | [`cpp/gemv.cpp`](cpp/gemv.cpp) | [`cpp/generate.cpp`](cpp/generate.cpp), on a GPU: [`cpp/generate_gpu.cpp`](cpp/generate_gpu.cpp) | CMake, see below |
+| C | [`c/gemv.c`](c/gemv.c) | [`c/generate.c`](c/generate.c), on a GPU: [`c/generate_gpu.c`](c/generate_gpu.c) | make or CMake, see below |
+| C++ | [`cpp/gemv.cpp`](cpp/gemv.cpp) | [`cpp/generate.cpp`](cpp/generate.cpp), on a GPU: [`cpp/generate_gpu.cpp`](cpp/generate_gpu.cpp) | make or CMake, see below |
 | Python | [`python/gemv.py`](python/gemv.py) | [`python/generate.py`](python/generate.py), on a GPU: [`python/generate_gpu.py`](python/generate_gpu.py) | install `quintrit`, then `python python/gemv.py` (see below) |
+
+## HTTP server
+
+[`server/`](server/README.md) talks to a running [`quintrit-server`](../docs/guides/server.md) with `curl` and with the
+OpenAI package for Python.
 
 ## C and C++
 
-The C and C++ examples are built by the CMake project in this directory, which builds the C library with cargo:
+**Without Rust:** the `quintrit-c-<platform>` archive of a release holds these examples next to the prebuilt library.
+In its `examples/` directory `make test` builds them (Linux), or in its root `cmake -S examples -B build` (Linux and
+Windows). The same archive serves the examples of this directory:
+
+```bash
+make QUINTRIT=/path/to/quintrit-c-linux-x86_64 test                        # Linux
+cmake -S . -B build -DQUINTRIT_PREBUILT=/path/to/quintrit-c-linux-x86_64   # then build as below
+```
+
+**From source:** without `QUINTRIT_PREBUILT` the CMake project in this directory builds the C library with cargo
+(Rust 1.98 or newer and CMake 3.14 or newer):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -25,7 +40,8 @@ ctest --test-dir build -C Release --output-on-failure     # runs the kernel exam
 build/c_generate model.gguf                                # on Windows: build/Release/c_generate.exe
 ```
 
-Rust 1.98 or newer and CMake 3.14 or newer are required.
+The C and C++ `generate` examples take the model file and an optional question; they build the prompt in the chat format
+of the model.
 
 ## NVIDIA GPU
 

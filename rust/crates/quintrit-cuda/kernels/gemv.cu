@@ -19,6 +19,7 @@
 //
 // The row count must be a multiple of R * WARPS (the host chooses a configuration that tiles the matrix).
 #include "ggml_silu.cuh"
+#include "post_scale.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -152,7 +153,7 @@ __device__ __forceinline__ void gemv_body(const uint32_t* __restrict__ w, const 
                     const bool is_q = row < ep.q_rows;
                     const int local = is_q ? row : row - ep.q_rows;
                     const int e = local % ep.head_dim;
-                    const float ps = (is_q ? ep.ws_q : ep.ws_k) / s;
+                    const float ps = post_scale(is_q ? ep.ws_q : ep.ws_k, s);
                     const float x0 = r0 * ps, x1 = r1 * ps;
                     float o0 = x0, o1 = x1;
                     if (e < ep.rope_dims) {
@@ -170,7 +171,7 @@ __device__ __forceinline__ void gemv_body(const uint32_t* __restrict__ w, const 
                     }
                 } else {
                     const int local = row - ep.q_rows - ep.kv_rows, e = local % ep.head_dim;
-                    const float ps = ep.ws_v / s;
+                    const float ps = post_scale(ep.ws_v, s);
                     const size_t at = ((size_t)(local / ep.head_dim) * ep.L_alloc + pos) * ep.head_dim + e;
                     ep.Vw[at] = __float2half(r0 * ps);
                     ep.Vw[at + 1] = __float2half(r1 * ps);
@@ -186,7 +187,7 @@ __device__ __forceinline__ void gemv_body(const uint32_t* __restrict__ w, const 
         float m = 0.f;
         if (lane == 0) {
             const float s = ep.act_scale[0];
-            const float psg = ep.ws_gate / s, psu = ep.ws_up / s;
+            const float psg = post_scale(ep.ws_gate, s), psu = post_scale(ep.ws_up, s);
 #pragma unroll
             for (int pr = 0; pr < R / 2; ++pr) {
                 const float g = static_cast<float>(acc[2 * pr] - act_sum[0]) * psg, u = static_cast<float>(acc[2 * pr + 1] - act_sum[0]) * psu;

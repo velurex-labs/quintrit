@@ -337,11 +337,9 @@ struct ExpertSort {
 
 // Routing of one token (Moe::forward): probs = sigmoid(logits), sel = probs + bias, the experts in descending order of sel with the tie order of libstdc++'s
 // std::sort, the first n_used with their probabilities, normalized (sum in double, at least 6.103515625e-5) and scaled. One thread; ne at most 256.
-extern "C" __global__ void moe_route(const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ chosen, float* __restrict__ weights, int ne,
-                                     int n_used, int norm_weights, float weights_scale) {
-    if (threadIdx.x != 0) return;
-    __shared__ float probs[256], sel[256];
-    __shared__ int order[256];
+__device__ __forceinline__ void moe_route_body(const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ chosen,
+                                               float* __restrict__ weights, int ne, int n_used, int norm_weights, float weights_scale, float* probs, float* sel,
+                                               int* order) {
     for (int e = 0; e < ne; ++e) {
         probs[e] = sigmoid_dev(logits[e]);
         sel[e] = __fadd_rn(probs[e], bias[e]);
@@ -365,6 +363,14 @@ extern "C" __global__ void moe_route(const float* __restrict__ logits, const flo
         for (int i = 0; i < n_used; ++i) w[i] = __fmul_rn(w[i], weights_scale);
     }
     for (int i = 0; i < n_used; ++i) weights[i] = w[i];
+}
+
+extern "C" __global__ void moe_route(const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ chosen, float* __restrict__ weights, int ne,
+                                     int n_used, int norm_weights, float weights_scale) {
+    if (threadIdx.x != 0) return;
+    __shared__ float probs[256], sel[256];
+    __shared__ int order[256];
+    moe_route_body(logits, bias, chosen, weights, ne, n_used, norm_weights, weights_scale, probs, sel, order);
 }
 
 // Block-scaled projection of the selected experts, one grid row per slot: the expert of slot y is chosen[y]; its matrix starts chosen[y] * (rows * row_words) words /

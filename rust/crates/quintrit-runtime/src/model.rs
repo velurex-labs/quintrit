@@ -264,6 +264,25 @@ pub struct QuintritModel {
 }
 
 impl QuintritModel {
+    /// Largest context window a [`KVCache`] of this model holds, in tokens: the one the model declares, and for a
+    /// hybrid model at most [`crate::hybrid::MAX_HYBRID_CONTEXT`]. It describes a model whose weights are on the CPU;
+    /// a GPU session has the limit of its weights.
+    pub fn max_context(&self) -> usize {
+        match &self.hybrid {
+            Some(_) => crate::hybrid::context_len(&self.config),
+            None => self.config.max_position_embeddings,
+        }
+    }
+
+    /// An empty [`KVCache`] of `positions` positions in the shape this model needs; a hybrid model also gets its
+    /// recurrent state. Every session of a model on the CPU takes its cache from here.
+    pub fn new_kv_cache(&self, positions: usize) -> Result<KVCache, String> {
+        match &self.hybrid {
+            Some(hybrid) => hybrid.new_kv_cache(&self.config, positions),
+            None => KVCache::try_new(self.config.num_hidden_layers, positions, self.config.num_key_value_heads, self.config.head_dim),
+        }
+    }
+
     /// Updates execution thread count across all transformer blocks and output projection.
     pub fn set_num_threads(&mut self, threads: usize) {
         for block in &mut self.blocks {

@@ -91,7 +91,7 @@ is in numpy order (`(rows, cols)`), `TensorInfo.ggml_shape` is the stored order.
 model = quintrit.Model.load("models/Falcon3-1B-Instruct-1.58bit", threads=8)   # file or directory
 print(model.config["num_hidden_layers"], model.context_length, model.kernel)
 
-prompt = "<|user|>\nWhat is ternary computing?\n<|assistant|>\n"
+prompt = model.format_chat([{"role": "user", "content": "What is ternary computing?"}])
 text = model.generate(prompt, max_tokens=64)             # greedy (temperature=0): deterministic
 
 for piece in model.stream(prompt, max_tokens=64, temperature=0.8, top_p=0.9, seed=1):
@@ -104,6 +104,9 @@ model.chat([{"role": "user", "content": "Hello"}], max_tokens=32)
 
 * `generate` and `stream` take `max_tokens`, `temperature` (0 = greedy), `top_k`, `top_p`, `seed` and `stop` (a string
   or a list of strings; the text ends before the first match). Ctrl-C interrupts a running generation.
+* `format_chat` builds the prompt in the chat format of the model and `chat` generates the reply to a list of messages.
+  A generation ends at the end-of-sequence token of the model, except in the `llama` format, which goes on to the next
+  turn: pass `stop="###"` there.
 * A model has one context. Every `generate` / `stream` call starts from an empty context; starting a new one (or calling
   `reset()` / `logits()`) invalidates a stream that is still open, and its next step raises `StaleStreamError`.
 * `TokenStream` exposes `text`, `token_ids`, `n_tokens`, `finish_reason` (`length`, `eos`, `stop`, `context`, `closed`)

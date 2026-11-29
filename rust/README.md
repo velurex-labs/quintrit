@@ -10,6 +10,7 @@ The code of Quintrit. Overview, documentation and examples are in the [repositor
 | [`quintrit-bitnet`](crates/quintrit-bitnet/README.md) | Rust transcription of the 4-trit BitNet kernels, the baseline for kernel comparisons (Rust only) |
 | [`quintrit-runtime`](crates/quintrit-runtime/README.md) | Transformer engine, KV cache, tokenizer, sampling and the `quintrit` command-line tool |
 | [`quintrit-c`](crates/quintrit-c/README.md) | C ABI (`quintrit_c` library, `include/quintrit.h`) and the C++ wrapper `include/quintrit.hpp` |
+| [`quintrit-server`](crates/quintrit-server/README.md) | HTTP server with an OpenAI-compatible API (`quintrit-server` program) |
 | [`quintrit-py`](crates/quintrit-py/README.md) | Python package `quintrit` (PyO3 and maturin) |
 | [`quintrit-cuda`](crates/quintrit-cuda/README.md) | Optional NVIDIA GPU backend: CUDA kernels and a driver layer (not in the default build) |
 

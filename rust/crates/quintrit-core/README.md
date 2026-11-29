@@ -47,7 +47,7 @@ Add `quintrit-core` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-quintrit-core = "0.2"
+quintrit-core = "0.3"
 ```
 
 ### Example Usage

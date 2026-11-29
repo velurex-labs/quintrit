@@ -2,7 +2,7 @@
 //! attention layer without rotary embedding and the mixture-of-experts layer. Every kernel is bit-identical to the CPU runtime; the kernel file says which routine
 //! each one follows.
 
-use crate::device::{Args, Device, DeviceBuffer, Function, Stream};
+use crate::device::{Arena, Args, Device, DeviceBuffer, Function, Stream, Upload};
 use crate::error::{Error, Result};
 use crate::pack::row_bytes;
 use crate::q2::SCALE_BLOCK;
@@ -24,11 +24,16 @@ pub struct Q8Matrix {
 
 impl Q8Matrix {
     /// Uploads a matrix; `cols` must be a multiple of 32 and divisible by 4 times 8 for the kernel's loads (a multiple of 32 is enough).
-    pub fn new(device: &Device, qs: &[i8], scales_f16: &[u16], rows: usize, cols: usize) -> Result<Q8Matrix> {
+    pub fn new(device: &impl Upload, qs: &[i8], scales_f16: &[u16], rows: usize, cols: usize) -> Result<Q8Matrix> {
         if rows == 0 || cols == 0 || cols % 32 != 0 || qs.len() != rows * cols || scales_f16.len() != rows * cols / 32 {
             return Err(Error::InvalidArgument(format!("a {rows} x {cols} Q8_0 matrix needs {} codes and {} scales", rows * cols, rows * cols / 32)));
         }
         Ok(Q8Matrix { qs: device.upload(qs)?, scales: device.upload(scales_f16)?, rows, cols })
+    }
+
+    /// The bytes a matrix of `rows x cols` values takes of an [`Arena`].
+    pub fn arena_bytes(rows: usize, cols: usize) -> usize {
+        Arena::bytes_for(rows * cols) + Arena::bytes_for(rows * cols / 32 * 2)
     }
 
     /// Rows of the matrix.
@@ -44,22 +49,27 @@ impl Q8Matrix {
 
 /// The experts of a mixture-of-experts layer, stacked: `n` block-scaled matrices of `rows x cols` weights in the planar layout.
 pub struct BlockScaledExperts {
-    packed: DeviceBuffer<u8>,
-    scales: DeviceBuffer<u16>,
+    pub(crate) packed: DeviceBuffer<u8>,
+    pub(crate) scales: DeviceBuffer<u16>,
     n: usize,
-    rows: usize,
-    cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
 }
 
 impl BlockScaledExperts {
     /// Uploads the experts: `packed` holds the matrices one after the other (`rows * row_bytes(cols)` bytes each), `scales_f16` their `rows * cols / 64` scales.
-    pub fn new(device: &Device, packed: &[u8], scales_f16: &[u16], n: usize, rows: usize, cols: usize) -> Result<BlockScaledExperts> {
+    pub fn new(device: &impl Upload, packed: &[u8], scales_f16: &[u16], n: usize, rows: usize, cols: usize) -> Result<BlockScaledExperts> {
         if n == 0 || rows == 0 || cols == 0 || cols % SCALE_BLOCK != 0 || packed.len() != n * rows * row_bytes(cols) || scales_f16.len() != n * rows * (cols / SCALE_BLOCK) {
             return Err(Error::InvalidArgument(format!("{n} experts of {rows} x {cols} weights do not match the given packed weights and scales")));
         }
         // The weights are regrouped like those of a `BlockScaledMatrix` (the experts are `n * rows` rows one after the other) but the rows are not padded: the experts are
         // most of the device memory of the model.
         Ok(BlockScaledExperts { packed: device.upload(&crate::q2::group_blocks(packed, n * rows, cols, false))?, scales: device.upload(scales_f16)?, n, rows, cols })
+    }
+
+    /// The bytes `n` experts of `rows x cols` weights take of an [`Arena`].
+    pub fn arena_bytes(n: usize, rows: usize, cols: usize) -> usize {
+        Arena::bytes_for(n * rows * row_bytes(cols)) + Arena::bytes_for(n * rows * (cols / SCALE_BLOCK) * 2)
     }
 
     /// Number of experts.

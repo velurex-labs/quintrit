@@ -6,10 +6,11 @@
 use quintrit_format::decoders::i2_s::pack_gguf_i2_s;
 use quintrit_runtime::attention::AttentionBlock;
 use quintrit_runtime::config::{ActivationType, ModelArchitecture, ModelConfig, Numerics};
-use quintrit_runtime::engine::{find_safe_flush_index, format_chat_prompt, ChatMessage};
+use quintrit_runtime::engine::{default_chat_stop_sequences, find_safe_flush_index, format_chat_prompt, ChatMessage};
 use quintrit_runtime::kv_cache::KVCache;
+use quintrit_runtime::batch::BatchScratch;
 use quintrit_runtime::layer::{
-    dispatch_weight_from_i2_s, forward_linear_pair, forward_linear_triple, LinearLayer,
+    dispatch_weight_from_i2_s, forward_linear_pair, forward_linear_triple, BlockScaledLayer, LinearLayer,
     TernaryKernelType,
 };
 use quintrit_runtime::model::{QuintritModel, TransformerBlock};
@@ -499,10 +500,34 @@ fn chat_templates_per_architecture() {
         "a final assistant turn has no newline after the end-of-sequence token"
     );
     assert_eq!(
-        format_chat_prompt(&msgs[..2], ModelArchitecture::BitNet),
+        format_chat_prompt(&msgs, ModelArchitecture::BitNet),
+        "System: be brief<|eot_id|>User: hi<|eot_id|>Assistant: hello<|eot_id|>User: x<|eot_id|>Assistant: ",
+        "the chat template of the model publisher; an unknown role is the user"
+    );
+    let padded = [ChatMessage { role: " USER ".into(), content: " \n What is the capital of France?\n\n".into(), name: None }];
+    assert_eq!(
+        format_chat_prompt(&padded, ModelArchitecture::BitNet),
+        "User: What is the capital of France?<|eot_id|>Assistant: ",
+        "surrounding whitespace of a content is removed and no beginning-of-text marker is written"
+    );
+    assert_eq!(format_chat_prompt(&[], ModelArchitecture::BitNet), "Assistant: ");
+    assert_eq!(
+        format_chat_prompt(&msgs[..2], ModelArchitecture::Llama),
         "### System:\nbe brief\n\n### User:\nhi\n\n### Assistant:\n"
     );
     assert_eq!(format_chat_prompt(&[], ModelArchitecture::Llama), "### Assistant:\n");
+}
+
+#[test]
+fn default_chat_stop_sequences_per_architecture() {
+    assert_eq!(default_chat_stop_sequences(ModelArchitecture::BitNet), ["<|eot_id|>", "<|end_of_text|>"]);
+    let llama = default_chat_stop_sequences(ModelArchitecture::Llama);
+    assert!(llama.contains(&"###") && llama.contains(&"User:") && llama.contains(&"<|eot_id|>"));
+    let falcon = default_chat_stop_sequences(ModelArchitecture::Falcon3);
+    assert!(falcon.contains(&"<|endoftext|>") && !falcon.contains(&"###"));
+    for arch in [ModelArchitecture::Qwen3, ModelArchitecture::Qwen35, ModelArchitecture::NemotronHMoe] {
+        assert_eq!(default_chat_stop_sequences(arch), ["<|im_end|>", "<|im_start|>", "<|endoftext|>"]);
+    }
 }
 
 #[test]
@@ -1155,4 +1180,157 @@ fn metadata_check_rejects_unknown_keys_and_unsupported_values() {
     assert!(with(("tokenizer.ggml.model", MetaValue::Str("llama"))).is_err());
     assert!(with(("llama.expert_group_count", MetaValue::U32(8))).is_err());
     assert!(with(("prism.hadamard.unknown", MetaValue::U32(1))).is_err());
+}
+
+/// Whether the AVX-512 token kernels of the 64-row layout run here.
+fn avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return quintrit_core::lut::avx512_supported();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// A tiny model whose projections (and, with `q2_embedding`, whose embedding table and head) are block-scaled, with
+/// the per-head query and key norms of the Qwen3 family.
+fn tiny_block_scaled_model(cfg: ModelConfig, threads: usize, q2_embedding: bool) -> QuintritModel {
+    let (h, i, hd) = (cfg.hidden_size, cfg.intermediate_size, cfg.head_dim);
+    let (qd, kvd) = (cfg.num_attention_heads * hd, cfg.num_key_value_heads * hd);
+    let mut rng = Rng::new(33);
+    let norm = |rng: &mut Rng, n: usize| rng.floats(n, 0.2).iter().map(|v| v + 1.0).collect::<Vec<f32>>();
+    let layer = |rng: &mut Rng, rows: usize, cols: usize| {
+        let trits = rng.trits(rows * cols);
+        let scales = rng.floats(rows * cols / 64, 0.02).iter().map(|v| v + 0.025).collect();
+        LinearLayer::BlockScaled(BlockScaledLayer::new(&trits, scales, rows, cols, threads).unwrap())
+    };
+    let blocks = (0..cfg.num_hidden_layers)
+        .map(|_| {
+            let q = layer(&mut rng, qd, h);
+            let k = layer(&mut rng, kvd, h);
+            let v = layer(&mut rng, kvd, h);
+            let o = layer(&mut rng, h, qd);
+            let attn = AttentionBlock::new(q, k, v, o, None, &cfg).with_qk_norm(norm(&mut rng, hd), norm(&mut rng, hd));
+            TransformerBlock {
+                attn_norm: norm(&mut rng, h),
+                attn,
+                ffn_norm: norm(&mut rng, h),
+                gate_proj: layer(&mut rng, i, h),
+                up_proj: layer(&mut rng, i, h),
+                ffn_sub_norm: None,
+                down_proj: layer(&mut rng, h, i),
+                hidden_act: cfg.hidden_act,
+                rms_norm_eps: cfg.rms_norm_eps,
+                hidden_size: h,
+                intermediate_size: i,
+            }
+        })
+        .collect();
+    let (token_embeddings, embedding_layer) = if q2_embedding {
+        (Vec::new(), Some(layer(&mut rng, cfg.vocab_size, h)))
+    } else {
+        (rng.floats(cfg.vocab_size * h, 0.5).iter().map(|&v| f32_to_f16(v)).collect(), None)
+    };
+    let lm_head = q2_embedding.then(|| layer(&mut rng, cfg.vocab_size, h));
+    let output_norm = norm(&mut rng, h);
+    QuintritModel { output_norm, lm_head, lm_head_f16: None, embedding_layer, hybrid: None, token_embeddings, blocks, config: cfg }
+}
+
+/// The batched pass (`prefill_batch`, in calls of the given lengths and then the rest) must leave the KV cache of the
+/// token-by-token pass, bit for bit, so that the next token gets the same logits.
+fn assert_batched_prefill_equals_the_token_pass(model: &QuintritModel, positions: usize, calls: &[usize], what: &str) {
+    let cfg = &model.config;
+    let tokens: Vec<u32> = (0..positions + 1).map(|p| ((p * 7 + 3) % cfg.vocab_size) as u32).collect();
+    let cache = || KVCache::new(cfg.num_hidden_layers, positions + 2, cfg.num_key_value_heads, cfg.head_dim);
+    let mut reference = cache();
+    let mut scratch = InferenceScratchpad::new(cfg, positions + 2);
+    for (pos, &t) in tokens[..positions].iter().enumerate() {
+        model.prefill_token_with_scratchpad(t, pos, &mut reference, &mut scratch);
+    }
+    let mut want = vec![0.0f32; cfg.vocab_size];
+    model.forward_token_with_scratchpad(tokens[positions], positions, &mut reference, &mut scratch, &mut want);
+
+    let mut got_cache = cache();
+    let mut batch = BatchScratch::default();
+    let mut first = 0;
+    for &n in calls.iter().chain(std::iter::once(&positions)) {
+        let n = n.min(positions - first);
+        if n > 0 {
+            model.prefill_batch(&tokens[first..first + n], first, &mut got_cache, &mut batch);
+            first += n;
+        }
+    }
+    assert_eq!(first, positions);
+    assert_eq!(got_cache.len(), positions, "{what}");
+    for layer in 0..cfg.num_hidden_layers {
+        for pos in 0..positions {
+            for h in 0..cfg.num_key_value_heads {
+                let at = (layer, pos, h);
+                assert_eq!(got_cache.get_key(layer, pos, h), reference.get_key(layer, pos, h), "{what}: key {at:?}");
+                assert_eq!(got_cache.get_val(layer, pos, h), reference.get_val(layer, pos, h), "{what}: value {at:?}");
+            }
+        }
+    }
+    let mut got = vec![0.0f32; cfg.vocab_size];
+    model.forward_token_with_scratchpad(tokens[positions], positions, &mut got_cache, &mut scratch, &mut got);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&got), bits(&want), "{what}: logits of the next token");
+}
+
+#[test]
+fn batched_prefill_equals_the_token_pass_for_i2_s_models() {
+    use quintrit_runtime::attention::{KV_PADDING, SPLIT_KV_MIN_LEN};
+    let mut kinds = vec![TernaryKernelType::QuintritLut];
+    // The 64-row layout: its single-token pass needs AVX-512 on x86-64.
+    if !cfg!(target_arch = "x86_64") || avx512() {
+        kinds.push(TernaryKernelType::QuintritLutAVX512);
+    }
+    for kind in kinds {
+        for numerics in [Numerics::BitnetCpp, Numerics::LlamaCpp] {
+            let mut cfg = tiny_config();
+            cfg.numerics = numerics;
+            for threads in [1, 4] {
+                let model = tiny_model_cfg(kind, threads, cfg.clone());
+                let what = format!("{kind:?} {numerics:?} {threads} threads");
+                assert_batched_prefill_equals_the_token_pass(&model, 77, &[1, 31, 33], &what);
+            }
+        }
+        // Sub-layer norms and the squared ReLU of BitNet.
+        let mut cfg = tiny_config();
+        cfg.hidden_act = ActivationType::Relu2;
+        let mut model = tiny_model_cfg(kind, 3, cfg.clone());
+        let mut rng = Rng::new(5);
+        let (h, qd) = (cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim);
+        let kvd = cfg.num_key_value_heads * cfg.head_dim;
+        for (l, block) in model.blocks.iter_mut().enumerate() {
+            let norm = |rng: &mut Rng, n: usize| rng.floats(n, 0.2).iter().map(|v| v + 1.0).collect::<Vec<f32>>();
+            block.hidden_act = ActivationType::Relu2;
+            block.ffn_sub_norm = Some(norm(&mut rng, cfg.intermediate_size));
+            let s = 7000 + 10 * l as u64;
+            block.attn = AttentionBlock::new(
+                tiny_layer_with(kind, qd, h, s + 1, 3).0,
+                tiny_layer_with(kind, kvd, h, s + 2, 3).0,
+                tiny_layer_with(kind, kvd, h, s + 3, 3).0,
+                tiny_layer_with(kind, h, qd, s + 4, 3).0,
+                Some(norm(&mut rng, qd)),
+                &cfg,
+            );
+        }
+        assert_batched_prefill_equals_the_token_pass(&model, 50, &[2, 3], &format!("{kind:?} with sub-norms"));
+    }
+    // Past the length from which the attention splits the key/value axis as the reference does.
+    let model = tiny_model(4);
+    let positions = SPLIT_KV_MIN_LEN + KV_PADDING + 9;
+    assert_batched_prefill_equals_the_token_pass(&model, positions, &[200, 311, 40], "long context");
+}
+
+#[test]
+fn batched_prefill_equals_the_token_pass_for_block_scaled_models() {
+    for (numerics, q2_embedding) in [(Numerics::LlamaCpp, true), (Numerics::BitnetCpp, false)] {
+        let mut cfg = tiny_config();
+        cfg.numerics = numerics;
+        for threads in [1, 4] {
+            let model = tiny_block_scaled_model(cfg.clone(), threads, q2_embedding);
+            let what = format!("block-scaled {numerics:?} {threads} threads");
+            assert_batched_prefill_equals_the_token_pass(&model, 77, &[1, 17, 40], &what);
+        }
+    }
 }

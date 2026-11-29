@@ -191,9 +191,9 @@ extern "C" __global__ void __launch_bounds__(256) rms_norm_rows(const float* x, 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // Rotary embedding and KV append for the f32 result of the stacked q, k, v projection (rows q | k | v), as rope_kv in layer.cu without the post-scaling.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256) rope_kv_f32(const float* __restrict__ qkv, const float* __restrict__ cs_all, const int* __restrict__ pos_dev,
-                                                              float* __restrict__ q_out, __half* __restrict__ Kc, __half* __restrict__ Vc, int q_heads,
-                                                              int kv_heads, int head_dim, int rope_dims, int neox, int cache_len) {
+__device__ __forceinline__ void rope_kv_f32_body(const float* __restrict__ qkv, const float* __restrict__ cs_all, const int* __restrict__ pos_dev,
+                                                 float* __restrict__ q_out, __half* __restrict__ Kc, __half* __restrict__ Vc, int q_heads, int kv_heads,
+                                                 int head_dim, int rope_dims, int neox, int cache_len) {
     const int pos = pos_dev[0];
     const float* cs = cs_all + (size_t)pos * rope_dims;
     const int q_rows = q_heads * head_dim, kv_rows = kv_heads * head_dim;
@@ -229,6 +229,12 @@ extern "C" __global__ void __launch_bounds__(256) rope_kv_f32(const float* __res
         const int kvh = idx / head_dim, e = idx % head_dim;
         Vc[((size_t)kvh * cache_len + pos) * head_dim + e] = __float2half_rn(qkv[q_rows + kv_rows + idx]);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) rope_kv_f32(const float* __restrict__ qkv, const float* __restrict__ cs_all, const int* __restrict__ pos_dev,
+                                                              float* __restrict__ q_out, __half* __restrict__ Kc, __half* __restrict__ Vc, int q_heads,
+                                                              int kv_heads, int head_dim, int rope_dims, int neox, int cache_len) {
+    rope_kv_f32_body(qkv, cs_all, pos_dev, q_out, Kc, Vc, q_heads, kv_heads, head_dim, rope_dims, neox, cache_len);
 }
 
 // out[i] = silu(gate[i]) * up[i] for gate_up = [gate (n) | up (n)] (n a multiple of 8, the vector part of the CPU routine).

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Packs the command-line tool and the C library of one platform into release archives.
+"""Packs the programs and the C library of one platform into release archives.
 
-Usage (from the repository root, after `cargo build --release -p quintrit-runtime --bin quintrit` and
-`cargo build --profile release-unwind -p quintrit-c`):
+Usage (from the repository root, after `cargo build --release -p quintrit-runtime --bin quintrit`,
+`cargo build --release -p quintrit-server` and `cargo build --profile release-unwind -p quintrit-c`):
 
-    python .github/scripts/package.py --platform linux-x86_64 --out dist [--licenses THIRD_PARTY_LICENSES.md]
+    python .github/scripts/package.py --platform linux-x86_64 --out dist [--licenses LICENSES.md [--tool-licenses LICENSES.md]]
 
-It writes `quintrit-<platform>.<ext>` (the `quintrit` binary) and `quintrit-c-<platform>.<ext>` (headers, shared and
-static library). `.zip` is used for Windows platforms, `.tar.gz` for the others. The names carry no version on purpose,
+It writes `quintrit-<platform>.<ext>` (the programs `quintrit` and `quintrit-server`; `--tool-licenses` names their
+license list where it differs from that of the library) and `quintrit-c-<platform>.<ext>` (headers, shared and
+static library, a `README.txt` with the compile and link commands, the files for CMake and pkg-config, and the C and
+C++ examples). `--c-library-only` writes the second one alone; it needs only the library to be built. `.zip` is used for
+Windows platforms, `.tar.gz` for the others. The names carry no version on purpose,
 so that `https://github.com/<owner>/<repo>/releases/latest/download/quintrit-linux-x86_64.tar.gz` always names the newest
 release; the version is written into the `VERSION` file inside each archive. Only the Python standard library is used.
 """
@@ -31,6 +34,48 @@ def workspace_version() -> str:
     if not match:
         sys.exit("cannot read the version from rust/Cargo.toml")
     return match.group(1)
+
+
+def render(template: Path, out: Path, values: dict) -> Path:
+    """Writes `template` with every `@NAME@` replaced to `out` (with LF line ends) and returns `out`."""
+    text = template.read_text(encoding="utf-8")
+    for name, value in values.items():
+        text = text.replace(f"@{name}@", value)
+    left = re.search(r"@[A-Z]+@", text)
+    if left:
+        sys.exit(f"{template}: no value for {left.group(0)}")
+    out.write_bytes(text.encode("utf-8"))
+    return out
+
+
+def c_usage_files(platform: str, version: str, work: Path) -> dict:
+    """The files of the C library archive beside the headers and libraries: usage, build system files and examples."""
+    windows = platform.startswith("windows")
+    packaging = ROOT / "rust" / "crates" / "quintrit-c" / "packaging"
+    examples = ROOT / "examples"
+    major, minor = version.split(".")[:2]
+    requirements = "macOS" if platform.startswith("macos") else "glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or newer)"
+    values = {"VERSION": version, "MAJOR": major, "MINOR": minor, "PLATFORM": platform, "REQUIREMENTS": requirements}
+
+    readme = "README-windows.txt.in" if windows else "README-unix.txt.in"
+    files = {
+        "README.txt": render(packaging / readme, work / "_C_README.txt", values),
+        "lib/cmake/quintrit/quintrit-config.cmake": packaging / "quintrit-config.cmake",
+        "lib/cmake/quintrit/quintrit-config-version.cmake": render(
+            packaging / "quintrit-config-version.cmake.in", work / "_config-version.cmake", values
+        ),
+        "examples/CMakeLists.txt": examples / "CMakeLists.txt",
+    }
+    if not windows:
+        files["lib/pkgconfig/quintrit.pc"] = render(packaging / "quintrit.pc.in", work / "_quintrit.pc", values)
+        files["examples/Makefile"] = examples / "Makefile"
+    for language, suffix in (("c", "c"), ("cpp", "cpp")):
+        sources = sorted((examples / language).glob(f"*.{suffix}"))
+        if not sources:
+            sys.exit(f"no examples in {examples / language}")
+        for source in sources:
+            files[f"examples/{language}/{source.name}"] = source
+    return files
 
 
 def write_archive(out: Path, top: str, files: dict, windows: bool) -> Path:
@@ -57,7 +102,9 @@ def main() -> None:
     parser.add_argument("--platform", required=True, help="platform name used in the archive names, e.g. linux-x86_64")
     parser.add_argument("--out", required=True, type=Path, help="directory that receives the archives")
     parser.add_argument("--licenses", type=Path, help="third-party license list to include")
+    parser.add_argument("--tool-licenses", type=Path, help="third-party license list of the programs (default: --licenses)")
     parser.add_argument("--version", help="version to write into the archives (default: the workspace version)")
+    parser.add_argument("--c-library-only", action="store_true", help="write only the archive of the C library")
     args = parser.parse_args()
 
     windows = args.platform.startswith("windows")
@@ -70,25 +117,34 @@ def main() -> None:
     if args.licenses:
         common["THIRD_PARTY_LICENSES.md"] = args.licenses
 
-    # Command-line tool.
-    exe = "quintrit.exe" if windows else "quintrit"
-    cli = TARGET / "release" / exe
-    if not cli.is_file():
-        sys.exit(f"missing {cli}")
-    readme = args.out / "_README.txt"
-    readme.write_text(
-        "Quintrit command-line tool\n\n"
-        "Run `quintrit --help`, or generate text with a GGUF model that has ternary weights:\n\n"
-        f"    {exe} --model path/to/model.gguf --prompt \"What is ternary computing?\" --chat-template --temp 0.0\n\n"
-        "No installation and no Rust toolchain are needed; the instruction set (AVX2, AVX-512, NEON) is chosen when the\n"
-        "program starts. Documentation: https://github.com/velurex-labs/quintrit\n",
-        encoding="utf-8",
-    )
-    files = dict(common)
-    files[exe] = cli
-    files["README.txt"] = readme
-    cli_archive = write_archive(args.out, f"quintrit-{args.platform}", files, windows)
-    readme.unlink()
+    # The programs: the command-line tool and the HTTP server.
+    cli_archive = None
+    if not args.c_library_only:
+        suffix = ".exe" if windows else ""
+        exe, server = f"quintrit{suffix}", f"quintrit-server{suffix}"
+        for program in (exe, server):
+            if not (TARGET / "release" / program).is_file():
+                sys.exit(f"missing {TARGET / 'release' / program}")
+        readme = args.out / "_README.txt"
+        readme.write_text(
+            "Quintrit command-line tool and HTTP server\n\n"
+            "Run `quintrit --help`, or generate text with a GGUF model that has ternary weights:\n\n"
+            f"    {exe} --model path/to/model.gguf --prompt \"What is ternary computing?\" --chat-template --temp 0.0\n\n"
+            "Serve a model with a subset of the OpenAI API at http://127.0.0.1:8080, reachable from this machine only\n"
+            f"(`{server} --help` lists the options):\n\n"
+            f"    {server} --model path/to/model.gguf\n\n"
+            "No installation and no Rust toolchain are needed; the instruction set (AVX2, AVX-512, NEON) is chosen when the\n"
+            "program starts. Documentation: https://github.com/velurex-labs/quintrit\n",
+            encoding="utf-8",
+        )
+        files = dict(common)
+        if args.tool_licenses:
+            files["THIRD_PARTY_LICENSES.md"] = args.tool_licenses
+        for program in (exe, server):
+            files[program] = TARGET / "release" / program
+        files["README.txt"] = readme
+        cli_archive = write_archive(args.out, f"quintrit-{args.platform}", files, windows)
+        readme.unlink()
 
     # C library: headers plus the shared and the static library of the profile `release-unwind` (panics unwind, so a
     # defect in the library becomes an error code instead of ending the host process).
@@ -107,10 +163,16 @@ def main() -> None:
         if not (libdir / lib).is_file():
             sys.exit(f"missing {libdir / lib}")
         files[f"lib/{lib}"] = libdir / lib
+    usage = c_usage_files(args.platform, version, args.out)
+    files.update(usage)
     c_archive = write_archive(args.out, f"quintrit-c-{args.platform}", files, windows)
 
+    for source in usage.values():
+        if source.parent == args.out:
+            source.unlink()
     version_file.unlink()
-    print(cli_archive)
+    if cli_archive:
+        print(cli_archive)
     print(c_archive)
 
 

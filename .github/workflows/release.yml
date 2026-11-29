@@ -2,8 +2,8 @@ name: Release
 
 # Pushing a tag `v<version>` builds the command-line tool and the C library for every platform, the Python wheels and the
 # source distribution, and creates a DRAFT GitHub release with all of them. Nothing is published to PyPI or crates.io
-# here: that is the separate, manually started workflow `publish.yml`. Without a tag (manual start) everything is built
-# and uploaded as workflow artifacts only, as a dry run.
+# here: that is the separate, manually started workflow `publish.yml`. Without a tag (manual start) everything is built,
+# uploaded as workflow artifacts, downloaded again and checksummed, but no release is created: a dry run.
 
 on:
   push:
@@ -22,8 +22,8 @@ jobs:
     name: Check the version
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Versions agree with each other and with the tag
@@ -39,7 +39,7 @@ jobs:
     name: Third-party licenses
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -52,18 +52,20 @@ jobs:
         run: |
           mkdir -p ../licenses
           cargo about generate --config ../about.toml --manifest-path crates/quintrit-runtime/Cargo.toml ../about.hbs > ../licenses/THIRD_PARTY_LICENSES.md
+          # The archive of the programs also holds the HTTP server, whose dependencies include those of the runtime.
+          cargo about generate --config ../about.toml --manifest-path crates/quintrit-server/Cargo.toml ../about.hbs > ../licenses/THIRD_PARTY_LICENSES_TOOLS.md
           cargo about generate --config ../about.toml --manifest-path crates/quintrit-py/Cargo.toml ../about.hbs > ../licenses/NOTICE-THIRD-PARTY.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: licenses
           path: licenses/
           if-no-files-found: error
 
-  # The command-line tool and the C library. No RUSTFLAGS tune the code for a CPU model: the instruction set is chosen
-  # when the program starts. The Windows build links the C runtime statically, so the program runs without the Visual C++
-  # redistributable. The Linux builds use the oldest runner images (glibc 2.35).
+  # The programs (command-line tool and HTTP server) and the C library. No RUSTFLAGS tune the code for a CPU model: the
+  # instruction set is chosen when the program starts. The Windows build links the C runtime statically, so the programs
+  # run without the Visual C++ redistributable. The Linux builds use the oldest runner images (glibc 2.35).
   cli:
-    name: Tool and C library (${{ matrix.platform }})
+    name: Programs and C library (${{ matrix.platform }})
     needs: [verify, licenses]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -80,8 +82,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install Rust
@@ -92,21 +94,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: licenses
           path: licenses
       - name: Build the command-line tool
         working-directory: rust
         run: cargo build --release -p quintrit-runtime --bin quintrit
+      - name: Build the HTTP server
+        working-directory: rust
+        run: cargo build --release -p quintrit-server
       - name: Build the C library
         working-directory: rust
         run: cargo build --profile release-unwind -p quintrit-c
-      - name: The tool starts
-        run: rust/target/release/quintrit --help
+      - name: The programs start
+        run: |
+          rust/target/release/quintrit --help
+          rust/target/release/quintrit-server --help
       - name: Package
-        run: python .github/scripts/package.py --platform "${{ matrix.platform }}" --out dist --licenses licenses/THIRD_PARTY_LICENSES.md
-      - uses: actions/upload-artifact@v4
+        run: python .github/scripts/package.py --platform "${{ matrix.platform }}" --out dist --licenses licenses/THIRD_PARTY_LICENSES.md --tool-licenses licenses/THIRD_PARTY_LICENSES_TOOLS.md
+      - uses: actions/upload-artifact@v7
         with:
           name: tool-${{ matrix.platform }}
           path: dist/
@@ -130,11 +137,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: licenses
           path: licenses
@@ -166,7 +173,7 @@ jobs:
         run: |
           python -m pip install numpy pytest ../../../dist/*.whl
           python -m pytest
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.platform }}
           path: dist/*.whl
@@ -179,15 +186,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: licenses
           path: licenses
@@ -202,7 +209,7 @@ jobs:
           "$RUNNER_TEMP/sdist-venv/bin/pip" install dist/*.tar.gz
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/sdist-venv/bin/python" -I -c "import quintrit; print(quintrit.__version__)"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist/*.tar.gz
@@ -210,14 +217,13 @@ jobs:
 
   # A draft release with every file and a checksum list. Only for a tag; the draft is published by hand after a review.
   release:
-    name: Draft release
-    if: github.ref_type == 'tag'
+    name: Checksums and draft release
     needs: [cli, wheels, sdist]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           pattern: "{tool-*,wheel-*,sdist}"
@@ -225,22 +231,25 @@ jobs:
       - name: Checksums and notes
         run: |
           cd artifacts
-          sha256sum * > SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cat > ../notes.md <<'EOF'
           ## Downloads
 
           | File | Contents |
           |---|---|
-          | `quintrit-<platform>` | The `quintrit` command-line tool. Unpack and run; no Rust toolchain is needed. |
+          | `quintrit-<platform>` | The `quintrit` command-line tool and the HTTP server `quintrit-server`. Unpack and run; no Rust toolchain is needed. |
           | `quintrit-c-<platform>` | The C and C++ library with headers (`include/`) and the shared and static library (`lib/`). |
           | `quintrit-<version>-*.whl`, `quintrit-<version>.tar.gz` | The Python package (also on PyPI once published). |
           | `SHA256SUMS.txt` | Checksums of all files: `sha256sum -c SHA256SUMS.txt`. |
 
-          Platforms: Linux x86-64 and AArch64 (the tool and the C library need glibc 2.35 or newer; the wheels glibc 2.28 or
+          Platforms: Linux x86-64 and AArch64 (the programs and the C library need glibc 2.35 or newer; the wheels glibc 2.28 or
           newer) and Windows x86-64 (statically linked C runtime). macOS is not part of this release.
           EOF
+      - name: Show the files of the release
+        run: ls -l artifacts && cat notes.md
       - name: Create the draft
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

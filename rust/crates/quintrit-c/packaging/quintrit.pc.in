@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: quintrit
+Description: Ternary language models on CPUs: matrix kernels, GGUF reader and inference runtime
+URL: https://github.com/velurex-labs/quintrit
+Version: @VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lquintrit_c
+Libs.private: -lpthread -ldl -lm

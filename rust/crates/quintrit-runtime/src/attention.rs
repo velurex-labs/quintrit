@@ -314,6 +314,137 @@ impl AttentionBlock {
         self.o_proj.forward_q8(&scratchpad.q8_qs[..q_dim], &scratchpad.q8_d[..nq], &mut scratchpad.attn_out[..hidden_size]);
     }
 
+    /// [`AttentionBlock::forward_with_scratchpad`] for the `tokens` normalized hidden states in `s.x_norm`, which stand
+    /// at the positions `pos0..`; writes the attention outputs to `s.attn_out`. The projections run on all tokens at
+    /// once, the keys and values of the whole chunk are appended to the cache, and then every head of every token
+    /// attends to the positions up to its own, so every result is that of the single-token pass.
+    pub(crate) fn forward_batch(
+        &self,
+        layer_idx: usize,
+        pos0: usize,
+        tokens: usize,
+        kv_cache: &mut KVCache,
+        s: &mut crate::batch::BatchScratch,
+        threads: usize,
+    ) {
+        use rayon::prelude::*;
+        let h = self.hidden_size;
+        let hd = self.head_dim;
+        let q_dim = self.num_q_heads * hd;
+        let kv_dim = self.num_kv_heads * hd;
+        let eps = self.rms_norm_eps;
+        let block_scaled = self.q_proj.is_block_scaled();
+        let pool = quintrit_core::threading::get_thread_pool(threads);
+
+        // 1. Quantize the inputs and project Q, K and V.
+        let levels = if block_scaled { 0.0 } else { self.q_proj.kernel_type().activation_quant_levels() };
+        pool.install(|| {
+            let acts = s.x_norm[..tokens * h].par_chunks(h).zip(s.acts.par_chunks_mut(h));
+            if block_scaled {
+                acts.zip(s.block_scales.par_chunks_mut(h / 32)).for_each(|((x, qs), d)| quantize_q8_0(x, qs, d));
+            } else {
+                acts.zip(s.act_scales.par_iter_mut())
+                    .for_each(|((x, q), scale)| *scale = quantize_activations_int8_with_range(x, q, levels));
+            }
+        });
+        {
+            let outs: &mut [&mut [f32]] =
+                &mut [&mut s.q[..tokens * q_dim], &mut s.k[..tokens * kv_dim], &mut s.v[..tokens * kv_dim]];
+            let layers = [&self.q_proj, &self.k_proj, &self.v_proj];
+            if block_scaled {
+                crate::layer::forward_batch_q8(&layers, outs, &s.acts, &s.block_scales, tokens, threads);
+            } else {
+                crate::layer::forward_batch_int8(&layers, outs, &s.acts, &s.act_scales[..tokens], tokens, threads);
+            }
+        }
+
+        // 2. Per-head norms (block-scaled models), RoPE and the FP16 copies of every token.
+        let norms = if block_scaled { self.q_norm.as_ref().zip(self.k_norm.as_ref()) } else { None };
+        pool.install(|| {
+            s.q[..tokens * q_dim]
+                .par_chunks_mut(q_dim)
+                .zip(s.k.par_chunks_mut(kv_dim))
+                .zip(s.k_f16.par_chunks_mut(kv_dim))
+                .zip(s.v_f16.par_chunks_mut(kv_dim))
+                .zip(s.v.par_chunks(kv_dim))
+                .zip(s.head_acc.par_chunks_mut(q_dim))
+                .zip(s.q_f16.par_chunks_mut(q_dim))
+                .enumerate()
+                .for_each(|(t, ((((((q, k), k16), v16), v), tmp), q16))| {
+                    if let Some((qn, kn)) = norms {
+                        for (head, weights) in
+                            q.chunks_exact_mut(hd).map(|q| (q, qn)).chain(k.chunks_exact_mut(hd).map(|k| (k, kn)))
+                        {
+                            tmp[..hd].copy_from_slice(head);
+                            rms_norm(&tmp[..hd], weights, eps, head);
+                        }
+                    }
+                    apply_rope(q, k, pos0 + t, self.num_q_heads, self.num_kv_heads, hd, &self.rope);
+                    f32_to_f16_slice(k, k16);
+                    f32_to_f16_slice(v, v16);
+                    f32_to_f16_slice(q, q16);
+                });
+        });
+        for t in 0..tokens {
+            let at = t * kv_dim..(t + 1) * kv_dim;
+            kv_cache.append(layer_idx, pos0 + t, &s.k_f16[at.clone()], &s.v_f16[at]);
+        }
+
+        // 3. Attention: every head of every token on its own lanes.
+        let layout = HeadsLayout {
+            head_dim: hd,
+            gqa_ratio: self.gqa_ratio,
+            f32_values: self.f32_values,
+            layer: layer_idx,
+            seq_len: 0,
+            scale: self.scale_factor,
+        };
+        let n = tokens * q_dim;
+        pool.install(|| {
+            attend_tokens(
+                &layout,
+                self.num_q_heads,
+                pos0,
+                &s.q[..n],
+                &s.q_f16[..n],
+                &mut s.vkq_f16[..n],
+                &mut s.head_acc[..n],
+                &mut s.heads[..n],
+                kv_cache,
+            );
+        });
+
+        // 4. Sub-layer norm and the output projection.
+        let o_levels = if block_scaled { 0.0 } else { self.o_proj.kernel_type().activation_quant_levels() };
+        pool.install(|| {
+            let o_in = s.heads[..tokens * q_dim].par_chunks(q_dim).zip(s.attn_sub.par_chunks_mut(q_dim));
+            let o_in = o_in.map(|(heads, sub)| -> &[f32] {
+                match &self.attn_sub_norm {
+                    Some(weights) => {
+                        rms_norm(heads, weights, eps, sub);
+                        sub
+                    }
+                    None => heads,
+                }
+            });
+            if block_scaled {
+                o_in.zip(s.acts.par_chunks_mut(q_dim))
+                    .zip(s.block_scales.par_chunks_mut(q_dim / 32))
+                    .for_each(|((x, qs), d)| quantize_q8_0(x, qs, d));
+            } else {
+                o_in.zip(s.acts.par_chunks_mut(q_dim))
+                    .zip(s.act_scales.par_iter_mut())
+                    .for_each(|((x, q), scale)| *scale = quantize_activations_int8_with_range(x, q, o_levels));
+            }
+        });
+        let outs: &mut [&mut [f32]] = &mut [&mut s.attn_out[..tokens * h]];
+        if block_scaled {
+            crate::layer::forward_batch_q8(&[&self.o_proj], outs, &s.acts, &s.block_scales, tokens, threads);
+        } else {
+            crate::layer::forward_batch_int8(&[&self.o_proj], outs, &s.acts, &s.act_scales[..tokens], tokens, threads);
+        }
+    }
+
     /// Total memory footprint of all attention weight matrices in bytes.
     pub fn memory_bytes(&self) -> usize {
         self.q_proj.memory_bytes()
@@ -403,6 +534,48 @@ pub fn attend_heads(
     let heads = q.len() / layout.head_dim;
     let parallel = threads > 1 && heads > 1 && heads * layout.seq_len >= PARALLEL_ATTENTION_MIN_WORK;
     attend_heads_with(layout, q, q16, vkq16, acc, kv_cache, out, threads, parallel);
+}
+
+/// [`attend_head`] for every head of every token of a chunk of the batched prompt pass, in parallel on the current
+/// pool. `q`, `q16` and `out` hold `heads * head_dim` values per token, one token after the other, and `vkq16` and
+/// `acc` are scratch lanes of the same length; token `t` stands at position `pos0 + t` and attends to the positions up
+/// to its own (`layout.seq_len` is not used).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_tokens(
+    layout: &HeadsLayout,
+    heads: usize,
+    pos0: usize,
+    q: &[f32],
+    q16: &[u16],
+    vkq16: &mut [u16],
+    acc: &mut [f32],
+    out: &mut [f32],
+    kv_cache: &KVCache,
+) {
+    use rayon::prelude::*;
+    let hd = layout.head_dim;
+    out.par_chunks_mut(hd)
+        .zip(vkq16.par_chunks_mut(hd))
+        .zip(acc.par_chunks_mut(hd))
+        .zip(q.par_chunks(hd))
+        .zip(q16.par_chunks(hd))
+        .enumerate()
+        .for_each(|(i, ((((out, vkq), acc), q), q16))| {
+            let (t, head) = (i / heads, i % heads);
+            attend_head(
+                q16,
+                q,
+                kv_cache,
+                layout.layer,
+                head / layout.gqa_ratio,
+                pos0 + t + 1,
+                layout.scale,
+                vkq,
+                acc,
+                out,
+                layout.f32_values,
+            );
+        });
 }
 
 /// [`attend_heads`] with the serial/parallel choice made by the caller (the benchmark that sets the threshold forces both).

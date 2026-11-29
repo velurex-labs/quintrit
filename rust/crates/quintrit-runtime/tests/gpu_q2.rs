@@ -5,7 +5,8 @@
 use quintrit_core::block_scaled::gemv_block_scaled_1xn;
 use quintrit_core::pack::pack_matrix;
 use quintrit_cuda::{
-    kernels, AttentionLayout, AttentionWorkspace, BlockScaledKernels, BlockScaledMatrix, Device, Error, LayerKernels, RopeKvLayout, RopeMode as GpuRopeMode, Stream,
+    activation_pair_words, kernels, AttentionLayout, AttentionWorkspace, BlockScaledKernels, BlockScaledMatrix, Device, Error, LayerKernels, PrefillQ2, RopeKvLayout,
+    RopeMode as GpuRopeMode, Stream,
 };
 use quintrit_runtime::attention::attend_head;
 use quintrit_runtime::config::{RopeConfig, RopeMode};
@@ -363,5 +364,164 @@ fn attention_with_f32_accumulator_matches_the_cpu_including_the_split_kv_axis() 
             }
             assert_eq!(bits(&got), bits(&want), "F32 attention, {q_heads}/{kv_heads} heads of {hd}, cache {cache_len}, context {len}");
         }
+    }
+}
+
+/// The pair layout of the batched projection (`kernels/prefill_q2.cu`) written out independently: [token][group of 20 blocks][lane][block in group], each pair
+/// the four codes of the lane and the scale of the block.
+fn activation_pairs(codes: &[i8], scales: &[f32], tokens: usize, cols: usize) -> Vec<u32> {
+    let nb32 = cols / 32;
+    let groups = nb32.div_ceil(20);
+    let mut out = vec![0u32; activation_pair_words(tokens, cols)];
+    for t in 0..tokens {
+        for s in 0..nb32 {
+            for j in 0..8 {
+                let at = (((t * groups + s / 20) * 8 + j) * 20 + s % 20) * 2;
+                let c = &codes[t * cols + s * 32 + 4 * j..t * cols + s * 32 + 4 * j + 4];
+                out[at] = u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8]);
+                out[at + 1] = scales[t * nb32 + s].to_bits();
+            }
+        }
+    }
+    out
+}
+
+/// The batched quantization writes the CPU's codes and scales in the pair layout.
+#[test]
+fn batched_q8_0_quantization_matches_the_cpu() {
+    let Some(g) = gpu() else { return };
+    let batched = PrefillQ2::new(&g.device).unwrap();
+    let mut rng = Rng(47);
+    for &(tokens, cols) in &[(1usize, 32usize), (3, 640), (5, 672), (7, 2048), (2, 9728)] {
+        let mut x = activations_f32(tokens * cols, &mut rng);
+        // A zero block, a negative zero block, ties and a NaN.
+        x[..32].fill(0.0);
+        if x.len() > 96 {
+            x[32..64].fill(-0.0);
+            for (i, v) in x[64..96].iter_mut().enumerate() {
+                *v = if i == 3 { f32::NAN } else { i as f32 * 0.5 + 0.25 };
+            }
+        }
+        let (mut codes, mut scales) = (vec![0i8; tokens * cols], vec![0f32; tokens * cols / 32]);
+        quantize_q8_0_scalar(&x, &mut codes, &mut scales);
+        let xb = g.device.upload(&x).unwrap();
+        let out = g.device.alloc_zeroed::<u32>(activation_pair_words(tokens, cols)).unwrap();
+        batched.quantize(&g.stream, &xb, &out, tokens, cols).unwrap();
+        g.stream.synchronize().unwrap();
+        assert_eq!(out.to_vec().unwrap(), activation_pairs(&codes, &scales, tokens, cols), "{tokens} x {cols}");
+    }
+}
+
+/// The batched projection against the CPU kernel, token by token: token counts around every tile (rows x tokens per thread), shapes whose columns end in a
+/// partial group of blocks (and in a partial block of 160 trits), extreme activations and scales, and the shapes of a real model.
+#[test]
+fn batched_block_scaled_projection_matches_the_cpu() {
+    let Some(g) = gpu() else { return };
+    let batched = PrefillQ2::new(&g.device).unwrap();
+    let mut rng = Rng(41);
+    let shapes = [(1usize, 64usize), (32, 128), (5, 192), (33, 640), (96, 704), (64, 2048), (300, 3072), (4096, 2048), (2048, 6144)];
+    for &(rows, cols) in &shapes {
+        let trits: Vec<i8> = (0..rows * cols).map(|_| rng.trit()).collect();
+        let packed = pack_matrix(&trits, rows, cols);
+        let w_scales: Vec<f32> = (0..rows * (cols / 64)).map(|i| weight_scale(&mut rng, i)).collect();
+        let w_f16: Vec<u16> = w_scales.iter().map(|&s| f32_to_f16(s)).collect();
+        let m = BlockScaledMatrix::new(&g.device, &packed, &w_f16, rows, cols).unwrap();
+        let token_counts: &[usize] = if rows >= 2048 { &[37] } else { &[1, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 70] };
+        for &tokens in token_counts {
+            // Token 0 holds extreme codes and large scales, the others random activations.
+            let (mut acts, mut scales) = (vec![0i8; tokens * cols], vec![0f32; tokens * (cols / 32)]);
+            for t in 0..tokens {
+                let x = activations_f32(cols, &mut rng);
+                quantize_q8_0_scalar(&x, &mut acts[t * cols..(t + 1) * cols], &mut scales[t * (cols / 32)..(t + 1) * (cols / 32)]);
+            }
+            for (i, a) in acts[..cols].iter_mut().enumerate() {
+                *a = if i % 2 == 0 { -128 } else { 127 };
+            }
+            let pairs = g.device.upload(&activation_pairs(&acts, &scales, tokens, cols)).unwrap();
+            let mut want = vec![0f32; tokens * rows];
+            for t in 0..tokens {
+                gemv_block_scaled_1xn(&packed, &w_scales, &acts[t * cols..(t + 1) * cols], &scales[t * (cols / 32)..(t + 1) * (cols / 32)], rows, cols,
+                    &mut want[t * rows..(t + 1) * rows]);
+            }
+            for tt in [(2usize, 16usize), (4, 8), (4, 4)] {
+                let out = g.device.alloc_zeroed::<f32>(tokens * rows).unwrap();
+                batched.gemm_with(&g.stream, tt, &m, tokens, &pairs, &out).unwrap();
+                g.stream.synchronize().unwrap();
+                let got = out.to_vec().unwrap();
+                for t in 0..tokens {
+                    assert_eq!(bits(&got[t * rows..(t + 1) * rows]), bits(&want[t * rows..(t + 1) * rows]), "{rows}x{cols}, {tokens} tokens, tile {tt:?}, token {t}");
+                }
+            }
+        }
+    }
+}
+
+/// The batched layer kernels (head norms, rotary embedding with the cache append, SwiGLU) against the single-token kernels, which the tests above check
+/// against the CPU.
+#[test]
+fn batched_block_scaled_layer_kernels_equal_the_single_token_kernels() {
+    let Some(g) = gpu() else { return };
+    let batched = PrefillQ2::new(&g.device).unwrap();
+    let mut rng = Rng(43);
+    let (tokens, qh, kvh, hd) = (9usize, 4usize, 2usize, 64usize);
+    let (rows, cache_len, rope_dims) = ((qh + 2 * kvh) * hd, 64usize, 32usize);
+    let qkv: Vec<f32> = activations_f32(tokens * rows, &mut rng);
+    let weights: Vec<f32> = (0..hd).map(|_| 1.0 + rng.unit() * 0.5).collect();
+    let wb = g.device.upload(&weights).unwrap();
+
+    // Head norms of the q heads and of the k heads of every token.
+    let x = g.device.upload(&qkv).unwrap();
+    batched.rms_norm_heads(&g.stream, tokens, &x, 0, rows, &wb, qh, hd, 1e-6).unwrap();
+    batched.rms_norm_heads(&g.stream, tokens, &x, qh * hd, rows, &wb, kvh, hd, 1e-6).unwrap();
+    g.stream.synchronize().unwrap();
+    let normed = x.to_vec().unwrap();
+    for t in 0..tokens {
+        let one = g.device.upload(&qkv[t * rows..(t + 1) * rows]).unwrap();
+        g.q2.rms_norm_rows(&g.stream, &one, 0, &wb, &one, 0, qh, hd, 1e-6).unwrap();
+        g.q2.rms_norm_rows(&g.stream, &one, qh * hd, &wb, &one, qh * hd, kvh, hd, 1e-6).unwrap();
+        g.stream.synchronize().unwrap();
+        assert_eq!(bits(&normed[t * rows..(t + 1) * rows]), bits(&one.to_vec().unwrap()), "norm of token {t}");
+    }
+
+    // Rotary embedding and cache append at distinct positions.
+    let table: Vec<f32> = (0..cache_len * rope_dims).map(|_| rng.unit()).collect();
+    let cs = g.device.upload(&table).unwrap();
+    for mode in [GpuRopeMode::Interleaved, GpuRopeMode::HalfSplit] {
+        let layout = RopeKvLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, rope_dims, mode, cache_len };
+        let positions: Vec<i32> = (0..tokens as i32).map(|t| 3 + 5 * t).collect();
+        let pos = g.device.upload(&positions).unwrap();
+        let q_out = g.device.alloc_zeroed::<f32>(tokens * qh * hd).unwrap();
+        let (kb, vb) = (g.device.alloc_zeroed::<u16>(kvh * cache_len * hd).unwrap(), g.device.alloc_zeroed::<u16>(kvh * cache_len * hd).unwrap());
+        batched.rope_kv(&g.stream, tokens, layout, &x, &cs, &pos, &q_out, &kb, &vb).unwrap();
+        let (kc, vc) = (g.device.alloc_zeroed::<u16>(kvh * cache_len * hd).unwrap(), g.device.alloc_zeroed::<u16>(kvh * cache_len * hd).unwrap());
+        let mut q_want = Vec::new();
+        for (t, &p) in positions.iter().enumerate() {
+            let one = g.device.upload(&normed[t * rows..(t + 1) * rows]).unwrap();
+            let one_pos = g.device.upload(&[p]).unwrap();
+            let one_q = g.device.alloc_zeroed::<f32>(qh * hd).unwrap();
+            g.q2.rope_kv(&g.stream, layout, &one, &cs, &one_pos, &one_q, &kc, &vc).unwrap();
+            g.stream.synchronize().unwrap();
+            q_want.extend(one_q.to_vec().unwrap());
+        }
+        g.stream.synchronize().unwrap();
+        assert_eq!(bits(&q_out.to_vec().unwrap()), bits(&q_want), "rotated queries, {mode:?}");
+        assert_eq!(kb.to_vec().unwrap(), kc.to_vec().unwrap(), "key cache, {mode:?}");
+        assert_eq!(vb.to_vec().unwrap(), vc.to_vec().unwrap(), "value cache, {mode:?}");
+    }
+
+    // SwiGLU.
+    let n = 520usize;
+    let gate_up = activations_f32(tokens * 2 * n, &mut rng);
+    let gu = g.device.upload(&gate_up).unwrap();
+    let out = g.device.alloc_zeroed::<f32>(tokens * n).unwrap();
+    batched.swiglu(&g.stream, tokens, &gu, &out, n).unwrap();
+    g.stream.synchronize().unwrap();
+    let got = out.to_vec().unwrap();
+    for t in 0..tokens {
+        let one = g.device.upload(&gate_up[t * 2 * n..(t + 1) * 2 * n]).unwrap();
+        let one_out = g.device.alloc_zeroed::<f32>(n).unwrap();
+        g.q2.swiglu(&g.stream, &one, &one_out, n).unwrap();
+        g.stream.synchronize().unwrap();
+        assert_eq!(bits(&got[t * n..(t + 1) * n]), bits(&one_out.to_vec().unwrap()), "swiglu of token {t}");
     }
 }

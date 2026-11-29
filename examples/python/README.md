@@ -28,10 +28,10 @@ python gemv.py [rows] [cols]          # default: 512 2048
 
 ### 2. Text Generation (`generate.py`)
 
-Loads a ternary GGUF model (`I2_S`, `TQ1_0`, or `TQ2_0`) and streams generated tokens to the terminal:
+Loads a ternary GGUF model (`I2_S`, `TQ1_0`, `TQ2_0` or `Q2_0`), asks it a question in the chat format of the model and streams the answer to the terminal:
 
 ```bash
-python generate.py path/to/model.gguf ["Your prompt here"]
+python generate.py path/to/model.gguf ["Your question here"]
 ```
 
 ## Extended Tutorials

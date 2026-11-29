@@ -1,10 +1,11 @@
 //! Writes tiny synthetic GGUF files (random ternary weights, a byte-level vocabulary) so that the format and runtime
-//! level of the C API can be tested end to end without any model download.
+//! level of the C API can be tested end to end without any model download: a dense `I2_S` model and the hybrid
+//! architectures with block-scaled weights.
 #![allow(dead_code)]
 
 use super::Rng;
 use quintrit_format::decoders::i2_s::pack_gguf_i2_s;
-use quintrit_format::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_TQ2_0};
+use quintrit_format::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0, GGML_TYPE_TQ2_0};
 use quintrit_runtime::ops::f32_to_f16;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,8 @@ pub struct Flaws {
     pub odd_i2s_cols: bool,
     /// Adds a `TQ2_0` tensor that the model does not use (for the GGUF-level API tests; the engine rejects it).
     pub extra_tensor: bool,
+    /// Zeroes the embedding row of this token (a legal model; some tokenizers carry such tokens): its activations quantize to the scale 0.
+    pub zero_embedding_row: Option<usize>,
 }
 
 /// Original trits of every ternary tensor, by name: `(rows, cols, trits)`.
@@ -76,6 +79,14 @@ impl Gguf {
     fn boolean(&mut self, key: &str, v: bool) {
         self.key(key, 7);
         self.meta.push(v as u8);
+    }
+    fn u32_array(&mut self, key: &str, items: &[u32]) {
+        self.key(key, 9);
+        self.meta.extend_from_slice(&4u32.to_le_bytes());
+        self.meta.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for v in items {
+            self.meta.extend_from_slice(&v.to_le_bytes());
+        }
     }
     fn string_array(&mut self, key: &str, items: &[String]) {
         self.key(key, 9);
@@ -187,6 +198,25 @@ fn tq2_0_bytes(trits: &[i8]) -> Vec<u8> {
     out
 }
 
+/// The byte-level tokenizer of the synthetic models: the 256 bytes, BOS, EOS and fillers up to [`VOCAB`] tokens.
+/// Without `with_tokens` the token list is left out (a damaged file).
+fn tokenizer_metadata(g: &mut Gguf, with_tokens: bool) {
+    let mut tokens: Vec<String> = byte_chars().iter().map(|c| c.to_string()).collect();
+    tokens.push("<s>".into());
+    tokens.push("</s>".into());
+    for i in 0..(VOCAB - 258) {
+        tokens.push(format!("<f{i}>"));
+    }
+    g.string("tokenizer.ggml.model", "gpt2");
+    g.u32("tokenizer.ggml.bos_token_id", BOS);
+    g.u32("tokenizer.ggml.eos_token_id", EOS);
+    g.boolean("tokenizer.ggml.add_bos_token", true);
+    if with_tokens {
+        g.string_array("tokenizer.ggml.tokens", &tokens);
+    }
+    g.string_array("tokenizer.ggml.merges", &[]);
+}
+
 /// Builds a model file at `path` (context window [`CONTEXT`]) and returns the original ternary weights.
 pub fn write_model(path: &Path, seed: u64, flaws: &Flaws) -> TritMap {
     write_model_with_context(path, seed, flaws, CONTEXT)
@@ -197,17 +227,6 @@ pub fn write_model_with_context(path: &Path, seed: u64, flaws: &Flaws, context: 
     let mut rng = Rng::new(seed);
     let mut g = Gguf::default();
     let mut trits = TritMap::new();
-
-    let chars = byte_chars();
-    let mut tokens: Vec<String> = chars.iter().map(|c| c.to_string()).collect();
-    tokens.push("<s>".into());
-    tokens.push("</s>".into());
-    for i in 0..(VOCAB - 258) {
-        tokens.push(format!("<f{i}>"));
-    }
-    if flaws.drop_tokens {
-        // keep the key but make the array empty by writing it under another name below
-    }
 
     g.string("general.architecture", "llama");
     g.string("general.name", "synthetic");
@@ -220,16 +239,13 @@ pub fn write_model_with_context(path: &Path, seed: u64, flaws: &Flaws, context: 
     g.f32("llama.attention.layer_norm_rms_epsilon", 1e-5);
     g.f32("llama.rope.freq_base", 10000.0);
     g.u32("llama.context_length", context as u32);
-    g.string("tokenizer.ggml.model", "gpt2");
-    g.u32("tokenizer.ggml.bos_token_id", BOS);
-    g.u32("tokenizer.ggml.eos_token_id", EOS);
-    g.boolean("tokenizer.ggml.add_bos_token", true);
-    if !flaws.drop_tokens {
-        g.string_array("tokenizer.ggml.tokens", &tokens);
-    }
-    g.string_array("tokenizer.ggml.merges", &[]);
+    tokenizer_metadata(&mut g, !flaws.drop_tokens);
 
-    g.tensor("token_embd.weight", &[HIDDEN as u64, VOCAB as u64], GGML_TYPE_F16, f16_bytes(&mut rng, HIDDEN * VOCAB, 0.5));
+    let mut embedding = f16_bytes(&mut rng, HIDDEN * VOCAB, 0.5);
+    if let Some(token) = flaws.zero_embedding_row {
+        embedding[token * HIDDEN * 2..(token + 1) * HIDDEN * 2].fill(0);
+    }
+    g.tensor("token_embd.weight", &[HIDDEN as u64, VOCAB as u64], GGML_TYPE_F16, embedding);
     g.tensor("output_norm.weight", &[HIDDEN as u64], GGML_TYPE_F32, f32_bytes((0..HIDDEN).map(|_| 1.0)));
     g.tensor("output.weight", &[HIDDEN as u64, VOCAB as u64], GGML_TYPE_F16, f16_bytes(&mut rng, HIDDEN * VOCAB, 0.5));
     for l in 0..LAYERS {
@@ -254,6 +270,161 @@ pub fn write_model_with_context(path: &Path, seed: u64, flaws: &Flaws, context: 
 
     std::fs::write(path, g.finish()).unwrap();
     trits
+}
+
+/// The hybrid architectures of the runtime: their sessions hold a recurrent state next to the KV cache.
+#[derive(Clone, Copy, Debug)]
+pub enum Hybrid {
+    /// Qwen3.5: a Gated DeltaNet layer, then a gated full-attention layer; SwiGLU after each.
+    Qwen35,
+    /// Nemotron-H: a Mamba-2 layer, an attention layer and a mixture-of-experts layer.
+    NemotronHMoe,
+}
+
+/// `Q2_0` tensor of random ternary weights in blocks of 64: an f16 scale, then four 2-bit codes (`weight + 1`, lowest
+/// bits first) per byte. `shape` lists the dimensions from the innermost one (the columns, a multiple of 64).
+fn q2_0_tensor(g: &mut Gguf, rng: &mut Rng, name: &str, shape: &[usize]) {
+    assert!(shape[0].is_multiple_of(64));
+    let n: usize = shape.iter().product();
+    let mut data = Vec::with_capacity(n / 64 * 18);
+    for block in rng.trits(n).chunks(64) {
+        let scale = 0.04 + (rng.next() % 64) as f32 / 1024.0;
+        data.extend_from_slice(&f32_to_f16(scale).to_le_bytes());
+        data.extend(block.chunks(4).map(|four| four.iter().enumerate().fold(0u8, |byte, (i, &w)| byte | (((w + 1) as u8) << (2 * i)))));
+    }
+    let shape: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+    g.tensor(name, &shape, GGML_TYPE_Q2_0, data);
+}
+
+/// `Q8_0` table of `rows x cols` random values: blocks of 32 int8 codes, each behind an f16 scale.
+fn q8_0_table(g: &mut Gguf, rng: &mut Rng, name: &str, rows: usize, cols: usize) {
+    let mut data = Vec::with_capacity(rows * cols / 32 * 34);
+    for _ in 0..rows * cols / 32 {
+        data.extend_from_slice(&f32_to_f16(1.0 / 256.0).to_le_bytes());
+        data.extend((0..32).map(|_| ((rng.next() % 255) as i32 - 127) as i8 as u8));
+    }
+    g.tensor(name, &[cols as u64, rows as u64], GGML_TYPE_Q8_0, data);
+}
+
+/// `F32` vector of random values in `-amplitude..=amplitude`.
+fn f32_tensor(g: &mut Gguf, rng: &mut Rng, name: &str, len: usize, amplitude: f32) {
+    let values: Vec<f32> = (0..len).map(|_| ((rng.next() % 2001) as f32 / 1000.0 - 1.0) * amplitude).collect();
+    g.tensor(name, &[len as u64], GGML_TYPE_F32, f32_bytes(values.into_iter()));
+}
+
+/// `F32` vector of ones (the weights of a normalization).
+fn ones(g: &mut Gguf, name: &str, len: usize) {
+    g.tensor(name, &[len as u64], GGML_TYPE_F32, f32_bytes((0..len).map(|_| 1.0)));
+}
+
+/// Builds a hybrid model file at `path` that declares a context window of `context` positions. The tokenizer and the
+/// sizes are those of the dense model ([`HIDDEN`], [`INTER`], [`VOCAB`], [`HEADS`], [`KV_HEADS`], [`HEAD_DIM`]).
+pub fn write_hybrid_model(path: &Path, seed: u64, kind: Hybrid, context: usize) {
+    const CONV: usize = 4;
+    const STATE: usize = 16;
+    const GROUPS: usize = 2;
+    const INNER: usize = 128;
+    let mut rng = Rng::new(seed);
+    let mut g = Gguf::default();
+    let arch = match kind {
+        Hybrid::Qwen35 => "qwen35",
+        Hybrid::NemotronHMoe => "nemotron_h_moe",
+    };
+    let key = |k: &str| format!("{arch}.{k}");
+    g.string("general.architecture", arch);
+    g.string("general.name", "synthetic hybrid");
+    g.u32(&key("vocab_size"), VOCAB as u32);
+    g.u32(&key("embedding_length"), HIDDEN as u32);
+    g.u32(&key("context_length"), context as u32);
+    g.u32(&key("attention.key_length"), HEAD_DIM as u32);
+    g.f32(&key("attention.layer_norm_rms_epsilon"), 1e-5);
+    g.f32(&key("rope.freq_base"), 10000.0);
+    g.u32(&key("ssm.conv_kernel"), CONV as u32);
+    g.u32(&key("ssm.state_size"), STATE as u32);
+    g.u32(&key("ssm.group_count"), GROUPS as u32);
+    g.u32(&key("ssm.inner_size"), INNER as u32);
+    tokenizer_metadata(&mut g, true);
+
+    q8_0_table(&mut g, &mut rng, "token_embd.weight", VOCAB, HIDDEN);
+    ones(&mut g, "output_norm.weight", HIDDEN);
+    match kind {
+        Hybrid::Qwen35 => {
+            const RANK: usize = INNER / STATE;
+            g.u32(&key("block_count"), 2);
+            g.u32(&key("feed_forward_length"), INTER as u32);
+            g.u32(&key("attention.head_count"), HEADS as u32);
+            g.u32(&key("attention.head_count_kv"), KV_HEADS as u32);
+            g.u32(&key("ssm.time_step_rank"), RANK as u32);
+            // Every second layer is a full-attention layer, the other one recurrent.
+            g.u32(&key("full_attention_interval"), 2);
+            q2_0_tensor(&mut g, &mut rng, "output.weight", &[HIDDEN, VOCAB]);
+            for l in 0..2 {
+                ones(&mut g, &format!("blk.{l}.attn_norm.weight"), HIDDEN);
+                ones(&mut g, &format!("blk.{l}.post_attention_norm.weight"), HIDDEN);
+                q2_0_tensor(&mut g, &mut rng, &format!("blk.{l}.ffn_gate.weight"), &[HIDDEN, INTER]);
+                q2_0_tensor(&mut g, &mut rng, &format!("blk.{l}.ffn_up.weight"), &[HIDDEN, INTER]);
+                q2_0_tensor(&mut g, &mut rng, &format!("blk.{l}.ffn_down.weight"), &[INTER, HIDDEN]);
+            }
+            let channels = 2 * GROUPS * STATE + INNER;
+            q2_0_tensor(&mut g, &mut rng, "blk.0.attn_qkv.weight", &[HIDDEN, channels]);
+            q2_0_tensor(&mut g, &mut rng, "blk.0.attn_gate.weight", &[HIDDEN, INNER]);
+            q2_0_tensor(&mut g, &mut rng, "blk.0.ssm_beta.weight", &[HIDDEN, RANK]);
+            q2_0_tensor(&mut g, &mut rng, "blk.0.ssm_alpha.weight", &[HIDDEN, RANK]);
+            q2_0_tensor(&mut g, &mut rng, "blk.0.ssm_out.weight", &[INNER, HIDDEN]);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_conv1d.weight", CONV * channels, 0.5);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_dt.bias", RANK, 0.5);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_a", RANK, 0.5);
+            ones(&mut g, "blk.0.ssm_norm.weight", STATE);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_q.weight", &[HIDDEN, 2 * HEADS * HEAD_DIM]);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_k.weight", &[HIDDEN, KV_HEADS * HEAD_DIM]);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_v.weight", &[HIDDEN, KV_HEADS * HEAD_DIM]);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_output.weight", &[HEADS * HEAD_DIM, HIDDEN]);
+            ones(&mut g, "blk.1.attn_q_norm.weight", HEAD_DIM);
+            ones(&mut g, "blk.1.attn_k_norm.weight", HEAD_DIM);
+        }
+        Hybrid::NemotronHMoe => {
+            const SSM_HEADS: usize = 4;
+            const EXPERTS: usize = 4;
+            const EXPERT_FF: usize = 64;
+            // Layer 0 is recurrent (no KV heads, no feed-forward), layer 1 attends, layer 2 is the mixture of experts.
+            g.u32(&key("block_count"), 3);
+            g.u32_array(&key("feed_forward_length"), &[0, 0, INTER as u32]);
+            g.u32_array(&key("attention.head_count"), &[HEADS as u32; 3]);
+            g.u32_array(&key("attention.head_count_kv"), &[0, KV_HEADS as u32, 0]);
+            g.u32(&key("ssm.time_step_rank"), SSM_HEADS as u32);
+            g.u32(&key("expert_count"), EXPERTS as u32);
+            g.u32(&key("expert_used_count"), 2);
+            g.u32(&key("expert_feed_forward_length"), EXPERT_FF as u32);
+            g.u32(&key("expert_shared_feed_forward_length"), EXPERT_FF as u32);
+            g.boolean(&key("expert_weights_norm"), true);
+            g.f32(&key("expert_weights_scale"), 1.0);
+            // An output head of its own: with the embedding table tied to it a random model only repeats its input.
+            q8_0_table(&mut g, &mut rng, "output.weight", VOCAB, HIDDEN);
+            for l in 0..3 {
+                ones(&mut g, &format!("blk.{l}.attn_norm.weight"), HIDDEN);
+            }
+            let channels = INNER + 2 * GROUPS * STATE;
+            q2_0_tensor(&mut g, &mut rng, "blk.0.ssm_in.weight", &[HIDDEN, 2 * INNER + 2 * GROUPS * STATE + SSM_HEADS]);
+            q2_0_tensor(&mut g, &mut rng, "blk.0.ssm_out.weight", &[INNER, HIDDEN]);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_conv1d.weight", CONV * channels, 0.5);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_conv1d.bias", channels, 0.1);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_dt.bias", SSM_HEADS, 0.5);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_a", SSM_HEADS, 0.5);
+            f32_tensor(&mut g, &mut rng, "blk.0.ssm_d", SSM_HEADS, 0.5);
+            ones(&mut g, "blk.0.ssm_norm.weight", INNER);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_q.weight", &[HIDDEN, HEADS * HEAD_DIM]);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_k.weight", &[HIDDEN, KV_HEADS * HEAD_DIM]);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_v.weight", &[HIDDEN, KV_HEADS * HEAD_DIM]);
+            q2_0_tensor(&mut g, &mut rng, "blk.1.attn_output.weight", &[HEADS * HEAD_DIM, HIDDEN]);
+            q2_0_tensor(&mut g, &mut rng, "blk.2.ffn_gate_inp.weight", &[HIDDEN, EXPERTS]);
+            f32_tensor(&mut g, &mut rng, "blk.2.exp_probs_b.bias", EXPERTS, 0.1);
+            q2_0_tensor(&mut g, &mut rng, "blk.2.ffn_up_exps.weight", &[HIDDEN, EXPERT_FF, EXPERTS]);
+            q2_0_tensor(&mut g, &mut rng, "blk.2.ffn_down_exps.weight", &[EXPERT_FF, HIDDEN, EXPERTS]);
+            q2_0_tensor(&mut g, &mut rng, "blk.2.ffn_up_shexp.weight", &[HIDDEN, EXPERT_FF]);
+            q2_0_tensor(&mut g, &mut rng, "blk.2.ffn_down_shexp.weight", &[EXPERT_FF, HIDDEN]);
+        }
+    }
+    std::fs::write(path, g.finish()).unwrap();
 }
 
 /// A scratch directory below the target directory, removed on drop.

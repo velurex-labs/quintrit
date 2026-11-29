@@ -1,7 +1,7 @@
 //! Device and module tests. They skip themselves (and print why) when the machine has no usable NVIDIA GPU or the
 //! crate was built without CUDA kernels.
 
-use quintrit_cuda::{kernels, Args, Device, Error};
+use quintrit_cuda::{kernels, Arena, Args, Device, Error, Upload, ARENA_ALIGN};
 
 /// The first supported device, or `None` (with a message) when the test cannot run here.
 fn device() -> Option<Device> {
@@ -39,6 +39,29 @@ fn buffers_round_trip() {
     assert!(zeros.to_vec().unwrap().iter().all(|&b| b == 0));
     // Wrong sizes are rejected, not silently truncated.
     assert!(buf.copy_from_host(&data[..10]).is_err());
+}
+
+#[test]
+fn arena_buffers_share_one_block() {
+    let Some(device) = device() else { return };
+    let bytes = Arena::bytes_for(1000 * 4) + Arena::bytes_for(3) + Arena::bytes_for(ARENA_ALIGN * 2);
+    let arena = device.arena(bytes).unwrap();
+    let data: Vec<i32> = (0..1000).map(|i| i * 5 - 11).collect();
+    let a = arena.upload(&data).unwrap();
+    let b = arena.upload(&[1u8, 2, 3]).unwrap();
+    let c = arena.alloc::<u8>(ARENA_ALIGN * 2).unwrap();
+    assert_eq!(arena.remaining(), 0);
+    assert!(arena.alloc::<u8>(1).is_err(), "a full arena gives no more buffers");
+    for p in [a.ptr(), b.ptr(), c.ptr()] {
+        assert_eq!(p.0 % ARENA_ALIGN as u64, 0);
+    }
+    assert_eq!(b.ptr().0 - a.ptr().0, Arena::bytes_for(1000 * 4) as u64);
+    // The block lives as long as one of its buffers.
+    drop(arena);
+    drop(c);
+    assert_eq!(a.to_vec().unwrap(), data);
+    drop(a);
+    assert_eq!(b.to_vec().unwrap(), [1, 2, 3]);
 }
 
 #[test]

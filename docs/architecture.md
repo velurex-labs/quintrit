@@ -11,6 +11,7 @@ rust/
 │   ├── quintrit-runtime   transformer engine, KV cache, tokenizer, sampling, the `quintrit` command-line tool
 │   ├── quintrit-cuda      optional NVIDIA GPU backend: CUDA kernels, driver layer, device profiles (not in the default build)
 │   ├── quintrit-c         C ABI (`quintrit_c` library, `quintrit.h`) and the header-only C++ wrapper `quintrit.hpp`
+│   ├── quintrit-server    HTTP server with an OpenAI-compatible API, the `quintrit-server` program
 │   └── quintrit-py        Python package `quintrit` (PyO3 and maturin; a standalone package outside the workspace)
 ```
 
@@ -18,8 +19,12 @@ The dependencies point one way: `quintrit-core` depends on nothing but `rayon`; 
 `quintrit-runtime` build on it; the C and Python packages wrap all three levels. `quintrit-bitnet` also builds on
 `quintrit-core` and is used only for comparisons; the C and Python packages do not include it.
 
-`quintrit-cuda` is not part of the default build. `quintrit-runtime`, `quintrit-c` and `quintrit-py` enable it with their
-cargo feature `cuda`; it loads the CUDA driver at run time and compiles its kernels with `nvcc` only when the toolkit is
+`quintrit-server` builds on `quintrit-runtime` and is the only crate with HTTP dependencies (axum and tokio). One
+worker thread owns the engine and processes one request at a time; the HTTP handlers hand requests to it through a
+bounded queue, and a request is cancelled when its client disconnects ([`guides/server.md`](guides/server.md)).
+
+`quintrit-cuda` is not part of the default build. `quintrit-runtime`, `quintrit-c`, `quintrit-py` and `quintrit-server`
+enable it with their cargo feature `cuda`; it loads the CUDA driver at run time and compiles its kernels with `nvcc` only when the toolkit is
 there ([`guides/gpu.md`](guides/gpu.md)).
 
 The bindings expose the same three levels:
@@ -46,7 +51,9 @@ GGUF file ──► quintrit-format ──► tiles in RAM ──► quintrit-co
    and arranged in tiles: 32 rows per tile for AVX2 and NEON, 64 rows for AVX-512. This pass runs in parallel over
    the weight matrices when the model is loaded.
 4. **Run.** For every token, the activations of a layer are quantized to `int8` and tabulated once; the kernels then
-   stream the weight tiles from memory and produce the exact integer products (see [`kernels.md`](kernels.md)).
+   stream the weight tiles from memory and produce the exact integer products (see [`kernels.md`](kernels.md)). The
+   tokens of a prompt can instead go through the layers in chunks, with kernels that read and decode every weight once
+   for the whole chunk (on AVX-512 VNNI, NEON with the dot product and NVIDIA GPUs); the results are the same bits.
 
 ### Why weights are transcoded in memory (and the path to direct memory-mapping)
 

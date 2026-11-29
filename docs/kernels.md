@@ -30,6 +30,17 @@ the dot product) and a portable path, which all give the same bits. The other nu
 paths with the same property, and the `Q8_0` quantization of the activations and the Walsh-Hadamard transform have
 AVX-512 paths.
 
+## Batched projections (prompt processing)
+
+A prompt gives many activation vectors for the same matrices. On AVX-512 VNNI and on AArch64 with the dot product the
+runtime therefore processes a chunk of prompt tokens together (`quintrit_core::batch` and
+`quintrit_core::block_scaled::gemv_block_scaled_batch`): a block of weights is decoded from the velurex encoding into a
+small buffer once, and integer dot products (`vpdpbusd`, `sdot`) run over it for every token of the chunk. For the
+tensors with one scale per tensor the result is the exact integer product of the table kernels; for `Q2_0` tensors
+every token keeps its own accumulators and the order of the fused multiply-adds of the definition. Everything else of
+a token (normalization, quantization, attention, recurrences) runs per token as in the single-token pass, in parallel
+where the operations are independent.
+
 ## Exactness
 
 The kernels compute the exact integer product `Σ w·x` of ternary weights and `int8` activations. They do not round

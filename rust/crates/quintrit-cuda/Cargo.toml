@@ -12,6 +12,6 @@ description = "Optional NVIDIA GPU backend of Quintrit: CUDA kernels for velurex
 build = "build.rs"
 
 [dependencies]
-quintrit-core = { path = "../quintrit-core", version = "0.2.0" }
+quintrit-core = { path = "../quintrit-core", version = "0.3.0" }
 # Loads the CUDA driver library (libcuda.so.1, nvcuda.dll) at run time; nothing of NVIDIA is linked at build time.
 libloading = "0.8"

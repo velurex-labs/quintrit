@@ -27,7 +27,9 @@ the benchmarks call at start-up. `VerboseScope` switches the flag for one scope 
 flag is process-wide; set it once if you load several models from different threads.
 
 ```rust,no_run
-use quintrit_runtime::{InferenceEngine, SamplingConfig, TernaryKernelType};
+use quintrit_runtime::{
+    default_chat_stop_sequences, format_chat_prompt, ChatMessage, InferenceEngine, SamplingConfig, TernaryKernelType,
+};
 
 fn main() -> Result<(), String> {
     // quintrit_runtime::set_verbose(true); // uncomment to see the loading progress
@@ -36,16 +38,50 @@ fn main() -> Result<(), String> {
         /* threads */ 4,
         Some(TernaryKernelType::QuintritLut),
     )?;
-    let text = engine.generate_streaming(
-        "<|user|>\nWhat is ternary computing?\n<|assistant|>\n",
-        64,
-        &SamplingConfig::greedy(),
-        |piece| print!("{piece}"),
-    )?; // an error if the prompt does not fit into the context window
+    // The question in the chat format of the model, and the sequences that end an answer in that format.
+    let architecture = engine.model.config.architecture;
+    let message = ChatMessage { role: "user".to_string(), content: "What is ternary computing?".to_string(), name: None };
+    let prompt = format_chat_prompt(&[message], architecture);
+    let stops = default_chat_stop_sequences(architecture);
+    let text = engine.generate_streaming_with_stops(&prompt, 64, &SamplingConfig::greedy(), stops, |piece| print!("{piece}"))?;
+    // An error is returned if the prompt does not fit into the context window.
     println!("\n{} characters generated", text.len());
     Ok(())
 }
 ```
+
+---
+
+## Generation that can be stopped
+
+`InferenceEngine::generate_cancellable` is `generate_streaming_with_stops` with a callback that returns whether to go
+on. The callback is called after every generated token and between the steps of the prompt (then with an empty string;
+a step is one token, or a chunk of the batched prompt pass, see below), and the result says why the generation ended
+(`FinishReason`) and how many tokens it took. A cancelled generation leaves a
+usable KV cache. `context_length` and `prompt_token_count` tell in advance whether a prompt fits.
+`format_chat_prompt` formats a conversation for the family of the model, and `default_chat_stop_sequences` lists the
+sequences that end an answer in that format. The HTTP server
+[`quintrit-server`](../quintrit-server/README.md) is built on these.
+
+---
+
+## Prompt processing
+
+Only the logits of the last prompt token are used, so every other token skips the output head. Where the machine has a
+batched path, those tokens also go through the layers in chunks (`InferenceEngine::prefill_tokens`): the weights are
+read and decoded once for all tokens of a chunk, and everything that depends on the order of floating-point operations
+runs per token as before, so the KV cache, the recurrent states and the generated text are bit-identical to feeding
+the tokens one by one.
+
+| Where | Chunk | Models |
+|---|---|---|
+| CPU with AVX-512 VNNI, or AArch64 with the NEON dot product | up to 64 tokens | all supported models |
+| NVIDIA GPU (feature `cuda`) | up to 256 tokens | all supported models |
+| other CPUs (for example x86-64 with AVX2 only) | one token | – |
+
+`InferenceEngine::batched_prefill` says whether an engine takes the batched path, `prefill_step_len` the chunk length;
+the environment variable `QUINTRIT_CPU_BATCH_PREFILL=0` turns the CPU path off. The pass needs buffers for the hidden
+states of a chunk, a few tens of megabytes for the larger models.
 
 ---
 
@@ -103,7 +139,7 @@ encoding; the C library and the Python package do not include them. Build with
 - **`model`**: Full transformer forward execution graph.
 - **`sampler`**: Autoregressive sampling strategies (greedy argmax, temperature, top-k, nucleus top-p).
 - **`tokenizer`**: HuggingFace BPE tokenizer loaded directly from GGUF embedded metadata (control tokens such as `<|endoftext|>` keep their ids) or external `tokenizer.json`, and `StreamDecoder`, which decodes generated tokens one at a time without splitting multi-byte UTF-8 characters.
-- **`engine`**: High-level engine coordinating model loading, prompt ingestion, autoregressive token streaming, and empirical benchmarking. A generation call reuses the KV cache of the previous call for the tokens the two prompts share, so a chat that re-sends its history computes only the new turn.
+- **`engine`**: High-level engine coordinating model loading, prompt ingestion, autoregressive token streaming, and empirical benchmarking. A generation call reuses the KV cache of the previous call for the tokens the two prompts share, so a chat that re-sends its history computes only the new turn. A generation can be cancelled from its callback.
 - **`verbosity`**: The process-wide switch for load-time progress output (`set_verbose`, `is_verbose`, `VerboseScope`); off by default.
 
 ---

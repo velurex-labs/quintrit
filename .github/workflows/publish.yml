@@ -22,7 +22,7 @@ on:
         description: "Run id of the workflow Release that built the Python files (testpypi, pypi)"
         required: false
       tag:
-        description: "Release tag to build the crates from, for example v0.2.0 (crates-io)"
+        description: "Release tag to build the crates from, for example v0.3.0 (crates-io)"
         required: false
 
 permissions:
@@ -63,18 +63,18 @@ jobs:
     runs-on: ubuntu-24.04
     environment: crates-io
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag }}
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-      - name: Dry run of all six crates
+      - name: Dry run of all seven crates
         # Fails before anything is uploaded when a manifest cannot be published, so that the crates are never published
         # halfway (the later crates depend on the earlier ones).
         working-directory: rust
-        run: cargo publish --dry-run -p quintrit-core -p quintrit-format -p quintrit-bitnet -p quintrit-cuda -p quintrit-runtime -p quintrit-c
+        run: cargo publish --dry-run -p quintrit-core -p quintrit-format -p quintrit-bitnet -p quintrit-cuda -p quintrit-runtime -p quintrit-c -p quintrit-server
       - name: Publish in dependency order
         working-directory: rust
         env:
@@ -87,22 +87,23 @@ jobs:
           cargo publish -p quintrit-bitnet
           cargo publish -p quintrit-cuda
           cargo publish -p quintrit-runtime
+          cargo publish -p quintrit-c
 
-          # crates.io limits how fast new crates can be created (a short burst, then one every few minutes), so the
-          # last of the six may be refused. Wait and try again, at most three times. A crate that is already there
+          # crates.io limits how fast new crates can be created (a short burst, then one every few minutes), and the
+          # last crate may be new there. Wait and try again, at most three times. A crate that is already there
           # (a re-run of this job) counts as published.
           set -o pipefail
           for attempt in 1 2 3; do
-            if cargo publish -p quintrit-c 2>&1 | tee publish.log; then
+            if cargo publish -p quintrit-server 2>&1 | tee publish.log; then
               exit 0
             fi
             if grep -q "already exists" publish.log; then
-              echo "quintrit-c is already published"
+              echo "quintrit-server is already published"
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
               exit 1
             fi
-            echo "Publishing quintrit-c failed (attempt $attempt of 3); waiting 11 minutes."
+            echo "Publishing quintrit-server failed (attempt $attempt of 3); waiting 11 minutes."
             sleep 660
           done

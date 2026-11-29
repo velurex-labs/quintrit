@@ -1,0 +1,40 @@
+Quintrit C library @VERSION@ (@PLATFORM@)
+
+Ternary language models on CPUs, from C and C++. No Rust toolchain is needed to use this library.
+
+Contents
+  include/     quintrit.h (C99 and C++), quintrit.hpp (optional header-only C++11 wrapper)
+  lib/         the shared and the static library, files for CMake and pkg-config
+  examples/    C and C++ programs with a Makefile and a CMakeLists.txt
+
+Requirements: glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or newer). The instruction set (AVX2, AVX-512 or NEON) is
+chosen when the program starts. This library runs on the CPU; NVIDIA GPU support needs a build from source.
+
+Try it (a C and C++ compiler and GNU make)
+  cd examples
+  make test                                  packs ternary matrices, multiplies them and checks the results
+  build/c_generate model.gguf                asks a ternary GGUF model a question
+  build/cpp_generate model.gguf "Why is the sky blue?"
+
+The same with CMake 3.14 or newer, from the directory of this file
+  cmake -S examples -B build -DCMAKE_BUILD_TYPE=Release
+  cmake --build build
+  ctest --test-dir build --output-on-failure     (CMake 3.20 or newer; otherwise run ctest inside build/)
+
+Your own program, from the directory of this file
+  C, shared library    cc app.c -Iinclude -Llib -lquintrit_c -Wl,-rpath,"$PWD/lib" -o app
+  C, static library    cc app.c -Iinclude lib/libquintrit_c.a -lpthread -ldl -lm -o app
+  C++                  c++ -std=c++11 app.cpp -Iinclude -Llib -lquintrit_c -Wl,-rpath,"$PWD/lib" -o app
+
+CMake: pass -DCMAKE_PREFIX_PATH=<directory of this file> and write
+  find_package(quintrit CONFIG REQUIRED)
+  target_link_libraries(app PRIVATE quintrit::quintrit)            (or quintrit::quintrit_static)
+
+pkg-config
+  export PKG_CONFIG_PATH="<directory of this file>/lib/pkgconfig"
+  cc app.c $(pkg-config --cflags --libs quintrit) -o app
+  The shared library must be found when the program starts: add -Wl,-rpath,"$(pkg-config --variable=libdir quintrit)"
+  to the command, or set LD_LIBRARY_PATH.
+
+Documentation: https://github.com/velurex-labs/quintrit/blob/main/docs/guides/c-cpp.md
+License: Apache-2.0, see LICENSE, NOTICE and THIRD_PARTY_LICENSES.md.

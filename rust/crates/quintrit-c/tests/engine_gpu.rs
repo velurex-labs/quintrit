@@ -5,7 +5,7 @@
 mod common;
 
 use common::synth::*;
-use quintrit_runtime::{InferenceEngine, SamplingConfig};
+use quintrit_runtime::{FinishReason, InferenceEngine, SamplingConfig};
 
 /// A GPU engine for the model, or `None` (with a message) when this machine cannot run one.
 fn gpu_engine(path: &std::path::Path) -> Option<InferenceEngine> {
@@ -16,6 +16,44 @@ fn gpu_engine(path: &std::path::Path) -> Option<InferenceEngine> {
             None
         }
         Err(msg) => panic!("loading on the GPU failed: {msg}"),
+    }
+}
+
+/// A token whose embedding row is all zero quantizes to the activation scale 0. The CPU runtime fills the outputs of such a projection with zeros; the GPU
+/// must do the same (a quotient `weight scale / 0` would turn the zero sums into NaN, which the cache would then carry to every later position). The token
+/// stands at the first position (every vector of the pass is zero there) and later in the prompt, token by token and in the batched pass.
+#[test]
+fn an_all_zero_embedding_row_gives_the_cpu_logits() {
+    const ZERO: usize = 5;
+    let dir = TempDir::new("engine-gpu-zero-row");
+    let path = dir.path("model.gguf");
+    write_model(&path, 51, &Flaws { zero_embedding_row: Some(ZERO), ..Flaws::default() });
+    let Some(mut gpu) = gpu_engine(&path) else { return };
+    let mut cpu = InferenceEngine::load_from_gguf(&path, 1, None).unwrap();
+    let mut tokens: Vec<u32> = (0..30).map(|i| ((i * 29 + 7) % 256) as u32).collect();
+    for pos in [0, 11, 12, 20] {
+        tokens[pos] = ZERO as u32;
+    }
+    let bits = |l: &[f32]| l.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+    let (mut want, mut got) = (vec![0f32; VOCAB], vec![0f32; VOCAB]);
+    let mut per_position = Vec::new();
+    for (pos, &t) in tokens.iter().enumerate() {
+        cpu.forward_token(t, pos, &mut want).unwrap();
+        assert!(want.iter().all(|v| v.is_finite()), "the CPU logits are finite");
+        per_position.push(bits(&want));
+    }
+    for (pos, &t) in tokens.iter().enumerate() {
+        gpu.forward_token(t, pos, &mut got).unwrap();
+        assert_eq!(bits(&got), per_position[pos], "logits of position {pos}");
+    }
+    for split in [1, tokens.len() - 1] {
+        gpu.kv_cache.reset();
+        gpu.prefill_tokens(&tokens[..split], 0).unwrap();
+        for (pos, &t) in tokens.iter().enumerate().skip(split) {
+            gpu.forward_token(t, pos, &mut got).unwrap();
+            assert_eq!(bits(&got), per_position[pos], "logits of position {pos} after a prefill of {split} tokens");
+        }
     }
 }
 
@@ -77,6 +115,85 @@ fn prefill_without_the_head_leaves_the_cache_of_the_full_pass() {
         assert_eq!(bits(&got), bits(&want), "{name}: logits of the last prompt token");
         engine.forward_token(7, tokens.len(), &mut got).unwrap();
         assert_eq!(bits(&got), bits(&next_want), "{name}: logits of the token after the prompt");
+    }
+}
+
+/// The batched prompt pass (`prefill_tokens`: chunks of 256 tokens through all layers together on the GPU) must leave the cache of the CPU's full pass.
+/// The prompt crosses the chunk borders and the borders at which the attention splits the key-value axis, and it is fed in two calls so that the second one
+/// starts in the middle of a chunk and attends to the cache of the first.
+#[test]
+fn batched_prefill_equals_the_full_pass_over_a_long_context() {
+    const CONTEXT_LONG: usize = 1280;
+    const PROMPT: usize = 1000;
+    let dir = TempDir::new("engine-gpu-batched");
+    let path = dir.path("model.gguf");
+    write_model_with_context(&path, 41, &Flaws::default(), CONTEXT_LONG);
+    let Some(mut gpu) = gpu_engine(&path) else { return };
+    assert!(gpu.batched_prefill(), "the synthetic model has per-tensor scales and tiling row counts");
+    let mut cpu = InferenceEngine::load_from_gguf(&path, 4, None).unwrap();
+    let tokens: Vec<u32> = (0..PROMPT).map(|i| ((i * 41 + 3) % 256) as u32).collect();
+    let bits = |l: &[f32]| l.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+
+    let mut want = vec![0f32; VOCAB];
+    for (pos, &t) in tokens.iter().enumerate() {
+        cpu.forward_token(t, pos, &mut want).unwrap();
+    }
+    let mut next_want = vec![0f32; VOCAB];
+    cpu.forward_token(9, PROMPT, &mut next_want).unwrap();
+
+    let (last, head) = tokens.split_last().unwrap();
+    // One chunk of 1 token, one below a chunk, one with a tail, and the rest: every split of the head must give the same cache.
+    for splits in [vec![head.len()], vec![1, 100, 300, head.len() - 401]] {
+        gpu.kv_cache.reset();
+        let mut first = 0;
+        for n in splits {
+            gpu.prefill_tokens(&head[first..first + n], first).unwrap();
+            first += n;
+        }
+        assert_eq!(first, head.len());
+        let mut got = vec![0f32; VOCAB];
+        gpu.forward_token(*last, head.len(), &mut got).unwrap();
+        assert_eq!(bits(&got), bits(&want), "logits of the last prompt token");
+        gpu.forward_token(9, PROMPT, &mut got).unwrap();
+        assert_eq!(bits(&got), bits(&next_want), "logits of the token after the prompt");
+    }
+}
+
+/// A cancellation in the prompt of a GPU engine acts between the steps of the batched pass: the cache then holds whole steps (chunks of 256 tokens, the last
+/// one shorter), and the generation that resumes from it equals the CPU's.
+#[test]
+fn a_prompt_cancelled_on_the_gpu_resumes_to_the_cpu_result() {
+    const CONTEXT_LONG: usize = 1280;
+    const STEP: usize = 256;
+    let dir = TempDir::new("engine-gpu-cancel");
+    let path = dir.path("model.gguf");
+    write_model_with_context(&path, 41, &Flaws::default(), CONTEXT_LONG);
+    let Some(mut gpu) = gpu_engine(&path) else { return };
+    assert!(gpu.batched_prefill(), "the synthetic model has per-tensor scales and tiling row counts");
+    let mut cpu = InferenceEngine::load_from_gguf(&path, 4, None).unwrap();
+    // The byte-level vocabulary: one token per byte, after the beginning-of-sequence token.
+    let prompt: String = (0..600).map(|i| char::from(b'a' + ((i * 41 + 3) % 26) as u8)).collect();
+    let head = gpu.prompt_token_count(&prompt) - 1;
+    assert!(head > 2 * STEP, "the head of the prompt takes more than two steps");
+    let sampling = SamplingConfig { temperature: 0.8, top_k: 40, top_p: 0.95, seed: 3 };
+    let want = cpu.generate_streaming(&prompt, 20, &sampling, |_| {}).unwrap();
+    // One call before each step of the head and one before the last token.
+    for allowed in 0..head.div_ceil(STEP) + 1 {
+        gpu.kv_cache.reset();
+        let mut asked = 0;
+        let cancelled = gpu
+            .generate_cancellable(&prompt, 20, &sampling, &[], |_| {
+                asked += 1;
+                asked <= allowed
+            })
+            .unwrap();
+        assert_eq!((cancelled.finish_reason, asked), (FinishReason::Cancelled, allowed + 1));
+        let computed = (allowed * STEP).min(head);
+        assert_eq!(gpu.kv_cache.len(), computed, "cancelled after {allowed} steps");
+
+        let resumed = gpu.generate_cancellable(&prompt, 20, &sampling, &[], |_| true).unwrap();
+        assert_eq!(resumed.stats.reused_prompt_tokens, computed);
+        assert_eq!(resumed.text, want, "resumed after {allowed} steps");
     }
 }
 

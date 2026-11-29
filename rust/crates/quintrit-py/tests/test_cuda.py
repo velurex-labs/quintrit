@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 import quintrit
+from gguf_builder import write_tiny_model
 
 PROMPT = "the cat sat on the mat"
 
@@ -77,6 +78,20 @@ def test_gpu_model_matches_the_cpu_model(tiny_model_path):
     assert gpu.generate(PROMPT, max_tokens=8) == cpu.generate(PROMPT, max_tokens=8)
     with pytest.raises(quintrit.InvalidArgumentError):
         gpu.threads = 2
+
+
+@needs_gpu
+def test_gpu_generation_after_a_long_prompt_matches_the_cpu(tmp_path):
+    # The prompt is longer than one chunk of the batched prompt pass (256 tokens) and ends inside the third one.
+    path = write_tiny_model(tmp_path / "long.gguf", overrides={"llama.context_length": 1024})
+    cpu = quintrit.Model.load(path, threads=2)
+    gpu = quintrit.Model.load(path, device="cuda")
+    prompt = "".join(f"{i} cats sat on the mat. " for i in range(40))[:600]
+    assert len(cpu.tokenizer.encode(prompt)) > 2 * 256
+    assert gpu.generate(prompt, max_tokens=16) == cpu.generate(prompt, max_tokens=16)
+    assert "".join(gpu.stream(prompt, max_tokens=16)) == "".join(cpu.stream(prompt, max_tokens=16))
+    # The next generation starts from an empty context again, whatever the long prompt left behind.
+    assert gpu.generate(PROMPT, max_tokens=8) == cpu.generate(PROMPT, max_tokens=8)
 
 
 @needs_gpu

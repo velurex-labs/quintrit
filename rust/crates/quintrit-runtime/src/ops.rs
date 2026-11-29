@@ -756,9 +756,10 @@ pub fn softplus_f32(x: f32) -> f32 {
 /// `ln(1 + x)` rounded like the C library the reference runtime is linked against.
 ///
 /// On Windows this is the platform's `log1pf` (UCRT), which the Windows references were captured with. Everywhere
-/// else it is [`log1p_f32_glibc`], which reproduces glibc's `log1pf` on x86-64 bit for bit. glibc's own `log1pf` on
-/// AArch64 compiles the same C source with fused multiply-adds and rounds a large share of all inputs differently, so
-/// calling the platform function there would break parity with the Linux x86-64 references.
+/// else it is [`log1p_f32_glibc`], which reproduces the x86-64 `log1pf` of glibc up to 2.40 bit for bit (the Linux
+/// references were captured with 2.39). The platform function cannot be called instead: on AArch64 glibc compiles the
+/// same C source with fused multiply-adds, and glibc 2.41 changed the results, so a large share of all inputs would
+/// round differently and break parity with the references.
 #[inline]
 pub fn log1p_f32(x: f32) -> f32 {
     #[cfg(windows)]
@@ -772,8 +773,8 @@ pub fn log1p_f32(x: f32) -> f32 {
 }
 
 /// Port of glibc's `log1pf` (`sysdeps/ieee754/flt-32/s_log1pf.c`, the fdlibm algorithm by Sun Microsystems), evaluated
-/// in single precision without fused multiply-adds, as glibc's x86-64 build does. Equal to x86-64 glibc 2.39 for every
-/// `f32` input (NaN payloads aside).
+/// in single precision without fused multiply-adds, as glibc's x86-64 build up to version 2.40 does. Equal to x86-64
+/// glibc 2.39 for every `f32` input (NaN payloads aside).
 pub fn log1p_f32_glibc(x: f32) -> f32 {
     const LN2_HI: f32 = f32::from_bits(0x3f31_7180);
     const LN2_LO: f32 = f32::from_bits(0x3717_f7d1);
@@ -2420,16 +2421,34 @@ mod tests {
         }
     }
 
-    /// The glibc port of `log1pf`: on x86-64 Linux it must equal the C library for a dense sample of all inputs, and its
-    /// checksum over that sample is a constant, so the line is identical on every platform.
+    /// True when the C library is a glibc older than 2.41, the version that changed the results of `log1pf`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    fn libm_has_the_ported_log1pf() -> bool {
+        unsafe extern "C" {
+            fn gnu_get_libc_version() -> *const core::ffi::c_char;
+        }
+        // SAFETY: glibc returns a pointer to a static, NUL-terminated string.
+        let version = unsafe { core::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_string_lossy().into_owned();
+        let mut parts = version.split('.').map(|p| p.parse::<u32>().expect("numeric glibc version"));
+        let older = (parts.next(), parts.next()) < (Some(2), Some(41));
+        if !older {
+            println!("glibc {version} rounds log1pf differently from the ported function: compared by checksum only");
+        }
+        older
+    }
+
+    /// The glibc port of `log1pf`: its checksum over a dense sample of all inputs is a constant, so the line is identical
+    /// on every platform. On x86-64 Linux with a glibc older than 2.41 it must also equal the C library on that sample.
     #[test]
     fn log1p_port_reproduces_x86_64_glibc() {
         let mut h = 0xCBF2_9CE4_8422_2325u64;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+        let compare = libm_has_the_ported_log1pf();
         let mut check = |bits: u32| {
             let x = f32::from_bits(bits);
             let y = log1p_f32_glibc(x);
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+            if compare {
                 let want = x.ln_1p();
                 assert!(y.to_bits() == want.to_bits() || (y.is_nan() && want.is_nan()), "log1pf({x:e}): {y:e} vs {want:e}");
             }

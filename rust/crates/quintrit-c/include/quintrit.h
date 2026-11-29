@@ -47,9 +47,9 @@ extern "C" {
 /* ----------------------------------------------------------------------------------------------------------------- */
 
 #define QUINTRIT_VERSION_MAJOR 0
-#define QUINTRIT_VERSION_MINOR 2
+#define QUINTRIT_VERSION_MINOR 3
 #define QUINTRIT_VERSION_PATCH 0
-#define QUINTRIT_VERSION_STRING "0.2.0"
+#define QUINTRIT_VERSION_STRING "0.3.0"
 
 /* ABI version of this header. Compare it with quintrit_abi_version() at start-up. */
 #define QUINTRIT_ABI_VERSION 1
@@ -103,7 +103,7 @@ QUINTRIT_API const char* quintrit_last_error_message(void);
 /* Library, CPU and kernel queries                                                                                    */
 /* ----------------------------------------------------------------------------------------------------------------- */
 
-/* Library version as a static string, for example "0.2.0". */
+/* Library version as a static string, for example "0.3.0". */
 QUINTRIT_API const char* quintrit_version(void);
 
 /* ABI version of the loaded library; it must equal QUINTRIT_ABI_VERSION. */
@@ -330,15 +330,15 @@ typedef struct quintrit_model_info {
     uint32_t num_kv_heads;
     uint32_t head_dim;
     uint64_t vocab_size;
-    uint64_t context_length;  /* maximum context window of the model, in tokens */
+    uint64_t context_length;  /* largest context window of a session, in tokens: the model's maximum, at most 32768 for a hybrid model */
     int64_t  bos_token_id;    /* -1 if the model has none */
     int64_t  eos_token_id;    /* -1 if the model has none */
-    char     architecture[16];/* "bitnet", "falcon3" or "llama" */
+    char     architecture[16];/* "bitnet", "falcon3", "llama", "qwen3", "qwen35" or "nemotron_h_moe" */
 } quintrit_model_info_t;
 
 typedef struct quintrit_session_options {
     uint32_t struct_size;     /* set to sizeof(quintrit_session_options_t) */
-    uint32_t context_length;  /* tokens; 0 = the model's maximum. Smaller values save KV-cache memory. */
+    uint32_t context_length;  /* tokens; 0 = quintrit_model_info_t::context_length. Smaller values save KV-cache memory. */
 } quintrit_session_options_t;
 
 typedef struct quintrit_session_info {
@@ -398,11 +398,12 @@ typedef struct quintrit_chat_message {
 typedef int (*quintrit_token_callback)(const char* text, size_t len, void* user_data);
 
 /*
- * Loads a GGUF model (BitNet b1.58, Falcon3 and LLaMA-style files with I2_S / TQ1_0 / TQ2_0 ternary tensors). The ternary
- * weights are transcoded into the tiled layout in RAM, which takes from seconds to minutes for large models. Loading is
- * silent unless options->flags contains QUINTRIT_MODEL_OPEN_VERBOSE, which prints progress to standard output. options
- * may be NULL (automatic threads, best kernel, silent). The file is checked first; a model
- * whose hyper-parameters or tensors are inconsistent returns QUINTRIT_ERR_MODEL. On failure *out_model is NULL.
+ * Loads a GGUF model (BitNet b1.58, Falcon3, Falcon-E and LLaMA-style files with I2_S / TQ1_0 / TQ2_0 ternary tensors;
+ * Ternary Bonsai and Ternary Nemotron files with block-scaled Q2_0 weights). The ternary weights are transcoded into the
+ * tiled layout in RAM, which takes from seconds to minutes for large models. Loading is silent unless options->flags
+ * contains QUINTRIT_MODEL_OPEN_VERBOSE, which prints progress to standard output. options may be NULL (automatic
+ * threads, best kernel, silent). The file is checked first; a model whose hyper-parameters or tensors are inconsistent
+ * returns QUINTRIT_ERR_MODEL. On failure *out_model is NULL.
  */
 QUINTRIT_API int quintrit_model_open(const char* path, const quintrit_model_options_t* options, quintrit_model_t** out_model);
 

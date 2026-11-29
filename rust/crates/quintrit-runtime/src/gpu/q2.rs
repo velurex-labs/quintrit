@@ -11,22 +11,22 @@ use quintrit_format::{decode_q2_0_packed, GgufFile, GGML_TYPE_Q2_0};
 use crate::config::RopeMode;
 
 pub(super) struct Q2Layer {
-    qkv: BlockScaledMatrix,
-    o: BlockScaledMatrix,
-    gate_up: BlockScaledMatrix,
-    down: BlockScaledMatrix,
-    attn_norm: DeviceBuffer<f32>,
-    ffn_norm: DeviceBuffer<f32>,
-    q_norm: Option<DeviceBuffer<f32>>,
-    k_norm: Option<DeviceBuffer<f32>>,
+    pub(super) qkv: BlockScaledMatrix,
+    pub(super) o: BlockScaledMatrix,
+    pub(super) gate_up: BlockScaledMatrix,
+    pub(super) down: BlockScaledMatrix,
+    pub(super) attn_norm: DeviceBuffer<f32>,
+    pub(super) ffn_norm: DeviceBuffer<f32>,
+    pub(super) q_norm: Option<DeviceBuffer<f32>>,
+    pub(super) k_norm: Option<DeviceBuffer<f32>>,
 }
 
 /// The weights of a block-scaled model on the device.
 pub(super) struct Q2Weights {
-    layers: Vec<Q2Layer>,
+    pub(super) layers: Vec<Q2Layer>,
     out_norm: DeviceBuffer<f32>,
     head: BlockScaledMatrix,
-    kernels: BlockScaledKernels,
+    pub(super) kernels: BlockScaledKernels,
 }
 
 /// The per-token buffers of a block-scaled model that the common buffers of a session do not have.

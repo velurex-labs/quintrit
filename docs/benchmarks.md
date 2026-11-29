@@ -296,7 +296,7 @@ otherwise idle GPU.
 ## Decoding whole models
 
 The kernel comparison above measures the weight-streaming pattern of one model. The speed of complete models, measured end to end with the `quintrit` command-line tool
-(`quintrit --bench`: prompt, attention, output head and sampling included), is in [`model_benchmarks/`](../model_benchmarks/README.md). It covers 17 ternary models on four CPUs (AVX2, AVX-512 and NEON) and two
+(`quintrit --bench`: the time to first token of a prompt, then tokens per second of decoding with attention, output head and sampling), is in [`model_benchmarks/`](../model_benchmarks/README.md). It covers 17 ternary models on four CPUs (AVX2, AVX-512 and NEON) and two
 NVIDIA GPUs. Every model has its own page with the thread scaling, the long-prompt figures, the measurement conditions and the command to reproduce the numbers.
 
 ## Running the benchmarks

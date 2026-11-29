@@ -24,6 +24,13 @@ pub enum Error {
     InvalidArgument(String),
 }
 
+impl Error {
+    /// True when the driver could not allocate memory (`CUDA_ERROR_OUT_OF_MEMORY`), on the device or page-locked on the host.
+    pub fn is_out_of_memory(&self) -> bool {
+        matches!(self, Error::Driver { code: 2, .. })
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

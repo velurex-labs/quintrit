@@ -25,12 +25,20 @@ pub struct ChatMessage {
 /// End-of-sequence token of Falcon3, which its chat template appends to every assistant turn.
 pub const FALCON3_EOS_TOKEN: &str = "<|endoftext|>";
 
+/// Fewest prompt tokens (without the last one) for which the batched prompt pass runs instead of feeding the tokens one by one.
+const MIN_BATCHED_PREFILL: usize = 2;
+
 /// Formats a sequence of conversation messages into a prompt string based on model architecture.
 ///
 /// The prompt always ends with the header of a new assistant turn. For Falcon3 it follows the chat template stored in
 /// the model (`tokenizer.chat_template`, without tools): every assistant turn ends with [`FALCON3_EOS_TOKEN`], followed
 /// by a newline unless it is the last message. The tokenizer of [`InferenceEngine`] encodes that text as the single
 /// end-of-sequence id.
+///
+/// For BitNet it follows the chat template of the model publisher (`tokenizer_config.json` of
+/// `microsoft/bitnet-b1.58-2B-4T`): every message is `Role: content<|eot_id|>` with the capitalized role and the content
+/// without surrounding whitespace, and the prompt ends with `Assistant: `. The beginning-of-sequence token is not part
+/// of the text; [`InferenceEngine`] adds it. An unknown role is treated as the user.
 pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> String {
     match arch {
         ModelArchitecture::Falcon3 => {
@@ -85,7 +93,23 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
             prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
             prompt
         }
-        ModelArchitecture::BitNet | ModelArchitecture::Llama => {
+        ModelArchitecture::BitNet => {
+            let mut prompt = String::new();
+            for msg in messages {
+                let role = match msg.role.trim().to_lowercase().as_str() {
+                    "system" => "System",
+                    "assistant" => "Assistant",
+                    _ => "User",
+                };
+                prompt.push_str(role);
+                prompt.push_str(": ");
+                prompt.push_str(msg.content.trim());
+                prompt.push_str("<|eot_id|>");
+            }
+            prompt.push_str("Assistant: ");
+            prompt
+        }
+        ModelArchitecture::Llama => {
             let mut prompt = String::new();
             for msg in messages {
                 let role = msg.role.trim().to_lowercase();
@@ -115,6 +139,42 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
             prompt.push_str("### Assistant:\n");
             prompt
         }
+    }
+}
+
+/// Stop sequences that end an assistant turn of a chat formatted with [`format_chat_prompt`].
+///
+/// They catch a model that goes on to write the next turn itself. Pass them, together with any sequences of the caller,
+/// to a generation method of [`InferenceEngine`]; a plain text completion needs none of them. The end-of-sequence token
+/// ends a generation without being listed here.
+pub fn default_chat_stop_sequences(arch: ModelArchitecture) -> &'static [&'static str] {
+    match arch {
+        ModelArchitecture::Qwen3 | ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe => {
+            &["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
+        }
+        ModelArchitecture::Falcon3 => &[
+            "<|user|>",
+            "<|endoftext|>",
+            "<|im_end|>",
+            "<|assistant|>",
+            "\n<|user|>",
+            "\nUser:",
+            "User:",
+        ],
+        ModelArchitecture::BitNet => &["<|eot_id|>", "<|end_of_text|>"],
+        ModelArchitecture::Llama => &[
+            "###",
+            "\n###",
+            "### User",
+            "### User:",
+            "### Assistant",
+            "### Response",
+            "\nUser:",
+            "User:",
+            "<|end_of_text|>",
+            "<|eot_id|>",
+            "<|im_end|>",
+        ],
     }
 }
 
@@ -155,6 +215,8 @@ pub struct InferenceEngine {
     pub num_threads: usize,
     pub active_kernel: TernaryKernelType,
     pub scratchpad: crate::scratchpad::InferenceScratchpad,
+    /// Buffers of the batched prompt pass on the CPU (empty until it runs).
+    batch_scratch: crate::batch::BatchScratch,
     /// Tokens whose keys and values [`InferenceEngine::generate_streaming_with_stops`] left in `kv_cache`, position by
     /// position.
     cached_tokens: Vec<u32>,
@@ -192,6 +254,32 @@ pub struct GenerationStats {
     /// Time from the end of the prompt to the end of the call (sampling, forward passes, decoding and the callback),
     /// in milliseconds.
     pub generation_ms: f64,
+}
+
+/// Why a generation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    /// The model produced its end-of-sequence or end-of-turn token.
+    EndOfSequence,
+    /// A stop sequence appeared in the text.
+    StopSequence,
+    /// The requested number of tokens has been generated.
+    MaxTokens,
+    /// The context window is full.
+    ContextFull,
+    /// The callback asked to stop.
+    Cancelled,
+}
+
+/// Result of [`InferenceEngine::generate_cancellable`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerationOutcome {
+    /// The generated text, exactly as handed to the callback.
+    pub text: String,
+    /// Why the generation ended.
+    pub finish_reason: FinishReason,
+    /// Token counts and timings, as [`InferenceEngine::last_generation_stats`] returns them afterwards.
+    pub stats: GenerationStats,
 }
 
 impl InferenceEngine {
@@ -358,13 +446,128 @@ impl InferenceEngine {
         Ok(())
     }
 
+    /// True when the prompt of this engine is ingested in chunks through all layers together
+    /// ([`InferenceEngine::prefill_tokens`]): on the GPU, every model whose projections the batched kernels cover; on the
+    /// CPU, a dense model on a CPU with a vectorized batched kernel (AVX-512 VNNI, or NEON with the dot product;
+    /// [`QuintritModel::batched_prefill_supported`]). Else the prompt is fed token by token.
+    pub fn batched_prefill(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            if let Some(gpu) = self.gpu.as_ref() {
+                return gpu.batched_prefill_supported();
+            }
+            if self.gpu_model.is_some() {
+                return false;
+            }
+        }
+        self.model.batched_prefill_supported()
+    }
+
+    /// The number of prompt tokens that the batched prompt pass takes through the layers together: a chunk of the GPU or
+    /// CPU pass ([`InferenceEngine::batched_prefill`]), else 1. A host that checks for cancellation between the steps of
+    /// a prompt hands [`InferenceEngine::prefill_tokens`] slices of this length.
+    pub fn prefill_step_len(&self) -> usize {
+        if !self.batched_prefill() {
+            return 1;
+        }
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_some() {
+            return crate::gpu::PREFILL_CHUNK;
+        }
+        crate::batch::CPU_PREFILL_CHUNK
+    }
+
+    /// The tokens that go through the layers together in the batched prompt pass on the GPU, once it has run
+    /// ([`crate::gpu::GpuSession::prefill_piece_tokens`]): fewer than a chunk, or `None`, when the device was short of memory.
+    #[cfg(feature = "cuda")]
+    pub fn prefill_piece_tokens(&self) -> Option<usize> {
+        self.gpu.as_ref().and_then(|gpu| gpu.prefill_piece_tokens())
+    }
+
+    /// Advances the cache by the prompt positions `first_pos..first_pos + tokens.len()` whose logits nobody reads. It leaves the cache bit-identical to
+    /// the one [`InferenceEngine::prefill_token`] writes for each token in turn, but where the engine has a batched prompt pass
+    /// ([`InferenceEngine::batched_prefill`]) the tokens go through all layers in chunks, which is several times faster for a long prompt.
+    pub fn prefill_tokens(&mut self, tokens: &[u32], first_pos: usize) -> Result<(), String> {
+        #[allow(unused_mut)]
+        let mut done = 0;
+        #[cfg(feature = "cuda")]
+        let batched = self.batched_prefill();
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = self.gpu.as_mut() {
+            if tokens.len() >= MIN_BATCHED_PREFILL && batched {
+                let hidden = self.model.config.hidden_size;
+                if let Some(&token_id) = tokens.iter().find(|&&t| t as usize >= self.model.config.vocab_size) {
+                    return Err(format!("token {token_id} is outside the vocabulary"));
+                }
+                // A hybrid model computes its embedding rows and a block-scaled model dequantizes them on the host (F32); the others hand over the F16 rows of
+                // their table.
+                let block_scaled = match &self.model.embedding_layer {
+                    Some(crate::layer::LinearLayer::BlockScaled(emb)) => Some(emb),
+                    _ => None,
+                };
+                let (mut rows, mut rows_f32): (Vec<u16>, Vec<f32>) = (Vec::new(), Vec::new());
+                for chunk in tokens.chunks(crate::gpu::PREFILL_CHUNK) {
+                    if let Some(emb) = &self.gpu_embedding {
+                        rows_f32.resize(chunk.len() * hidden, 0.0);
+                        for (row, &token_id) in rows_f32.chunks_exact_mut(hidden).zip(chunk) {
+                            emb.embed(token_id as usize, row);
+                        }
+                        gpu.prefill_chunk_f32(&rows_f32, first_pos + done)?;
+                    } else if let Some(emb) = block_scaled {
+                        rows_f32.resize(chunk.len() * hidden, 0.0);
+                        for (row, &token_id) in rows_f32.chunks_exact_mut(hidden).zip(chunk) {
+                            emb.dequantize_row(token_id as usize, row);
+                        }
+                        gpu.prefill_chunk_f32(&rows_f32, first_pos + done)?;
+                    } else {
+                        rows.clear();
+                        for &token_id in chunk {
+                            let off = token_id as usize * hidden;
+                            rows.extend_from_slice(&self.model.token_embeddings[off..off + hidden]);
+                        }
+                        gpu.prefill_chunk(&rows, first_pos + done)?;
+                    }
+                    done += chunk.len();
+                    self.kv_cache.mark_position(first_pos + done - 1);
+                }
+            }
+        }
+        if done == 0 {
+            done = self.prefill_on_cpu_batched(tokens, first_pos)?;
+        }
+        for (i, &token_id) in tokens.iter().enumerate().skip(done) {
+            self.prefill_token(token_id, first_pos + i)?;
+        }
+        Ok(())
+    }
+
+    /// Runs the batched prompt pass of the CPU over the tokens it takes (all of them, or all but a last chunk of one
+    /// token) and returns their number; 0 when the engine has no CPU pass for the model or the prompt is too short.
+    fn prefill_on_cpu_batched(&mut self, tokens: &[u32], first_pos: usize) -> Result<usize, String> {
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_some() || self.gpu_model.is_some() {
+            return Ok(0);
+        }
+        if tokens.len() < MIN_BATCHED_PREFILL || !self.batched_prefill() {
+            return Ok(0);
+        }
+        if let Some(&token_id) = tokens.iter().find(|&&t| t as usize >= self.model.config.vocab_size) {
+            return Err(format!("token {token_id} is outside the vocabulary"));
+        }
+        let context = self.kv_cache.max_seq_len();
+        if first_pos + tokens.len() > context {
+            return Err(format!("positions {first_pos}..{} are outside the context window of {context} positions", first_pos + tokens.len()));
+        }
+        let n = crate::batch::batched_len(tokens.len());
+        self.model.prefill_batch(&tokens[..n], first_pos, &mut self.kv_cache, &mut self.batch_scratch);
+        Ok(n)
+    }
+
     /// Ingests `tokens` at the positions `first_pos..` and leaves the logits of the last one in `logits`. Only the last token pays for the
     /// vocabulary projection. `tokens` must not be empty.
     fn ingest_prompt(&mut self, tokens: &[u32], first_pos: usize, logits: &mut [f32]) -> Result<(), String> {
         let (last, head) = tokens.split_last().ok_or_else(|| "the prompt has no tokens".to_string())?;
-        for (i, &token_id) in head.iter().enumerate() {
-            self.prefill_token(token_id, first_pos + i)?;
-        }
+        self.prefill_tokens(head, first_pos)?;
         self.forward_token(*last, first_pos + head.len(), logits)
     }
 
@@ -610,12 +813,7 @@ impl InferenceEngine {
 
             // 6. Preallocate KV-Cache
             progress!("==> Preallocating KV cache for {} tokens...", config.max_position_embeddings);
-            let kv_cache = KVCache::try_new(
-                config.num_hidden_layers,
-                config.max_position_embeddings,
-                config.num_key_value_heads,
-                config.head_dim,
-            )?;
+            let kv_cache = model.new_kv_cache(model.max_context())?;
             (model, kv_cache)
         };
 
@@ -648,6 +846,7 @@ impl InferenceEngine {
             num_threads,
             active_kernel: target_kernel,
             scratchpad,
+            batch_scratch: crate::batch::BatchScratch::default(),
             cached_tokens: Vec::new(),
             cached_reset_count: 0,
             last_generation: GenerationStats::default(),
@@ -685,18 +884,93 @@ impl InferenceEngine {
         stop_sequences: &[&str],
         mut callback: F,
     ) -> Result<String, String> {
+        self.run_generation(prompt, max_tokens, sampling, stop_sequences, false, |text| {
+            if !text.is_empty() {
+                callback(text);
+            }
+            true
+        })
+        .map(|outcome| outcome.text)
+    }
+
+    /// Like [`InferenceEngine::generate_streaming_with_stops`], but the callback can stop the generation, and the result
+    /// says why it ended.
+    ///
+    /// The callback is the point at which the generation can be interrupted, so it is called all along, also when there
+    /// is no text: with an empty string before each step of the prompt that has to be computed, and after each generated
+    /// token with the text that token completed, which is often empty (a character that is not complete yet, or text held
+    /// back because it may begin a stop sequence). A step of the prompt is a single token, or a chunk of the batched prompt
+    /// pass where the engine has one ([`InferenceEngine::prefill_step_len`]; the last prompt token then takes a step of
+    /// its own). A last call may hand over text that was held back until the end. Returning `false` stops the
+    /// generation, which then returns the text handed over so far with [`FinishReason::Cancelled`]; the value returned
+    /// from that last call is ignored. Count tokens with [`GenerationOutcome::stats`], not with the callback.
+    ///
+    /// A cancelled generation leaves the computed positions in the KV cache, and the next call reuses them like those of
+    /// a finished one: its result is the same as with an empty cache. A prompt without tokens (an empty prompt for a
+    /// model without a beginning-of-sequence token) generates nothing and ends with [`FinishReason::EndOfSequence`].
+    ///
+    /// # Errors
+    /// The errors of [`InferenceEngine::generate_streaming_with_stops`].
+    pub fn generate_cancellable<F: FnMut(&str) -> bool>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        stop_sequences: &[&str],
+        callback: F,
+    ) -> Result<GenerationOutcome, String> {
+        self.run_generation(prompt, max_tokens, sampling, stop_sequences, true, callback)
+    }
+
+    /// Number of positions of the context window (the KV cache): prompt and generated tokens share it.
+    pub fn context_length(&self) -> usize {
+        self.kv_cache.max_seq_len()
+    }
+
+    /// Number of tokens the generation methods see in `prompt`, the beginning-of-sequence token included.
+    pub fn prompt_token_count(&self, prompt: &str) -> usize {
+        self.encode_prompt(prompt).len()
+    }
+
+    /// The tokens of `prompt`, with the beginning-of-sequence token in front where the model has one.
+    fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
+        let mut tokens = self.tokenizer.encode(prompt);
+        if let Some(bos) = self.tokenizer.bos_token_id()
+            && tokens.first() != Some(&bos)
+        {
+            tokens.insert(0, bos);
+        }
+        tokens
+    }
+
+    /// Drops the cache after a failed forward pass, which may have left a position half written, and returns `error`.
+    fn abandon_cache(&mut self, error: String) -> String {
+        self.kv_cache.reset();
+        error
+    }
+
+    /// The generation behind [`InferenceEngine::generate_streaming_with_stops`] and
+    /// [`InferenceEngine::generate_cancellable`]. With `interruptible` the prompt is computed in steps and the
+    /// callback is asked in between; otherwise the whole uncached prompt is ingested at once.
+    fn run_generation<F: FnMut(&str) -> bool>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        stop_sequences: &[&str],
+        interruptible: bool,
+        mut callback: F,
+    ) -> Result<GenerationOutcome, String> {
         self.sampler = Sampler::new(sampling.clone());
         self.last_generation = GenerationStats::default();
 
-        let mut prompt_tokens = self.tokenizer.encode(prompt);
-        if let Some(bos) = self.tokenizer.bos_token_id() {
-            if prompt_tokens.first() != Some(&bos) {
-                prompt_tokens.insert(0, bos);
-            }
-        }
-
+        let prompt_tokens = self.encode_prompt(prompt);
         if prompt_tokens.is_empty() {
-            return Ok(String::new());
+            return Ok(GenerationOutcome {
+                text: String::new(),
+                finish_reason: FinishReason::EndOfSequence,
+                stats: self.last_generation,
+            });
         }
         self.check_prompt(&prompt_tokens)?;
         let ctx = self.kv_cache.max_seq_len();
@@ -705,6 +979,7 @@ impl InferenceEngine {
         let mut full_output = String::new();
         let mut pending = String::new();
         let mut decoder = StreamDecoder::new();
+        let mut finish_reason = FinishReason::MaxTokens;
 
         let active_stops: Vec<&str> = stop_sequences
             .iter()
@@ -715,52 +990,94 @@ impl InferenceEngine {
         // 1. Ingest the prompt tokens that are not in the KV cache yet
         let t_prompt = Instant::now();
         let reused = self.reusable_prefix(&prompt_tokens);
-        self.ingest_prompt(&prompt_tokens[reused..], reused, &mut logits)?;
-        self.cached_tokens.extend_from_slice(&prompt_tokens[reused..]);
+        let mut first = reused;
+        if interruptible {
+            // At least the last prompt token is never reused. It is left to the path below, which also computes its logits.
+            let step_len = self.prefill_step_len();
+            for step in prompt_tokens[reused..prompt_tokens.len() - 1].chunks(step_len) {
+                if !callback("") {
+                    finish_reason = FinishReason::Cancelled;
+                    break;
+                }
+                self.prefill_tokens(step, first).map_err(|e| self.abandon_cache(e))?;
+                self.cached_tokens.extend_from_slice(step);
+                first += step.len();
+            }
+            // Before the last token, so the callback is asked at least once.
+            if finish_reason != FinishReason::Cancelled && !callback("") {
+                finish_reason = FinishReason::Cancelled;
+            }
+        }
+        let cancelled_in_prompt = finish_reason == FinishReason::Cancelled;
+        if !cancelled_in_prompt {
+            self.ingest_prompt(&prompt_tokens[first..], first, &mut logits).map_err(|e| self.abandon_cache(e))?;
+            self.cached_tokens.extend_from_slice(&prompt_tokens[first..]);
+        }
         let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1000.0;
         let t_generation = Instant::now();
         let mut generated_tokens = 0usize;
 
         // 2. Generate new tokens
-        let mut current_pos = prompt_tokens.len();
         let eos_id = self.tokenizer.eos_token_id();
         let is_llama_or_bitnet = matches!(
             self.model.config.architecture,
             ModelArchitecture::BitNet | ModelArchitecture::Llama
         );
 
-        let mut hit_stop = false;
-        for _step in 0..max_tokens {
+        let steps = if cancelled_in_prompt { 0 } else { max_tokens };
+        for (step, current_pos) in (0..steps).zip(prompt_tokens.len()..) {
             let next_token = self.sampler.sample(&logits);
 
             // Halt immediately on model-designated end-of-sequence or end-of-turn token IDs
             if Some(next_token) == eos_id || (is_llama_or_bitnet && next_token == 128009) {
+                finish_reason = FinishReason::EndOfSequence;
                 break;
             }
 
             generated_tokens += 1;
             let piece = decoder.push(&self.tokenizer, next_token);
-            if filter_stops(&piece, &active_stops, &mut pending, &mut full_output, &mut callback) {
-                hit_stop = true;
+            let mut asked = false;
+            let mut proceed = true;
+            let mut hand_over = |text: &str| {
+                asked = true;
+                proceed = callback(text);
+            };
+            if filter_stops(&piece, &active_stops, &mut pending, &mut full_output, &mut hand_over) {
+                finish_reason = FinishReason::StopSequence;
+                break;
+            }
+            // A token without text of its own still gives the caller the chance to stop.
+            if !asked {
+                proceed = callback("");
+            }
+            if !proceed {
+                finish_reason = FinishReason::Cancelled;
                 break;
             }
 
             if current_pos >= ctx {
+                if step + 1 < max_tokens {
+                    finish_reason = FinishReason::ContextFull;
+                }
                 break;
             }
 
-            self.forward_token(next_token, current_pos, &mut logits)?;
+            self.forward_token(next_token, current_pos, &mut logits).map_err(|e| self.abandon_cache(e))?;
             self.cached_tokens.push(next_token);
-            current_pos += 1;
         }
 
-        if !hit_stop {
+        // 3. Hand over the text that is still held back
+        if !matches!(finish_reason, FinishReason::StopSequence | FinishReason::Cancelled) {
+            let mut hand_over = |text: &str| {
+                callback(text);
+            };
             let rest = decoder.finish(&self.tokenizer);
-            hit_stop = filter_stops(&rest, &active_stops, &mut pending, &mut full_output, &mut callback);
-        }
-        if !hit_stop && !pending.is_empty() {
-            full_output.push_str(&pending);
-            callback(&pending);
+            if filter_stops(&rest, &active_stops, &mut pending, &mut full_output, &mut hand_over) {
+                finish_reason = FinishReason::StopSequence;
+            } else if !pending.is_empty() {
+                full_output.push_str(&pending);
+                hand_over(&pending);
+            }
         }
 
         self.last_generation = GenerationStats {
@@ -770,12 +1087,16 @@ impl InferenceEngine {
             prompt_ms,
             generation_ms: t_generation.elapsed().as_secs_f64() * 1000.0,
         };
-        Ok(full_output)
+        Ok(GenerationOutcome {
+            text: full_output,
+            finish_reason,
+            stats: self.last_generation,
+        })
     }
 
-    /// Token counts and timings of the last [`InferenceEngine::generate_streaming_with_stops`] (or
-    /// [`InferenceEngine::generate_streaming`]) call; all zero before the first one and after a call that returned an
-    /// error.
+    /// Token counts and timings of the last [`InferenceEngine::generate_streaming_with_stops`],
+    /// [`InferenceEngine::generate_streaming`] or [`InferenceEngine::generate_cancellable`] call; all zero before the
+    /// first one and after a call that returned an error.
     pub fn last_generation_stats(&self) -> GenerationStats {
         self.last_generation
     }

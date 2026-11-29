@@ -20,46 +20,47 @@ Generated tokens per second for the standard prompt (`What is ternary computing?
 
 | Machine | Instruction set and kernel | Threads | Tokens/s (median) | Spread | Runs |
 |---|---|---|---|---|---|
-| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, block-scaled kernel | 4 | 27.97 | 27.29 to 29.03 | 5 |
-| Azure Neoverse-N2 (8 cores) | NEON, block-scaled kernel | 8 | 14.23 | 14.15 to 14.23 | 5 |
-| Intel Core i7-7700 (4 cores, 8 threads) | AVX2, block-scaled kernel | 8 | 7.03 | 7.02 to 7.03 | 5 |
-| Raspberry Pi 5 (4 Cortex-A76 cores) | NEON, block-scaled kernel | 4 | 5.40 | 5.40 to 5.42 | 5 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, block-scaled kernel | 4 | 30.12 | 30.11 to 30.20 | 5 |
+| Azure Neoverse-N2 (8 cores) | NEON, block-scaled kernel | 8 | 14.13 | 14.13 to 14.16 | 5 |
+| Intel Core i7-7700 (4 cores, 8 threads) | AVX2, block-scaled kernel | 8 | 6.95 | 6.94 to 6.95 | 5 |
+| Raspberry Pi 5 (4 Cortex-A76 cores) | NEON, block-scaled kernel | 4 | 5.43 | 5.42 to 5.43 | 5 |
 
 ## Decode speed on GPUs
 
-Tokens per second of the end-to-end pass (prompt, sampling and the copy of the logits included), the same prompt, 256 greedy tokens, context of 4096 tokens. The RTX 4060 Ti is a rented card in a container on a shared host; the RTX 3070 is in the desktop machine that also holds the i7-7700.
+Generated tokens per second for the same prompt (greedy sampling and the copy of the logits to the host included, the prompt pass not included), 256 greedy tokens, context of 4096 tokens. The RTX 4060 Ti is a rented card in a container on a shared host; the RTX 3070 is in the desktop machine that also holds the i7-7700.
 
 | GPU | Tokens/s (median) | Spread | Runs | Device memory at peak |
 |---|---|---|---|---|
-| NVIDIA GeForce RTX 3070 (8 GiB) | 137.95 | 136.95 to 138.93 | 5 | 1.42 GiB |
-| NVIDIA GeForce RTX 4060 Ti (16 GiB) | 144.45 | 144.41 to 144.50 | 5 | 1.41 GiB |
+| NVIDIA GeForce RTX 3070 (8 GiB) | 137.29 | 136.51 to 138.46 | 5 | 1.54 GiB |
+| NVIDIA GeForce RTX 4060 Ti (16 GiB) | 144.57 | 144.37 to 144.62 | 5 | 1.52 GiB |
 
 ## Long prompt
 
-The long prompt has 526 tokens. The runtime still processes the prompt one token at a time (there is no batched prefill yet), but it computes the output head only for the last prompt token, and it runs the attention of the heads in parallel on the CPU, so the time to first token is below the number of prompt tokens times the time of one decode token.
+The long prompt has 526 tokens. The runtime takes a prompt through the layers in chunks of tokens on an NVIDIA GPU and on a CPU with AVX-512 VNNI or the Arm NEON dot product (here the EPYC 9V45, the Neoverse-N2 and the Raspberry Pi 5), and one token at a time on other CPUs (here the i7-7700, AVX2). It computes the output head only for the last prompt token. The time to first token is measured from the start of the prompt pass to the logits of the last prompt token; tokenization is not part of it.
 
 | Machine | Threads | Tokens/s, standard prompt | Tokens/s, long prompt | Time to first token, long prompt |
 |---|---|---|---|---|
-| EPYC 9V45 | 4 | 27.97 | 27.26 | 16.5 s |
-| Neoverse-N2 | 8 | 14.23 | 13.82 | 34.1 s |
-| i7-7700 | 8 | 7.03 | 6.86 | 67.6 s |
-| Raspberry Pi 5 | 4 | 5.40 | 5.20 | 86.9 s |
-| RTX 3070 | GPU | 137.95 | 130.91 | 3.5 s |
-| RTX 4060 Ti | GPU | 144.45 | 142.00 | 3.2 s |
+| EPYC 9V45 | 4 | 30.12 | 28.92 | 10.3 s |
+| Neoverse-N2 | 8 | 14.13 | 13.87 | 12.7 s |
+| i7-7700 | 8 | 6.95 | 6.79 | 68.3 s |
+| Raspberry Pi 5 | 4 | 5.43 | 5.18 | 36.7 s |
+| RTX 3070 | GPU | 137.29 | 132.75 | 572 ms |
+| RTX 4060 Ti | GPU | 144.57 | 142.22 | 529 ms |
 
 ## Measurement conditions
 
-- Greedy decoding (`--bench` is greedy and does not stop at the end-of-sequence token), exactly 256 generated tokens, one warm-up run and 5 measured runs (3 for the thread counts below the maximum and for the long prompt) inside one process; the table shows the median.
-- Every configuration (model, thread count, prompt) runs in its own freshly started process, and the configurations run one after another, not interleaved. All machines run Linux. The EPYC and Neoverse-N2 machines are virtual machines and the RTX 4060 Ti is a rented container, all on shared hosts; the RTX 3070 and the i7-7700 belong to one desktop machine. On the Raspberry Pi 5 the throttling flags of the firmware were clear before and after every run.
+- Greedy decoding (`--bench` is greedy and does not stop at the end-of-sequence token), exactly 256 generated tokens, one warm-up run and 5 measured runs (on a CPU 3 for the thread counts below the maximum and for the long prompt) inside one process; the tables show the median.
+- Tokens per second count the generated tokens only. The prompt pass is reported as the time to first token.
+- Every configuration (model, thread count, prompt) runs in its own freshly started process, and the configurations run one after another, not interleaved. All machines run Linux. The EPYC and Neoverse-N2 machines are virtual machines and the RTX 4060 Ti is a rented container, all on shared hosts; the RTX 3070 and the i7-7700 belong to one desktop machine. The decode speed of the EPYC virtual machine differed by up to about 10 % between sessions. On the Raspberry Pi 5 the throttling flags of the firmware were clear before and after every run.
 
 | Machine | CPU | Kernel | libc | Rust compiler | `RUSTFLAGS` |
 |---|---|---|---|---|---|
-| AMD EPYC 9V45 (2 cores, 4 threads) | AMD EPYC 9V45 96-Core Processor | Linux 7.0.0-1017-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=znver4` |
-| Azure Neoverse-N2 (8 cores) | Neoverse-N2 | Linux 7.0.0-1017-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=neoverse-n2` |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AMD EPYC 9V45 96-Core Processor | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=znver4` |
+| Azure Neoverse-N2 (8 cores) | Neoverse-N2 | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=neoverse-n2` |
 | Intel Core i7-7700 (4 cores, 8 threads) | Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz | Linux 6.12.115+deb13.1-amd64 | 2.41 | rustc 1.99.1 | `-C target-cpu=x86-64-v3` |
 | Raspberry Pi 5 (4 Cortex-A76 cores) | Cortex-A76 | Linux 6.18.50+rpt-rpi-2712 | 2.41 | rustc 1.99.1 | `-C target-cpu=cortex-a76` |
 
-All results of this page come from binaries built from the same sources. The CPU binaries were built with the `RUSTFLAGS` of the table above; a build without them reached 90 % to 104 % of that speed on the machines where both were measured.
+All results of this page come from binaries built from the same sources. The CPU binaries were built with the `RUSTFLAGS` of the table above; in an earlier comparison a build without them reached 90 % to 104 % of the decode speed on the machines where both were measured.
 
 The prompts are in [`prompts/`](./prompts/standard.txt) next to this page.
 
@@ -71,7 +72,7 @@ Build the command-line tool in the `rust` directory of this repository. The CPU 
 cd rust
 RUSTFLAGS="-C target-cpu=native" cargo build --release -p quintrit-runtime --bin quintrit   # add --features cuda for a GPU
 
-# standard prompt: the figures of the tables above (1 warm-up run, then 5 measured runs in one process)
+# standard prompt (1 warm-up run, then 5 measured runs in one process); use the thread count of the table for your machine
 ./target/release/quintrit --model path/to/Ternary-Bonsai-2-4B-Q2_0.gguf --bench --json --chat-template \
     --prompt-file ../model_benchmarks/prompts/standard.txt --max-tokens 256 --warmup 1 --repeat 5 --threads 4
 

@@ -6,7 +6,7 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::exit;
-use quintrit_runtime::engine::{format_chat_prompt, ChatMessage, InferenceEngine};
+use quintrit_runtime::engine::{default_chat_stop_sequences, format_chat_prompt, ChatMessage, InferenceEngine};
 use quintrit_runtime::layer::TernaryKernelType;
 use quintrit_runtime::sampler::SamplingConfig;
 
@@ -403,39 +403,8 @@ fn main() {
         let mut conversation: Vec<ChatMessage> = Vec::new();
         let arch = engine.model.config.architecture;
 
-        let mut default_stops: Vec<String> = match arch {
-            quintrit_runtime::config::ModelArchitecture::Qwen3
-            | quintrit_runtime::config::ModelArchitecture::Qwen35
-            | quintrit_runtime::config::ModelArchitecture::NemotronHMoe => vec![
-                "<|im_end|>".to_string(),
-                "<|im_start|>".to_string(),
-                "<|endoftext|>".to_string(),
-            ],
-            quintrit_runtime::config::ModelArchitecture::Falcon3 => vec![
-                "<|user|>".to_string(),
-                "<|endoftext|>".to_string(),
-                "<|im_end|>".to_string(),
-                "<|assistant|>".to_string(),
-                "\n<|user|>".to_string(),
-                "\nUser:".to_string(),
-                "User:".to_string(),
-            ],
-            quintrit_runtime::config::ModelArchitecture::BitNet | quintrit_runtime::config::ModelArchitecture::Llama => vec![
-                "###".to_string(),
-                "\n###".to_string(),
-                "### User".to_string(),
-                "### User:".to_string(),
-                "### Assistant".to_string(),
-                "### Response".to_string(),
-                "\nUser:".to_string(),
-                "User:".to_string(),
-                "<|end_of_text|>".to_string(),
-                "<|eot_id|>".to_string(),
-                "<|im_end|>".to_string(),
-            ],
-        };
-        default_stops.extend(custom_stops.clone());
-        let stop_refs: Vec<&str> = default_stops.iter().map(|s| s.as_str()).collect();
+        let mut stop_refs: Vec<&str> = default_chat_stop_sequences(arch).to_vec();
+        stop_refs.extend(custom_stops.iter().map(String::as_str));
 
         loop {
             print!("\nUser > ");

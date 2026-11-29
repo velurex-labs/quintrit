@@ -22,7 +22,8 @@ curl -L -o model.gguf https://huggingface.co/prism-ml/Ternary-Bonsai-1.7B-gguf/r
 ```
 
 The same program also chats (`--chat`) and measures the speed of your machine (`--bench`). The step-by-step walkthrough
-for Linux, ARM and Windows is in [`examples/cli/`](examples/cli/README.md).
+for Linux, ARM and Windows is in [`examples/cli/`](examples/cli/README.md). From release 0.3.0 on the same archive
+holds `quintrit-server`, an [HTTP server with an OpenAI-compatible API](docs/guides/server.md).
 
 ## Why Quintrit
 
@@ -49,7 +50,8 @@ model = quintrit.Model.load("model.gguf")
 print(model.chat([{"role": "user", "content": "What is ternary computing?"}], max_tokens=64))
 ```
 
-C++ (header `quintrit.hpp` and the library from the `quintrit-c-<platform>` archive of a release):
+C++ (header `quintrit.hpp` and the library from the `quintrit-c-<platform>` archive of a release; how to compile and
+link it, also from C, with CMake, pkg-config or make: [C and C++ guide](docs/guides/c-cpp.md)):
 
 ```cpp
 #include <iostream>
@@ -75,7 +77,8 @@ engine.generate_streaming("Ternary computing is", 64, &SamplingConfig::greedy(),
 ```
 
 Guides: [Python](docs/guides/python.md), [C and C++](docs/guides/c-cpp.md), [Rust](docs/guides/rust.md),
-[command line](docs/guides/cli.md). Runnable programs are in [`examples/`](examples/README.md).
+[command line](docs/guides/cli.md), [HTTP server with an OpenAI-compatible API](docs/guides/server.md). Runnable
+programs are in [`examples/`](examples/README.md).
 
 ## What runs, and how fast
 
@@ -84,9 +87,9 @@ Generated tokens per second on the CPU (median of 5 runs, 256 greedy tokens, all
 
 | Model | Core i7-7700<br>AVX2 | EPYC 9V45<br>AVX-512 | Raspberry Pi 5<br>NEON |
 |---|---:|---:|---:|
-| [Falcon-E 1B](model_benchmarks/falcon-e-1b-instruct.md) | 46.3 | 78.9 | 20.6 |
-| [BitNet b1.58 2B4T](model_benchmarks/bitnet-b1.58-2b-4t.md) | 22.6 | 37.8 | 9.6 |
-| [Falcon3 1.58bit 10B](model_benchmarks/falcon3-10b-instruct-1.58bit.md) | 9.0 | 14.6 | 3.6 |
+| [Falcon-E 1B](model_benchmarks/falcon-e-1b-instruct.md) | 46.5 | 81.5 | 20.4 |
+| [BitNet b1.58 2B4T](model_benchmarks/bitnet-b1.58-2b-4t.md) | 22.5 | 37.9 | 9.5 |
+| [Falcon3 1.58bit 10B](model_benchmarks/falcon3-10b-instruct-1.58bit.md) | 9.0 | 15.1 | 3.6 |
 
 Seventeen models on four CPUs and two NVIDIA GPUs, with the thread scaling and the measurement conditions of each
 number, are in [`model_benchmarks/`](model_benchmarks/README.md).
@@ -102,8 +105,9 @@ number, are in [`model_benchmarks/`](model_benchmarks/README.md).
 Good to know:
 
 - Quintrit runs ternary models. It does not run ordinary 4-bit or 8-bit models.
-- A prompt is processed one token at a time (there is no batched prompt processing yet), so a very long prompt takes a
-  while before the first word appears.
+- A prompt goes through the model in chunks on an NVIDIA GPU and on a CPU with AVX-512 VNNI or the ARM NEON dot
+  product. On other CPUs (for example x86-64 with AVX2 only) it is processed one token at a time, so a very long prompt
+  takes a while there before the first word appears.
 - Models are not part of this repository; take them from their publishers and read their terms.
 
 ## Documentation
@@ -111,7 +115,7 @@ Good to know:
 | Document | Content |
 |---|---|
 | [`docs/how-it-works.md`](docs/how-it-works.md) | Why ternary models are limited by memory, and how five weights fit into one byte |
-| [`docs/guides/`](docs/guides/) | Guides for the command-line tool, Python, C and C++, Rust, and the GPU |
+| [`docs/guides/`](docs/guides/) | Guides for the command-line tool, the HTTP server, Python, C and C++, Rust, and the GPU |
 | [`examples/`](examples/README.md) | Runnable programs, starting with the one that needs no installation |
 | [`model_benchmarks/`](model_benchmarks/README.md) | Decode speed of 17 models on four CPUs and two GPUs |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Kernel comparisons, memory ceilings and how to reproduce the measurements |

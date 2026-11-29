@@ -246,6 +246,200 @@ pub fn gemv_block_scaled_parallel(
     });
 }
 
+/// One block-scaled projection of a batch (see [`gemv_block_scaled_batch`]): the arguments of
+/// [`gemv_block_scaled_parallel`] for `tokens` activation vectors, one after the other.
+pub struct BlockScaledJob<'a> {
+    /// The packed weights, `rows * row_bytes(cols)` bytes.
+    pub packed: &'a [u8],
+    /// One scale per 64 weights, `rows * cols / 64` values.
+    pub w_scales: &'a [f32],
+    /// Activation vectors of the job.
+    pub tokens: usize,
+    /// The activation codes, `tokens * cols` values.
+    pub acts: &'a [i8],
+    /// The activation block scales, `tokens * cols / 32` values.
+    pub a_scales: &'a [f32],
+    /// Rows of the matrix.
+    pub rows: usize,
+    /// Columns of the matrix.
+    pub cols: usize,
+    /// The results, `tokens * rows` values, one token after the other.
+    pub out: &'a mut [f32],
+}
+
+/// Fewest tokens of a batch for which the vectorized batched kernel of `path` is faster than running the single-vector
+/// kernel for every token with the weights of a few rows in the cache (measured with `benches/batch_ladder.rs --q2`).
+fn min_decode_tokens(path: Path) -> usize {
+    match path {
+        #[cfg(target_arch = "x86_64")]
+        Path::Avx512 => 16,
+        #[cfg(target_arch = "aarch64")]
+        Path::Neon => 3,
+        _ => usize::MAX,
+    }
+}
+
+/// Rows that the single-vector kernel computes for every token before it moves on, in a batch below
+/// [`min_decode_tokens`].
+const SHARED_ROWS: usize = 8;
+
+/// Whether [`gemv_block_scaled_batch`] has a kernel on this CPU that shares the decoding of the weights between the
+/// tokens (AVX-512 VNNI or NEON with the dot product); otherwise it runs the single-vector kernel for every token.
+pub fn batch_is_vectorized() -> bool {
+    match path() {
+        #[cfg(target_arch = "x86_64")]
+        Path::Avx512 => true,
+        #[cfg(target_arch = "aarch64")]
+        Path::Neon => true,
+        _ => false,
+    }
+}
+
+/// Rows of a batched job that one task computes: a few chunks of the rows that a kernel decodes at a time.
+const BATCH_ROWS: usize = 32;
+
+/// [`gemv_block_scaled_parallel`] for several activation vectors at once: `out[t * rows + r]` is bit for bit the result
+/// of row `r` for the activations of token `t`. Every job has its own number of activation vectors. On AVX-512 and NEON every row of weights is decoded once and the lane
+/// sums, conversions and fused multiply-adds of the definition run over it for every token, each token with its own
+/// accumulators in the same order. The rows of all jobs form one parallel region of up to `threads` threads.
+///
+/// # Panics
+/// If a buffer of a job is too short for its shape (the conditions of the single-vector entry points, per token).
+pub fn gemv_block_scaled_batch(jobs: Vec<BlockScaledJob<'_>>, threads: usize) {
+    let p = path();
+    // A task is a run of rows of one job, with the part of the output of every token for those rows.
+    let mut tasks: Vec<(usize, usize, Vec<&mut [f32]>)> = Vec::new();
+    let mut prepared = Vec::with_capacity(jobs.len());
+    // The distinct inputs: layers that share their activations (Q, K and V; gate and up) share the prepared data.
+    let mut inputs: Vec<(&[i8], &[f32], usize)> = Vec::new();
+    for job in jobs {
+        let BlockScaledJob { packed, w_scales, tokens, acts, a_scales, rows, cols, out } = job;
+        if tokens == 0 {
+            continue;
+        }
+        let n_sub = cols / ACT_BLOCK;
+        assert!(acts.len() >= tokens * cols && a_scales.len() >= tokens * n_sub, "activations too short");
+        assert!(out.len() >= tokens * rows, "output buffer too small");
+        for t in 0..tokens {
+            let (a, s) = (&acts[t * cols..(t + 1) * cols], &a_scales[t * n_sub..(t + 1) * n_sub]);
+            check(packed, w_scales, a, s, rows, cols, &out[t * rows..(t + 1) * rows]);
+        }
+        let (acts, a_scales) = (&acts[..tokens * cols], &a_scales[..tokens * n_sub]);
+        let same = |&(a, s, c): &(&[i8], &[f32], usize)| core::ptr::eq(a, acts) && core::ptr::eq(s, a_scales) && c == cols;
+        let input = match inputs.iter().position(same) {
+            Some(i) => i,
+            None => {
+                inputs.push((acts, a_scales, cols));
+                inputs.len() - 1
+            }
+        };
+        let j = prepared.len();
+        // The tasks of a job are consecutive; task `i` takes the rows from `i * BATCH_ROWS` of every token.
+        let first_task = tasks.len();
+        tasks.extend((0..rows.div_ceil(BATCH_ROWS)).map(|i| (j, i * BATCH_ROWS, Vec::with_capacity(tokens))));
+        if rows > 0 {
+            for o in out[..tokens * rows].chunks_mut(rows) {
+                for (task, chunk) in tasks[first_task..].iter_mut().zip(o.chunks_mut(BATCH_ROWS)) {
+                    task.2.push(chunk);
+                }
+            }
+        }
+        prepared.push((packed, w_scales, cols, input));
+    }
+    let pool = crate::threading::get_thread_pool(threads.max(1));
+    let data: Vec<InputData> =
+        pool.install(|| inputs.par_iter().map(|&(a, s, cols)| InputData::new(p, a, s, cols)).collect());
+    let run = |(j, first, outs): (usize, usize, Vec<&mut [f32]>)| {
+        let (packed, w_scales, cols, input) = prepared[j];
+        let (acts, a_scales, _) = inputs[input];
+        batch_rows(p, packed, w_scales, acts, a_scales, &data[input], cols, first, outs);
+    };
+    if threads <= 1 || tasks.len() <= 1 {
+        tasks.into_iter().for_each(run);
+    } else {
+        pool.install(|| tasks.into_par_iter().for_each(run));
+    }
+}
+
+/// What the batched kernels derive from one input of `tokens` activation vectors, computed once per input.
+struct InputData {
+    /// The lane data of every token.
+    lanes: Vec<Lanes>,
+    /// The token groups of the AVX-512 batched kernel, when the input has enough tokens for it.
+    #[cfg(target_arch = "x86_64")]
+    groups: Option<avx512::BatchActs>,
+}
+
+impl InputData {
+    /// For the activations `acts` (`cols` per token) with the block scales `a_scales`; uses the current thread pool.
+    fn new(path: Path, acts: &[i8], a_scales: &[f32], cols: usize) -> Self {
+        let n_sub = cols / ACT_BLOCK;
+        let lanes: Vec<Lanes> = acts
+            .par_chunks(cols)
+            .zip(a_scales.par_chunks(n_sub))
+            .map(|(a, s)| lane_data(a, s, path))
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        let groups = (path == Path::Avx512 && lanes.len() >= min_decode_tokens(path))
+            .then(|| avx512::batch_acts(acts, &lanes, cols));
+        Self {
+            lanes,
+            #[cfg(target_arch = "x86_64")]
+            groups,
+        }
+    }
+}
+
+/// The rows from `first` of one job: `outs[t]` receives them for token `t`.
+#[allow(clippy::too_many_arguments)]
+fn batch_rows(
+    path: Path,
+    packed: &[u8],
+    w_scales: &[f32],
+    acts: &[i8],
+    a_scales: &[f32],
+    input: &InputData,
+    cols: usize,
+    first: usize,
+    mut outs: Vec<&mut [f32]>,
+) {
+    let lanes = &input.lanes[..];
+    let n_sub = cols / ACT_BLOCK;
+    let n_rows = outs[0].len();
+    let shared = if outs.len() < min_decode_tokens(path) { Path::Portable } else { path };
+    match shared {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the AVX-512 extensions are available (`path`); every slice has the length checked by `check`, and
+        // `lanes` was built for this path.
+        Path::Avx512 => {
+            let tokens = input.groups.as_ref().expect("prepared for this path");
+            unsafe { avx512::batch_rows(packed, w_scales, tokens, lanes, cols, first, &mut outs) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the dot-product extension is available (`path`); every slice has the length checked by `check`.
+        Path::Neon => unsafe { neon::batch_rows(packed, w_scales, acts, a_scales, cols, first, &mut outs) },
+        _ => {
+            // The single-vector kernel: the weights of a few rows stay in the cache for the next token.
+            for r in (0..n_rows).step_by(SHARED_ROWS) {
+                let n = SHARED_ROWS.min(n_rows - r);
+                for (t, o) in outs.iter_mut().enumerate() {
+                    gemv_rows(
+                        path,
+                        packed,
+                        w_scales,
+                        &acts[t * cols..(t + 1) * cols],
+                        &lanes[t],
+                        &a_scales[t * n_sub..(t + 1) * n_sub],
+                        first + r,
+                        cols,
+                        &mut o[r..r + n],
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Computes `out.len()` rows starting at row `first` on `path`. `lanes` is [`lane_data`] of `acts` for `path`.
 #[allow(clippy::too_many_arguments)]
 fn gemv_rows(
@@ -596,6 +790,258 @@ mod avx512 {
         }
     }
 
+    /// Rows that are decoded together and multiplied with every group of tokens.
+    const CHUNK_ROWS: usize = 8;
+    /// Pairs of activation blocks (64 columns each) per pass, so that the activations of a group of tokens stay in the
+    /// L1 cache for all rows of a chunk.
+    const CHUNK_PAIRS: usize = 8;
+    /// Tokens per pass: one accumulator register each.
+    const TOKENS: usize = 8;
+
+    /// A pair of activation blocks of one decoded row: the trits, the start of the dot products and the weight scales
+    /// `[w(lo / 2) x 8 | w(hi / 2) x 8]`.
+    #[derive(Clone, Copy)]
+    struct DecodedPair {
+        trits: __m512i,
+        /// `-128 * sum(trits)` per lane: the dot products take the activations plus 128 as unsigned bytes.
+        start: __m512i,
+        scales: __m512,
+    }
+
+    /// A remaining activation block of a decoded row.
+    #[derive(Clone, Copy)]
+    struct DecodedBlock {
+        trits: __m256i,
+        start: __m256i,
+    }
+
+    /// One pair of activation blocks of one token in the batched loop: the activations plus 128 as unsigned bytes in
+    /// the order of [`pair_layout`] and their scales.
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct PairActs {
+        acts: [u8; 64],
+        scales: [f32; 16],
+    }
+
+    /// The tokens of one pass over the decoded rows: `pairs[k * n + j]` is pair `k` of token `first + j`.
+    struct TokenGroup {
+        first: usize,
+        n: usize,
+        pairs: Vec<PairActs>,
+    }
+
+    /// The activations of a batch in the layout of the batched loop: the token groups, and the activations of every
+    /// token plus 128 in their own order (for the blocks outside the pairs).
+    pub(super) struct BatchActs {
+        groups: Vec<TokenGroup>,
+        all: Vec<Vec<u8>>,
+    }
+
+    /// See [`BatchActs`]; `lanes[t]` is the lane data of token `t`, whose activations are `acts[t * cols ..]`.
+    pub(super) fn batch_acts(acts: &[i8], lanes: &[Lanes], cols: usize) -> BatchActs {
+        let biased = |a: &[i8]| a.iter().map(|&v| (v as u8) ^ 0x80).collect::<Vec<u8>>();
+        let mut groups = Vec::new();
+        let mut first = 0;
+        while first < lanes.len() {
+            let n = match lanes.len() - first {
+                n if n >= TOKENS => TOKENS,
+                4.. => 4,
+                2.. => 2,
+                _ => 1,
+            };
+            let count = lanes[first].pair_acts.len() / 64;
+            let mut pairs = vec![PairActs { acts: [0; 64], scales: [0.0; 16] }; count * n];
+            for (i, dst) in pairs.iter_mut().enumerate() {
+                let (k, l) = (i / n, &lanes[first + i % n]);
+                for (d, &s) in dst.acts.iter_mut().zip(&l.pair_acts[k * 64..(k + 1) * 64]) {
+                    *d = (s as u8) ^ 0x80;
+                }
+                dst.scales.copy_from_slice(&l.pair_scales[k * 16..(k + 1) * 16]);
+            }
+            groups.push(TokenGroup { first, n, pairs });
+            first += n;
+        }
+        BatchActs { groups, all: (0..lanes.len()).map(|t| biased(&acts[t * cols..(t + 1) * cols])).collect() }
+    }
+
+    /// The rows from `first` of a batched job: `outs[t]` receives them for token `t`, whose activations are `tokens[t]`
+    /// and whose lane data is `lanes[t]`.
+    ///
+    /// # Safety
+    /// As [`dot_rows`]; every `outs[t]` has the same length and the rows exist.
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    pub(super) unsafe fn batch_rows(
+        packed: &[u8],
+        w_scales: &[f32],
+        tokens: &BatchActs,
+        lanes: &[Lanes],
+        cols: usize,
+        first: usize,
+        outs: &mut [&mut [f32]],
+    ) {
+        unsafe {
+            let rb = super::row_bytes(cols);
+            let sb = cols / super::SCALE_BLOCK;
+            let n_sub = cols / ACT_BLOCK;
+            let grouped = n_sub / 4 * 4;
+            let pairs = grouped / 2;
+            let tables = tables();
+            let zero = _mm512_setzero_si512();
+            let empty = DecodedPair { trits: zero, start: zero, scales: _mm512_setzero_ps() };
+            let mut dec = vec![empty; CHUNK_ROWS * pairs];
+            let empty = DecodedBlock { trits: _mm256_setzero_si256(), start: _mm256_setzero_si256() };
+            let rest_len = n_sub - grouped;
+            let mut rest = vec![empty; CHUNK_ROWS * rest_len];
+            // The accumulators of the rows of a chunk for every token.
+            let n_tokens = lanes.len();
+            let mut acc = vec![_mm512_setzero_ps(); CHUNK_ROWS * n_tokens];
+            let n_rows = outs[0].len();
+            let mut done = 0;
+            while done < n_rows {
+                let chunk = CHUNK_ROWS.min(n_rows - done);
+                for i in 0..chunk {
+                    let r = first + done + i;
+                    let row = &packed[r * rb..(r + 1) * rb];
+                    let ws = &w_scales[r * sb..(r + 1) * sb];
+                    let dst = &mut dec[i * pairs..(i + 1) * pairs];
+                    let halves = dst.as_mut_ptr();
+                    for block in 0..n_sub.div_ceil(5) {
+                        let src = row.as_ptr().add(block * BLOCK_BYTES_5);
+                        _mm_prefetch::<_MM_HINT_T0>(src.wrapping_add(PREFETCH) as *const i8);
+                        let planes = decode(_mm256_loadu_si256(src as *const __m256i), &tables);
+                        for (p, &codes) in planes.iter().enumerate() {
+                            let s = block * 5 + p;
+                            if s >= n_sub {
+                                break;
+                            }
+                            let trits = _mm256_sub_epi8(codes, _mm256_set1_epi8(1));
+                            if s < grouped {
+                                // Blocks 0, 1 of a group are the lower halves of its two pairs, blocks 2, 3 the upper.
+                                let k = s / 4 * 2 + s % 2;
+                                let half = core::ptr::addr_of_mut!((*halves.add(k)).trits) as *mut __m256i;
+                                half.add((s % 4) / 2).write_unaligned(trits);
+                            } else {
+                                rest[i * rest_len + s - grouped].trits = trits;
+                            }
+                        }
+                    }
+                    let offset = _mm512_set1_epi8(-128);
+                    for (k, d) in dst.iter_mut().enumerate() {
+                        let lo = 4 * (k / 2) + k % 2;
+                        d.start = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, offset, d.trits));
+                        d.scales = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
+                            _mm512_castps_pd(_mm512_set1_ps(ws[lo / 2])),
+                            _mm256_castps_pd(_mm256_set1_ps(ws[(lo + 2) / 2])),
+                        ));
+                    }
+                    for d in &mut rest[i * rest_len..(i + 1) * rest_len] {
+                        let offset = _mm256_set1_epi8(-128);
+                        let z = _mm256_setzero_si256();
+                        d.start = _mm256_sub_epi32(z, _mm256_dpbusd_epi32(z, offset, d.trits));
+                    }
+                }
+                acc.fill(_mm512_setzero_ps());
+                let mut k0 = 0;
+                while k0 < pairs {
+                    let k1 = pairs.min(k0 + CHUNK_PAIRS);
+                    for group in &tokens.groups {
+                        macro_rules! pass {
+                            ($n:literal) => {{
+                                for i in 0..chunk {
+                                    let a = acc.as_mut_ptr().add(i * n_tokens + group.first);
+                                    let row = dec.as_ptr().add(i * pairs);
+                                    dot_pairs::<$n>(row, k0, k1, group.pairs.as_ptr(), a);
+                                }
+                            }};
+                        }
+                        match group.n {
+                            8 => pass!(8),
+                            4 => pass!(4),
+                            2 => pass!(2),
+                            _ => pass!(1),
+                        }
+                    }
+                    k0 = k1;
+                }
+                for i in 0..chunk {
+                    let r = first + done + i;
+                    let ws = &w_scales[r * sb..(r + 1) * sb];
+                    let rows_rest = &rest[i * rest_len..(i + 1) * rest_len];
+                    for (t, out) in outs.iter_mut().enumerate() {
+                        let a = acc[i * n_tokens + t];
+                        out[done + i] = finish(a, rows_rest, ws, &tokens.all[t], &lanes[t], grouped);
+                    }
+                }
+                done += chunk;
+            }
+        }
+    }
+
+    /// The pairs `k0..k1` of a decoded row against the `N` tokens of a group, added to the accumulators `acc[0..N]`,
+    /// each with the order of [`dot_rows`].
+    ///
+    /// # Safety
+    /// As [`dot_rows`]; `row` holds the pairs below `k1`, `tokens` their `N` token entries each, `acc` `N`
+    /// accumulators.
+    #[inline]
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    unsafe fn dot_pairs<const N: usize>(
+        row: *const DecodedPair,
+        k0: usize,
+        k1: usize,
+        tokens: *const PairActs,
+        acc: *mut __m512,
+    ) {
+        unsafe {
+            let mut a: [__m512; N] = core::ptr::read(acc as *const [__m512; N]);
+            let mut token = tokens.add(k0 * N);
+            for k in k0..k1 {
+                let d = &*row.add(k);
+                let (trits, start, scales) = (d.trits, d.start, d.scales);
+                for (n, acc) in a.iter_mut().enumerate() {
+                    let x = &*token.add(n);
+                    let av = _mm512_load_si512(x.acts.as_ptr() as *const _);
+                    let p = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(start, av, trits));
+                    *acc = _mm512_fmadd_ps(_mm512_mul_ps(scales, _mm512_load_ps(x.scales.as_ptr())), p, *acc);
+                }
+                token = token.add(N);
+            }
+            core::ptr::write(acc as *mut [__m512; N], a);
+        }
+    }
+
+    /// The remaining activation blocks of a row for one token and the reduction of the two chains.
+    ///
+    /// # Safety
+    /// As [`dot_rows`].
+    #[inline]
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    unsafe fn finish(
+        acc: __m512,
+        rest: &[DecodedBlock],
+        w_scales: &[f32],
+        token: &[u8],
+        lanes: &Lanes,
+        grouped: usize,
+    ) -> f32 {
+        unsafe {
+            let mut chain =
+                [_mm512_castps512_ps256(acc), _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(acc)))];
+            for (i, d) in rest.iter().enumerate() {
+                let s = grouped + i;
+                let av = _mm256_loadu_si256(token.as_ptr().add(s * ACT_BLOCK) as *const __m256i);
+                let ab = _mm256_loadu_ps(lanes.scales.as_ptr().add(s * 8));
+                let p = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(d.start, av, d.trits));
+                let c = (s / 2) & 1;
+                chain[c] = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(w_scales[s / 2]), ab), p, chain[c]);
+            }
+            let mut l = [0.0f32; 8];
+            _mm256_storeu_ps(l.as_mut_ptr(), _mm256_add_ps(chain[0], chain[1]));
+            hsum8(&l)
+        }
+    }
+
     #[cfg(test)]
     pub(super) unsafe fn decode_for_test(bytes: &[u8; 64]) -> [[[u8; 32]; 5]; 2] {
         unsafe {
@@ -923,6 +1369,151 @@ mod neon {
         }
     }
 
+    /// Rows that are decoded together and multiplied with every group of tokens.
+    const CHUNK_ROWS: usize = 8;
+    /// Tokens per pass: four accumulator registers each (more of them spill).
+    const TOKENS: usize = 2;
+
+    /// The rows from `first` of a batched job: `outs[t]` receives them for token `t`. A chunk of rows is decoded once
+    /// into its trits, in activation-block order, and then multiplied with every group of tokens, whose activations stay
+    /// in the cache while they run over the rows of the chunk.
+    ///
+    /// # Safety
+    /// As [`dot_row`]; every `outs[t]` has the same length and the rows exist.
+    #[target_feature(enable = "neon,dotprod")]
+    pub(super) unsafe fn batch_rows(
+        packed: &[u8],
+        w_scales: &[f32],
+        acts: &[i8],
+        a_scales: &[f32],
+        cols: usize,
+        first: usize,
+        outs: &mut [&mut [f32]],
+    ) {
+        unsafe {
+            let rb = super::row_bytes(cols);
+            let sb = cols / super::SCALE_BLOCK;
+            let n_sub = cols / ACT_BLOCK;
+            let t = tables();
+            // Whole 160-trit blocks: the planes beyond the last activation block are decoded but not read.
+            let stride = n_sub.div_ceil(5) * 5 * ACT_BLOCK;
+            let mut trits = vec![0i8; CHUNK_ROWS * stride];
+            let n_rows = outs[0].len();
+            let mut done = 0;
+            while done < n_rows {
+                let chunk = CHUNK_ROWS.min(n_rows - done);
+                for i in 0..chunk {
+                    let r = first + done + i;
+                    let row = &packed[r * rb..(r + 1) * rb];
+                    let dst = trits.as_mut_ptr().add(i * stride);
+                    for block in 0..n_sub.div_ceil(5) {
+                        let src = row.as_ptr().add(block * BLOCK_BYTES_5);
+                        for h in 0..2 {
+                            let planes = decode16(vld1q_u8(src.add(16 * h)), &t);
+                            for (p, plane) in planes.into_iter().enumerate() {
+                                vst1q_s8(dst.add((block * 5 + p) * ACT_BLOCK + 16 * h), plane);
+                            }
+                        }
+                    }
+                }
+                let mut k = 0;
+                while k < outs.len() {
+                    macro_rules! pass {
+                        ($n:literal) => {{
+                            for i in 0..chunk {
+                                let r = first + done + i;
+                                let ws = &w_scales[r * sb..(r + 1) * sb];
+                                let row = &trits[i * stride..(i + 1) * stride];
+                                let sums = dot_decoded::<$n>(row, ws, acts, a_scales, k, cols);
+                                for (j, v) in sums.into_iter().enumerate() {
+                                    outs[k + j][done + i] = v;
+                                }
+                            }
+                            k += $n;
+                        }};
+                    }
+                    match outs.len() - k {
+                        n if n >= TOKENS => pass!(2),
+                        _ => pass!(1),
+                    }
+                }
+                done += chunk;
+            }
+        }
+    }
+
+    /// The decoded row against the `N` tokens from `first_token`, with the lane sums, chains and reduction of
+    /// [`dot_row`].
+    ///
+    /// # Safety
+    /// As [`dot_row`]; `trits` holds the `cols` decoded weights of a row in activation-block order.
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn dot_decoded<const N: usize>(
+        trits: &[i8],
+        w_scales: &[f32],
+        acts: &[i8],
+        a_scales: &[f32],
+        first_token: usize,
+        cols: usize,
+    ) -> [f32; N] {
+        unsafe {
+            let n_sub = cols / ACT_BLOCK;
+            let magic_i = vdupq_n_s32(MAGIC);
+            let magic = vdupq_n_f32(MAGIC_F);
+            let ap: [*const i8; N] = core::array::from_fn(|n| acts.as_ptr().add((first_token + n) * cols));
+            let sp: [*const f32; N] = core::array::from_fn(|n| a_scales.as_ptr().add((first_token + n) * n_sub));
+            // acc[token][chain][half]
+            let mut acc = [[[vdupq_n_f32(0.0); 2]; 2]; N];
+            let mut s = 0usize;
+            // Four activation blocks per step (two scale blocks): the first two go to chain 0, the others to chain 1.
+            while s + 4 <= n_sub {
+                let w2 = vld1_f32(w_scales.as_ptr().add(s / 2));
+                let w4 = vcombine_f32(vdup_lane_f32::<0>(w2), vdup_lane_f32::<1>(w2));
+                // d[n] lane i = w_scale[(s + i) / 2] * a_scale[s + i] of token n.
+                let d: [float32x4_t; N] = core::array::from_fn(|n| vmulq_f32(w4, vld1q_f32(sp[n].add(s))));
+                macro_rules! block {
+                    ($i:literal) => {{
+                        for h in 0..2 {
+                            let at = (s + $i) * ACT_BLOCK + 16 * h;
+                            let w = vld1q_s8(trits.as_ptr().add(at));
+                            for n in 0..N {
+                                let raw = vdotq_s32(magic_i, w, vld1q_s8(ap[n].add(at)));
+                                let prod = vsubq_f32(vreinterpretq_f32_s32(raw), magic);
+                                let c = &mut acc[n][$i / 2][h];
+                                *c = vfmaq_laneq_f32::<$i>(*c, prod, d[n]);
+                            }
+                        }
+                    }};
+                }
+                block!(0);
+                block!(1);
+                block!(2);
+                block!(3);
+                s += 4;
+            }
+            while s < n_sub {
+                let c = (s / 2) & 1;
+                for h in 0..2 {
+                    let at = s * ACT_BLOCK + 16 * h;
+                    let w = vld1q_s8(trits.as_ptr().add(at));
+                    for n in 0..N {
+                        let raw = vdotq_s32(magic_i, w, vld1q_s8(ap[n].add(at)));
+                        let prod = vsubq_f32(vreinterpretq_f32_s32(raw), magic);
+                        let d = vdupq_n_f32(*w_scales.get_unchecked(s / 2) * *sp[n].add(s));
+                        acc[n][c][h] = vfmaq_f32(acc[n][c][h], prod, d);
+                    }
+                }
+                s += 1;
+            }
+            core::array::from_fn(|n| {
+                let mut l = [0.0f32; 8];
+                vst1q_f32(l.as_mut_ptr(), vaddq_f32(acc[n][0][0], acc[n][1][0]));
+                vst1q_f32(l.as_mut_ptr().add(4), vaddq_f32(acc[n][0][1], acc[n][1][1]));
+                hsum8(&l)
+            })
+        }
+    }
+
     #[cfg(test)]
     pub(super) unsafe fn decode_for_test(bytes: &[u8; 32]) -> [[i8; 32]; 5] {
         unsafe {
@@ -1046,6 +1637,40 @@ mod tests {
         }
         let l: Vec<f32> = (0..8).map(|j| acc[0][j] + acc[1][j]).collect();
         ((l[4] + l[0]) + (l[6] + l[2])) + ((l[5] + l[1]) + (l[7] + l[3]))
+    }
+
+    #[test]
+    fn batch_equals_the_definition_for_every_token() {
+        let mut seed = 31u64;
+        // Column counts (multiples of 64) with every remainder of activation blocks modulo 4 and 5.
+        for (rows, cols) in [(1, 64), (17, 128), (33, 192), (40, 320), (16, 640), (7, 704), (48, 1280), (19, 2560), (5, 9728)] {
+            let trits: Vec<i8> = (0..rows * cols).map(|_| (lcg(&mut seed) % 3) as i8 - 1).collect();
+            let packed = crate::pack::pack_matrix(&trits, rows, cols);
+            let scale = |s: &mut u64| (lcg(s) % 2000) as f32 / 977.0 - 0.9;
+            let ws: Vec<f32> = (0..rows * cols / SCALE_BLOCK).map(|_| scale(&mut seed)).collect();
+            for tokens in [1usize, 2, 3, 5, 8, 11, 17] {
+                let acts: Vec<i8> = (0..tokens * cols).map(|_| lcg(&mut seed) as i8).collect();
+                let a_scales: Vec<f32> = (0..tokens * cols / ACT_BLOCK).map(|_| scale(&mut seed)).collect();
+                let n_sub = cols / ACT_BLOCK;
+                let mut want = vec![0f32; tokens * rows];
+                for t in 0..tokens {
+                    let (a, s) = (&acts[t * cols..(t + 1) * cols], &a_scales[t * n_sub..(t + 1) * n_sub]);
+                    for r in 0..rows {
+                        let (rb, sb) = (row_bytes(cols), cols / SCALE_BLOCK);
+                        let row = &packed[r * rb..(r + 1) * rb];
+                        want[t * rows + r] = dot_row_scalar(row, &ws[r * sb..(r + 1) * sb], a, s, cols);
+                    }
+                }
+                for threads in [1, 4] {
+                    let mut out = vec![f32::NAN; tokens * rows];
+                    let (acts, a_scales) = (&acts[..], &a_scales[..]);
+                    let job = BlockScaledJob { packed: &packed, w_scales: &ws, tokens, acts, a_scales, rows, cols, out: &mut out };
+                    gemv_block_scaled_batch(vec![job], threads);
+                    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&out), bits(&want), "{rows} x {cols}, {tokens} tokens, {threads} threads");
+                }
+            }
+        }
     }
 
     #[test]

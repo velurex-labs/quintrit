@@ -1,14 +1,17 @@
 //! Nemotron-H (`nemotron_h_moe`) models on the GPU: Mamba-2 layers with a recurrent state, attention layers without rotary embedding, mixture-of-experts layers with
 //! block-scaled experts (the router and the selection of the experts run on the device, so the CUDA graph of a token stays one graph) and a `Q8_0` output head. Every
 //! kernel is bit-identical to the CPU runtime (`hybrid.rs`; `quintrit-cuda`, `kernels/nemotron.cu`, `kernels/q2.cu`, `kernels/hybrid.cu` and the F32 attention of
-//! `kernels/layer.cu`).
+//! `kernels/layer.cu`). The prompt goes through the layers in chunks (`gpu/nemotron/batch.rs`).
+
+pub(super) mod batch;
 
 use super::q2::q2_tensor;
 use super::{err, GpuModel, GpuSession};
 use crate::config::{ModelArchitecture, ModelConfig, Numerics};
 use crate::hybrid::per_layer;
 use quintrit_cuda::{
-    AttentionLayout, BlockScaledExperts, BlockScaledKernels, BlockScaledMatrix, Device, DeviceBuffer, HybridKernels, MambaLayout, NemotronKernels, Q8Matrix,
+    Arena, AttentionLayout, BlockScaledExperts, BlockScaledKernels, BlockScaledMatrix, Device, DeviceBuffer, HybridKernels, MambaLayout, NemotronKernels, Q8Matrix,
+    Upload,
 };
 use quintrit_format::{decode_q2_0_packed, GgufFile, GGML_TYPE_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0};
 
@@ -63,6 +66,8 @@ pub(super) struct NemotronWeights {
     kernels: BlockScaledKernels,
     hy: HybridKernels,
     nem: NemotronKernels,
+    /// The kernels of the batched prompt pass.
+    batch: quintrit_cuda::PrefillNemotron,
     attn_layers: usize,
     mamba: MambaLayout,
     recurrent: usize,
@@ -175,7 +180,27 @@ pub(super) fn check_supported(config: &ModelConfig, gguf: &GgufFile) -> Result<(
     Ok(())
 }
 
-fn upload_f32(device: &Device, g: &GgufFile, name: &str, len: usize) -> Result<DeviceBuffer<f32>, String> {
+/// The bytes the weights of the model take of an arena: those of every tensor of the layers, of the output norm and of the head (an upper bound; the stacked
+/// q, k, v matrix of an attention layer takes less than its three tensors counted one by one).
+fn arena_bytes(g: &GgufFile, head: &str) -> Result<usize, String> {
+    let mut total = 0;
+    for (name, info) in &g.tensors {
+        if !(name.starts_with("blk.") || name == "output_norm.weight" || name == head) {
+            continue;
+        }
+        total += match (info.tensor_type, info.shape.as_slice()) {
+            (GGML_TYPE_Q2_0, &[cols, rows]) => BlockScaledMatrix::arena_bytes(rows, cols),
+            (GGML_TYPE_Q2_0, &[cols, rows, n]) => BlockScaledExperts::arena_bytes(n, rows, cols),
+            (GGML_TYPE_Q8_0, &[cols, rows]) => Q8Matrix::arena_bytes(rows, cols),
+            // Every other tensor is uploaded as F32 values.
+            (GGML_TYPE_F32, shape) => Arena::bytes_for(shape.iter().product::<usize>() * 4),
+            (other, shape) => return Err(format!("tensor '{name}' of type {other} and shape {shape:?} is not supported on the GPU")),
+        };
+    }
+    Ok(total)
+}
+
+fn upload_f32(device: &impl Upload, g: &GgufFile, name: &str, len: usize) -> Result<DeviceBuffer<f32>, String> {
     let v = g.get_tensor_f32(name).ok_or_else(|| format!("Missing F32 tensor {name}"))?;
     if v.len() != len {
         return Err(format!("tensor '{name}' has {} values, expected {len}", v.len()));
@@ -183,7 +208,7 @@ fn upload_f32(device: &Device, g: &GgufFile, name: &str, len: usize) -> Result<D
     device.upload(&v).map_err(err)
 }
 
-fn q2_matrix(device: &Device, g: &GgufFile, names: &[String], rows: &[usize], cols: usize) -> Result<BlockScaledMatrix, String> {
+fn q2_matrix(device: &impl Upload, g: &GgufFile, names: &[String], rows: &[usize], cols: usize) -> Result<BlockScaledMatrix, String> {
     let (mut packed, mut scales) = (Vec::new(), Vec::new());
     for (name, &r) in names.iter().zip(rows) {
         let (p, s) = q2_tensor(g, name, r, cols)?;
@@ -194,7 +219,7 @@ fn q2_matrix(device: &Device, g: &GgufFile, names: &[String], rows: &[usize], co
 }
 
 /// The `n` experts of a 3-D tensor `[cols, rows, n]`.
-fn experts(device: &Device, g: &GgufFile, name: &str, n: usize, rows: usize, cols: usize) -> Result<BlockScaledExperts, String> {
+fn experts(device: &impl Upload, g: &GgufFile, name: &str, n: usize, rows: usize, cols: usize) -> Result<BlockScaledExperts, String> {
     let info = g.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
     if info.shape != [cols, rows, n] || info.tensor_type != GGML_TYPE_Q2_0 {
         return Err(format!("tensor '{name}' has shape {:?} and type {}, expected Q2_0 [{cols}, {rows}, {n}]", info.shape, info.tensor_type));
@@ -218,7 +243,7 @@ fn experts(device: &Device, g: &GgufFile, name: &str, n: usize, rows: usize, col
 }
 
 /// The output head: a `Q8_0` table or a block-scaled one.
-fn head(device: &Device, g: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<NHead, String> {
+fn head(device: &impl Upload, g: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<NHead, String> {
     let info = g.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
     if info.shape != [cols, rows] {
         return Err(format!("tensor '{name}' has shape {:?}, expected [{cols}, {rows}]", info.shape));
@@ -271,7 +296,11 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
     let kernels = BlockScaledKernels::new(device).map_err(err)?;
     let hy = HybridKernels::new(device).map_err(err)?;
     let nem = NemotronKernels::new(device).map_err(err)?;
+    let batch = quintrit_cuda::PrefillNemotron::new(device).map_err(err)?;
     let mamba = MambaLayout { d_inner, d_state, n_group, n_head, kernel: d_conv };
+    let head_name = if gguf.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
+    // The weights lie in one block: allocated one by one, the hundreds of tensors of the model would take some 200 MiB more of the device.
+    let arena = device.arena(arena_bytes(gguf, head_name)?).map_err(err)?;
 
     let mut layers = Vec::with_capacity(n_layer);
     let mut recurrent = 0;
@@ -279,18 +308,18 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
     let (mut nq_attn, mut nkv_attn) = (0usize, 0usize);
     for l in 0..n_layer {
         let name = |n: &str| format!("blk.{l}.{n}.weight");
-        let attn_norm = upload_f32(device, gguf, &name("attn_norm"), h)?;
+        let attn_norm = upload_f32(&arena, gguf, &name("attn_norm"), h)?;
         let mixer = if kv_heads[l] == 0 && n_ff[l] == 0 {
             let ch = mamba.channels();
             let m = NMamba {
-                in_proj: q2_matrix(device, gguf, &[name("ssm_in")], &[mamba.in_proj_rows()], h)?,
-                out: q2_matrix(device, gguf, &[name("ssm_out")], &[h], d_inner)?,
-                conv_w: upload_f32(device, gguf, &name("ssm_conv1d"), d_conv * ch)?,
-                conv_b: upload_f32(device, gguf, &format!("blk.{l}.ssm_conv1d.bias"), ch)?,
-                dt_bias: upload_f32(device, gguf, &format!("blk.{l}.ssm_dt.bias"), n_head)?,
-                a: upload_f32(device, gguf, &format!("blk.{l}.ssm_a"), n_head)?,
-                d: upload_f32(device, gguf, &format!("blk.{l}.ssm_d"), n_head)?,
-                norm: upload_f32(device, gguf, &name("ssm_norm"), d_inner)?,
+                in_proj: q2_matrix(&arena, gguf, &[name("ssm_in")], &[mamba.in_proj_rows()], h)?,
+                out: q2_matrix(&arena, gguf, &[name("ssm_out")], &[h], d_inner)?,
+                conv_w: upload_f32(&arena, gguf, &name("ssm_conv1d"), d_conv * ch)?,
+                conv_b: upload_f32(&arena, gguf, &format!("blk.{l}.ssm_conv1d.bias"), ch)?,
+                dt_bias: upload_f32(&arena, gguf, &format!("blk.{l}.ssm_dt.bias"), n_head)?,
+                a: upload_f32(&arena, gguf, &format!("blk.{l}.ssm_a"), n_head)?,
+                d: upload_f32(&arena, gguf, &format!("blk.{l}.ssm_d"), n_head)?,
+                norm: upload_f32(&arena, gguf, &name("ssm_norm"), d_inner)?,
                 rec_index: recurrent,
             };
             recurrent += 1;
@@ -302,8 +331,8 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
             }
             (nq_attn, nkv_attn) = (nq, nkv);
             let m = NAttention {
-                qkv: q2_matrix(device, gguf, &[name("attn_q"), name("attn_k"), name("attn_v")], &[nq * hd, nkv * hd, nkv * hd], h)?,
-                o: q2_matrix(device, gguf, &[name("attn_output")], &[h], nq * hd)?,
+                qkv: q2_matrix(&arena, gguf, &[name("attn_q"), name("attn_k"), name("attn_v")], &[nq * hd, nkv * hd, nkv * hd], h)?,
+                o: q2_matrix(&arena, gguf, &[name("attn_output")], &[h], nq * hd)?,
                 attn_index: attn_layers,
             };
             attn_layers += 1;
@@ -318,20 +347,19 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
                 return Err("the hidden size must be a multiple of 32".into());
             }
             let m = NMoe {
-                router: upload_f32(device, gguf, &router_name, n_expert * h)?,
-                probs_bias: upload_f32(device, gguf, &format!("blk.{l}.exp_probs_b.bias"), n_expert)?,
-                up: experts(device, gguf, &format!("blk.{l}.ffn_up_exps.weight"), n_expert, n_ff_exp, h)?,
-                down: experts(device, gguf, &format!("blk.{l}.ffn_down_exps.weight"), n_expert, h, n_ff_exp)?,
-                shared_up: q2_matrix(device, gguf, &[name("ffn_up_shexp")], &[n_ff_shexp], h)?,
-                shared_down: q2_matrix(device, gguf, &[name("ffn_down_shexp")], &[h], n_ff_shexp)?,
+                router: upload_f32(&arena, gguf, &router_name, n_expert * h)?,
+                probs_bias: upload_f32(&arena, gguf, &format!("blk.{l}.exp_probs_b.bias"), n_expert)?,
+                up: experts(&arena, gguf, &format!("blk.{l}.ffn_up_exps.weight"), n_expert, n_ff_exp, h)?,
+                down: experts(&arena, gguf, &format!("blk.{l}.ffn_down_exps.weight"), n_expert, h, n_ff_exp)?,
+                shared_up: q2_matrix(&arena, gguf, &[name("ffn_up_shexp")], &[n_ff_shexp], h)?,
+                shared_down: q2_matrix(&arena, gguf, &[name("ffn_down_shexp")], &[h], n_ff_shexp)?,
             };
             NMixer::Moe(m)
         };
         layers.push(NLayer { attn_norm, mixer });
     }
-    let out_norm = upload_f32(device, gguf, "output_norm.weight", h)?;
-    let head_name = if gguf.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
-    let head = head(device, gguf, head_name, config.vocab_size, h)?;
+    let out_norm = upload_f32(&arena, gguf, "output_norm.weight", h)?;
+    let head = head(&arena, gguf, head_name, config.vocab_size, h)?;
     Ok(NemotronWeights {
         layers,
         out_norm,
@@ -339,6 +367,7 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
         kernels,
         hy,
         nem,
+        batch,
         attn_layers,
         mamba,
         recurrent,

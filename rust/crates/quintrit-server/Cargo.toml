@@ -1,0 +1,39 @@
+[package]
+name = "quintrit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+keywords.workspace = true
+categories = ["web-programming::http-server", "command-line-utilities"]
+description = "HTTP server with an OpenAI-compatible API for the Quintrit inference runtime"
+
+[dependencies]
+quintrit-runtime = { path = "../quintrit-runtime", version = "0.3.0" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1.44", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.7", features = ["cors"] }
+futures-util = { version = "0.3", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+# The tests write small synthetic GGUF models and run the server on a runtime of their own.
+quintrit-format = { path = "../quintrit-format", version = "0.3.0" }
+
+[features]
+default = []
+# Runs the model on an NVIDIA GPU (`--device cuda`); see the feature of the same name of `quintrit-runtime`.
+cuda = ["quintrit-runtime/cuda"]
+
+[lib]
+name = "quintrit_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quintrit-server"
+path = "src/main.rs"
+# The binary and the library share their name; the documentation is that of the library.
+doc = false

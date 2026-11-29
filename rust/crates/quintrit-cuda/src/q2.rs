@@ -4,7 +4,7 @@
 //! The weights come in the planar layout of [`crate::pack`] (the same bytes as the CPU runtime's block-scaled layer) with one F16 scale per 64 weights of a row.
 //! [`BlockScaledMatrix::new`] regroups the weight words on the way to the device (a run-time layout, not a file format); the arithmetic is unchanged.
 
-use crate::device::{Args, Device, DeviceBuffer, Function, Stream};
+use crate::device::{Arena, Args, Device, DeviceBuffer, Function, Stream, Upload};
 use crate::error::{Error, Result};
 use crate::layer::{RopeKvLayout, RopeMode};
 use crate::pack::row_bytes;
@@ -50,16 +50,16 @@ pub(crate) fn group_blocks(packed: &[u8], rows: usize, cols: usize, align_rows: 
 
 /// A block-scaled ternary matrix on the device: `rows` rows of `cols` weights.
 pub struct BlockScaledMatrix {
-    packed: DeviceBuffer<u8>,
-    scales: DeviceBuffer<u16>,
-    rows: usize,
-    cols: usize,
+    pub(crate) packed: DeviceBuffer<u8>,
+    pub(crate) scales: DeviceBuffer<u16>,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
 }
 
 impl BlockScaledMatrix {
     /// Uploads a matrix. `packed` holds the rows in the planar layout (`row_bytes(cols)` bytes each, see [`crate::pack`]), `scales_f16` the F16 bit patterns of the
     /// `cols / 64` scales of each row. `cols` must be a multiple of 64.
-    pub fn new(device: &Device, packed: &[u8], scales_f16: &[u16], rows: usize, cols: usize) -> Result<BlockScaledMatrix> {
+    pub fn new(device: &impl Upload, packed: &[u8], scales_f16: &[u16], rows: usize, cols: usize) -> Result<BlockScaledMatrix> {
         if rows == 0 || cols == 0 || cols % SCALE_BLOCK != 0 {
             return Err(Error::InvalidArgument(format!("a {rows} x {cols} block-scaled matrix needs a column count that is a multiple of {SCALE_BLOCK}")));
         }
@@ -70,6 +70,12 @@ impl BlockScaledMatrix {
             return Err(Error::InvalidArgument(format!("{} scales given, {} are needed", scales_f16.len(), rows * (cols / SCALE_BLOCK))));
         }
         Ok(BlockScaledMatrix { packed: device.upload(&group_blocks(packed, rows, cols, true))?, scales: device.upload(scales_f16)?, rows, cols })
+    }
+
+    /// The bytes a matrix of `rows x cols` weights takes of an [`Arena`].
+    pub fn arena_bytes(rows: usize, cols: usize) -> usize {
+        let row = (row_bytes(cols) / 32).div_ceil(GROUP_BLOCKS) * GROUP_BLOCKS * 32;
+        Arena::bytes_for(rows * row) + Arena::bytes_for(rows * (cols / SCALE_BLOCK) * 2)
     }
 
     /// Rows of the matrix.

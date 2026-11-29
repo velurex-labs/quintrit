@@ -140,7 +140,7 @@ extern "C" __global__ void __launch_bounds__(256) probe_unary(const float* __res
 // by `scale` = 1 / sqrt(block) first, then the butterflies (u + v, u - v) with growing stride). One CUDA block per transform block, dynamic shared memory:
 // `block` floats.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(1024) hadamard_blocks(const float* __restrict__ x, float* __restrict__ out, const float* __restrict__ signs, int block,
+__device__ __forceinline__ void hadamard_blocks_body(const float* __restrict__ x, float* __restrict__ out, const float* __restrict__ signs, int block,
                                                                    float scale, int perm_hd, int perm_nk, int perm_rep) {
     extern __shared__ float sh[];
     const int base = blockIdx.x * block;
@@ -170,10 +170,15 @@ extern "C" __global__ void __launch_bounds__(1024) hadamard_blocks(const float* 
     for (int i = threadIdx.x; i < block; i += blockDim.x) out[base + i] = sh[i];
 }
 
+extern "C" __global__ void __launch_bounds__(1024) hadamard_blocks(const float* __restrict__ x, float* __restrict__ out, const float* __restrict__ signs, int block,
+                                                                   float scale, int perm_hd, int perm_nk, int perm_rep) {
+    hadamard_blocks_body(x, out, signs, block, scale, perm_hd, perm_nk, perm_rep);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // F32 and BF16 projections: one warp per row, the 32 lane accumulators of ggml_vec_dot_f32 / ggml_vec_dot_bf16 (cols a multiple of 32).
 // ---------------------------------------------------------------------------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256) gemv_f32_dot(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+__device__ __forceinline__ void gemv_f32_dot_body(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int rc = min(row, rows - 1);
     const float* wr = w + (size_t)rc * cols;
@@ -181,6 +186,10 @@ extern "C" __global__ void __launch_bounds__(256) gemv_f32_dot(const float* __re
     for (int c = 0; c < cols / 32; ++c) acc = __fmaf_rn(wr[32 * c + lane], x[32 * c + lane], acc);
     const float sum = dot_reduce_f32(acc, lane);
     if (lane == 0 && row < rows) out[row] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_f32_dot(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    gemv_f32_dot_body(w, x, out, rows, cols);
 }
 
 // f32_to_bf16 of ops.rs: round to nearest even, NaN made quiet.
@@ -192,7 +201,7 @@ __device__ __forceinline__ float bf16_round(float f) {
     return __uint_as_float((h & 0xffffu) << 16);
 }
 
-extern "C" __global__ void __launch_bounds__(256) gemv_bf16_dot(const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+__device__ __forceinline__ void gemv_bf16_dot_body(const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const int rc = min(row, rows - 1);
     const uint16_t* wr = w + (size_t)rc * cols;
@@ -203,6 +212,10 @@ extern "C" __global__ void __launch_bounds__(256) gemv_bf16_dot(const uint16_t* 
     }
     const float sum = dot_reduce_bf16(acc, lane);
     if (lane == 0 && row < rows) out[row] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_bf16_dot(const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ out, int rows, int cols) {
+    gemv_bf16_dot_body(w, x, out, rows, cols);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -238,7 +251,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_conv(const float* __restri
 }
 
 // L2 normalization of `gridDim.x` heads of `hd` values in place: rms_norm(x, ones, eps / hd) * (1 / sqrt(hd)), eps_l2 and inv_sqrt computed by the host in f32.
-extern "C" __global__ void __launch_bounds__(256) gdn_l2(float* __restrict__ x, int hd, float eps_l2, float inv_sqrt) {
+__device__ __forceinline__ void gdn_l2_body(float* __restrict__ x, int hd, float eps_l2, float inv_sqrt) {
     __shared__ double red[8];
     __shared__ float s_scale;
     float* row = x + (size_t)blockIdx.x * hd;
@@ -257,6 +270,10 @@ extern "C" __global__ void __launch_bounds__(256) gdn_l2(float* __restrict__ x, 
     __syncthreads();
     const float scale = s_scale;
     for (int i = threadIdx.x; i < hd; i += blockDim.x) row[i] = __fmul_rn(__fmul_rn(__fmul_rn(row[i], scale), 1.0f), inv_sqrt);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gdn_l2(float* __restrict__ x, int hd, float eps_l2, float inv_sqrt) {
+    gdn_l2_body(x, hd, eps_l2, inv_sqrt);
 }
 
 // The recurrence of ggml_gated_delta_net for one token (K = 1). One warp per (value head h, state row j): the state row is held in registers, lane t keeping the
@@ -303,7 +320,7 @@ extern "C" __global__ void __launch_bounds__(256) gdn_recur(float* __restrict__ 
 }
 
 // Gated RMSNorm per value head: out = ((x * scale) * w) * silu(z), `gridDim.x` heads of `hd` values; w holds hd weights.
-extern "C" __global__ void __launch_bounds__(256) gdn_out_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ z,
+__device__ __forceinline__ void gdn_out_norm_body(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ z,
                                                                float* __restrict__ out, int hd, float eps) {
     __shared__ double red[8];
     __shared__ float s_scale;
@@ -328,12 +345,21 @@ extern "C" __global__ void __launch_bounds__(256) gdn_out_norm(const float* __re
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256) gdn_out_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ z,
+                                                               float* __restrict__ out, int hd, float eps) {
+    gdn_out_norm_body(x, w, z, out, hd, eps);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // Gated attention: att[h][e] *= sigmoid(gate[h][e]), the gate of head h being stored after its query in the joint projection (q | gate per head, stride 2 hd).
 // ---------------------------------------------------------------------------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256) attn_gate(float* __restrict__ att, const float* __restrict__ joint, int hd, int n) {
+__device__ __forceinline__ void attn_gate_body(float* __restrict__ att, const float* __restrict__ joint, int hd, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int h = i / hd, e = i % hd;
     att[i] = __fmul_rn(att[i], sigmoid_dev(joint[2 * h * hd + hd + e]));
+}
+
+extern "C" __global__ void __launch_bounds__(256) attn_gate(float* __restrict__ att, const float* __restrict__ joint, int hd, int n) {
+    attn_gate_body(att, joint, hd, n);
 }

@@ -195,15 +195,9 @@ impl GenState {
         })
     }
 
-    /// One forward pass; a prompt token that is not the last one (`need_logits` false) skips the vocabulary projection on the CPU.
-    fn forward(&mut self, eng: &mut InferenceEngine, token: u32, pos: usize, need_logits: bool) -> Result<(), Fail> {
-        let result = guard("forward pass", || {
-            if need_logits {
-                eng.forward_token(token, pos, &mut self.logits)
-            } else {
-                eng.prefill_token(token, pos)
-            }
-        })?;
+    /// One forward pass that leaves the logits of the token.
+    fn forward(&mut self, eng: &mut InferenceEngine, token: u32, pos: usize) -> Result<(), Fail> {
+        let result = guard("forward pass", || eng.forward_token(token, pos, &mut self.logits))?;
         result.map_err(|m| QError::new(Kind::Device, m))?;
         Ok(())
     }
@@ -221,10 +215,17 @@ impl GenState {
         if !self.prefilled && self.finish.is_none() {
             eng.kv_cache.reset();
             let prompt = std::mem::take(&mut self.prompt);
-            for (pos, &id) in prompt.iter().enumerate() {
-                self.forward(eng, id, pos, pos + 1 == prompt.len())?;
+            // A stream with an empty prompt is finished from the start. The tokens before the last one only fill the KV cache (on a GPU in chunks
+            // through all layers together); a signal such as Ctrl-C is looked at after every slice of them.
+            let (&last, head) = prompt.split_last().expect("the prompt has tokens");
+            let slice_len = eng.prefill_step_len();
+            for (i, slice) in head.chunks(slice_len).enumerate() {
+                let result = guard("forward pass", || eng.prefill_tokens(slice, i * slice_len))?;
+                result.map_err(|m| QError::new(Kind::Device, m))?;
                 Python::attach(|py| py.check_signals())?;
             }
+            self.forward(eng, last, head.len())?;
+            Python::attach(|py| py.check_signals())?;
             self.pos = prompt.len();
             self.prompt = prompt;
             self.prefilled = true;
@@ -288,7 +289,7 @@ impl GenState {
                     self.finish = Some(Finish::Context);
                 } else {
                     let pos = self.pos;
-                    self.forward(eng, token, pos, true)?;
+                    self.forward(eng, token, pos)?;
                     self.pos += 1;
                     Python::attach(|py| py.check_signals())?;
                 }
@@ -826,9 +827,7 @@ impl PyModel {
                 let mut logits = vec![0.0f32; vocab];
                 let result = guard("forward pass", || -> Result<(), String> {
                     let (last, head) = ids.split_last().expect("checked above that the prompt has tokens");
-                    for (pos, &id) in head.iter().enumerate() {
-                        eng.prefill_token(id, pos)?;
-                    }
+                    eng.prefill_tokens(head, 0)?;
                     eng.forward_token(*last, head.len(), &mut logits)
                 })?;
                 result.map_err(|m| QError::new(Kind::Device, m))?;

@@ -34,6 +34,23 @@ pub const fn act_entries(cols: usize) -> usize {
     blocks_per_row(cols) * BLOCK_BYTES + ACT_PAD_ENTRIES
 }
 
+/// Bytes of one token's row of a batch of natural-layout activations for `cols` columns: the columns padded to whole blocks of 160 (the batched
+/// kernels of [`crate::prefill`] read the activations unpermuted, a column `b * 160 + p * 32 + j` at its own index).
+pub const fn act_stride(cols: usize) -> usize {
+    blocks_per_row(cols) * BLOCK_TRITS
+}
+
+/// The natural-layout activation rows of a batch (`tokens x cols` values) padded with zero columns to [`act_stride`].
+pub fn natural_activations(act: &[i8], tokens: usize, cols: usize) -> Vec<i8> {
+    assert_eq!(act.len(), tokens * cols);
+    let stride = act_stride(cols);
+    let mut out = vec![0i8; tokens * stride];
+    for t in 0..tokens {
+        out[t * stride..t * stride + cols].copy_from_slice(&act[t * cols..(t + 1) * cols]);
+    }
+    out
+}
+
 /// Packs `rows x cols` trits (`-1, 0, +1`) into the planar layout.
 ///
 /// # Panics

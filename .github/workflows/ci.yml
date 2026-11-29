@@ -36,7 +36,7 @@ jobs:
           - { name: windows-x86_64, os: windows-2025, experimental: false }
           - { name: macos-arm64, os: macos-15, experimental: true }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -55,7 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust 1.98
         run: |
           rustup toolchain install 1.98 --profile minimal
@@ -85,8 +85,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Install Rust
@@ -120,7 +120,7 @@ jobs:
           - { name: linux-aarch64, os: ubuntu-24.04-arm }
           - { name: windows-x86_64, os: windows-2025 }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         shell: bash
         run: |
@@ -135,6 +135,43 @@ jobs:
           cmake --build build --config Release
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+      # The archive a release publishes: packed here and used the way its README.txt says, without cargo.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Pack the release archive of the C library
+        shell: bash
+        working-directory: rust
+        run: |
+          cargo build --profile release-unwind -p quintrit-c
+          python ../.github/scripts/package.py --platform "${{ matrix.name }}" --c-library-only --out ../dist
+          mkdir -p ../dist/unpacked
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -m zipfile -e "../dist/quintrit-c-${{ matrix.name }}.zip" ../dist/unpacked
+          else
+            tar -xzf "../dist/quintrit-c-${{ matrix.name }}.tar.gz" -C ../dist/unpacked
+          fi
+      - name: Use the archive with CMake
+        shell: bash
+        working-directory: dist/unpacked/quintrit-c-${{ matrix.name }}
+        run: |
+          cmake -S examples -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+          cmake -S examples -B build-static -DCMAKE_BUILD_TYPE=Release -DQUINTRIT_STATIC=ON
+          cmake --build build-static --config Release
+          ctest --test-dir build-static -C Release --output-on-failure
+      - name: Use the archive with make and pkg-config
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: dist/unpacked/quintrit-c-${{ matrix.name }}
+        run: |
+          make -C examples test
+          make -C examples STATIC=1 test
+          export PKG_CONFIG_PATH="$PWD/lib/pkgconfig"
+          read -r -a flags <<< "$(pkg-config --cflags --libs quintrit)"
+          cc examples/c/gemv.c "${flags[@]}" -Wl,-rpath,"$(pkg-config --variable=libdir quintrit)" -o gemv
+          ./gemv
 
   # "Try it": build the command-line tool without any compiler flags, download the smallest model of the benchmark
   # set and check that greedy decoding gives the expected first words.
@@ -159,7 +196,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -172,7 +209,7 @@ jobs:
         run: cargo build --release -p quintrit-runtime --bin quintrit
       - name: Restore the model
         id: model-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: models
           key: model-${{ env.MODEL_SHA256 }}

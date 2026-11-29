@@ -12,8 +12,8 @@ Three crates, three levels. Use the one you need; each depends only on the ones 
 
 ```toml
 [dependencies]
-quintrit-core = "0.2"        # kernels
-quintrit-runtime = "0.2"     # engine and tokenizer (also pulls in quintrit-format)
+quintrit-core = "0.3"        # kernels
+quintrit-runtime = "0.3"     # engine and tokenizer (also pulls in quintrit-format)
 ```
 
 ## Kernel level: a matrix-vector product
@@ -60,15 +60,22 @@ The decoders (`I2_S`, `TQ1_0`, `TQ2_0`) and the transcoder into the tiled layout
 ## Runtime level: generate text
 
 ```rust,ignore
-use quintrit_runtime::{InferenceEngine, SamplingConfig, TernaryKernelType};
+use quintrit_runtime::{
+    default_chat_stop_sequences, format_chat_prompt, ChatMessage, InferenceEngine, SamplingConfig, TernaryKernelType,
+};
 
 let mut engine = InferenceEngine::load_from_gguf("model.gguf", /* threads */ 4, Some(TernaryKernelType::QuintritLut))?;
-let text = engine.generate_streaming(
-    "<|user|>\nWhat is ternary computing?\n<|assistant|>\n",
-    64,                                   // new tokens at most
-    &SamplingConfig::greedy(),            // deterministic
-    |piece| print!("{piece}"),            // called with every piece of text
-)?;                                       // an error if the prompt does not fit into the context window
+// The question in the chat format of the model, and the sequences that end an answer in that format.
+let architecture = engine.model.config.architecture;
+let message = ChatMessage { role: "user".to_string(), content: "What is ternary computing?".to_string(), name: None };
+let prompt = format_chat_prompt(&[message], architecture);
+let text = engine.generate_streaming_with_stops(
+    &prompt,
+    64,                                         // new tokens at most
+    &SamplingConfig::greedy(),                  // deterministic
+    default_chat_stop_sequences(architecture),
+    |piece| print!("{piece}"),                  // called with every piece of text
+)?;                                             // an error if the prompt does not fit into the context window
 ```
 
 Loading is silent. Call `quintrit_runtime::set_verbose(true)` first to see the progress lines. The complete program is

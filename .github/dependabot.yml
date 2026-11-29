@@ -8,6 +8,13 @@ updates:
     schedule:
       interval: "monthly"
     open-pull-requests-limit: 1
+    # The artifact actions are only exercised by a real release run, not by `ci.yml`. Their major versions are raised by
+    # hand, after a manual run of the Release workflow, so Dependabot does not propose them.
+    ignore:
+      - dependency-name: "actions/upload-artifact"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "actions/download-artifact"
+        update-types: ["version-update:semver-major"]
     groups:
       github-actions:
         patterns:

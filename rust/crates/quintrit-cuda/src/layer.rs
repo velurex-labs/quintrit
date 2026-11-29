@@ -66,21 +66,21 @@ const QUANT_CELLS_PREFETCH_BLOCKS: usize = 6;
 /// Largest context the attention kernel supports.
 pub const MAX_CONTEXT: usize = 7936;
 
-const ATTENTION_THREADS: u32 = 384;
-const SHARED_LIMIT: usize = 96 * 1024;
+pub(crate) const ATTENTION_THREADS: u32 = 384;
+pub(crate) const SHARED_LIMIT: usize = 96 * 1024;
 
 /// Number of chunks the padded KV axis is cut into from a context of 257 tokens on (the CPU runtime's `REFERENCE_ATTENTION_THREADS`); every chunk runs in a
 /// block of its own.
-const ATTENTION_CHUNKS: usize = 4;
+pub(crate) const ATTENTION_CHUNKS: usize = 4;
 
 /// Positions of the longest chunk a launch for contexts up to `max_len` can see: the unsplit softmax of a short context (up to 511 positions) or a quarter of
 /// the padded axis.
-fn attention_chunk_positions(cache_len: usize, max_len: usize) -> usize {
+pub(crate) fn attention_chunk_positions(cache_len: usize, max_len: usize) -> usize {
     let padded = cache_len.min(max_len.next_multiple_of(256).max(256));
     max_len.min(511).max(padded.div_ceil(ATTENTION_CHUNKS))
 }
 
-fn attention_shared_bytes(head_dim: usize, chunk_positions: usize) -> usize {
+pub(crate) fn attention_shared_bytes(head_dim: usize, chunk_positions: usize) -> usize {
     ((2 * chunk_positions + 3) & !3) * 4 + 128 * head_dim
 }
 
