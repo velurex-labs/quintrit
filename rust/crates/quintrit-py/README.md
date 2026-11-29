@@ -14,7 +14,21 @@ The package has three levels. Use as many as you need.
 
 ## Install
 
-From source (from the repository root; needs Rust 1.98 or newer (edition 2024; the NEON dot-product intrinsics are stable from 1.98) and Python 3.9 or newer):
+```bash
+pip install quintrit
+```
+
+PyPI has wheels for Linux x86-64 and AArch64 (glibc 2.28 or newer) and for Windows x86-64. They are `abi3` wheels: one
+wheel per platform works for every CPython from 3.9 on. NumPy is installed with the package. The wheels run on the CPU;
+a package for NVIDIA GPUs is built from source with the cargo feature `cuda` (see [Runtime](#runtime)).
+
+On Linux the wheels need pip 20.3 or newer. An older pip (AlmaLinux 8 comes with 20.2) skips them and tries to build the
+package from source instead, so run `python -m pip install --upgrade pip` first. On other platforms pip builds the source
+distribution, which needs Rust 1.98 or newer.
+
+### Build from source
+
+From the repository root; needs Rust 1.98 or newer (edition 2024; the NEON dot-product intrinsics are stable from 1.98) and Python 3.9 or newer:
 
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
@@ -23,8 +37,6 @@ cd rust/crates/quintrit-py
 maturin develop --release        # builds the extension and installs it into the active environment
 pytest                           # runs the test suite (no model needed)
 ```
-
-The wheels are `abi3` wheels: one wheel per platform works for every CPython from 3.9 on.
 
 ## Quick start
 
@@ -84,6 +96,9 @@ with quintrit.open("ggml-model-i2_s.gguf") as gguf:
 Supported ternary tensor types: `I2_S`, `TQ1_0`, `TQ2_0`. GGUF stores dimensions innermost first; `TensorInfo.shape`
 is in numpy order (`(rows, cols)`), `TensorInfo.ggml_shape` is the stored order. The file is memory-mapped;
 `close()` (or leaving the `with` block) unmaps it. GGUF is the only file format that is read.
+
+The block-scaled `Q2_0` tensors (the Ternary Bonsai and Ternary Nemotron models) are not read at this level: `is_ternary`
+is `False` for them and `dtype` reads `UNKNOWN(42)`. The runtime level runs these models.
 
 ### Runtime
 
@@ -149,13 +164,14 @@ Inputs are validated before any kernel runs, and a panic in the native code is c
 
 | Platform | Kernels | Test status |
 |---|---|---|
-| Windows x86-64 | `quintrit` (AVX2), `quintrit_512` (AVX-512 BW + VBMI) | the test suite passes on an AVX2 host (the AVX-512 path needs an AVX-512 VBMI CPU) |
-| Linux x86-64 | `quintrit` (AVX2), `quintrit_512` | same sources; run `pytest` on the target machine to confirm |
-| Linux aarch64 | `quintrit` (NEON) | same sources; run `pytest` on the target machine to confirm |
-| macOS arm64 / x86-64 | `quintrit` (NEON / AVX2) | same sources; run `pytest` on the target machine to confirm |
+| Windows x86-64 | `quintrit` (AVX2), `quintrit_512` (AVX-512 BW + VBMI) | the test suite runs in CI (Python 3.12) |
+| Linux x86-64 | `quintrit` (AVX2), `quintrit_512` | the test suite runs in CI (Python 3.9 and 3.13) |
+| Linux aarch64 | `quintrit` (NEON) | the test suite runs in CI (Python 3.12) |
+| macOS arm64 / x86-64 | `quintrit` (NEON / AVX2) | no wheels; not tested yet |
 
 The CPU features are detected at run time: one wheel contains every kernel and picks the best one the machine can run.
-On a CPU without AVX2 or NEON the `quintrit` kernel falls back to portable scalar code.
+On a CPU without AVX2 or NEON the `quintrit` kernel falls back to portable scalar code. The tests of the AVX-512 kernel
+need a CPU with AVX-512 VBMI.
 
 ## Building wheels
 

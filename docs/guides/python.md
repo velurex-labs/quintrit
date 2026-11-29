@@ -11,8 +11,16 @@ features are detected at run time. The reference of the API is the
 pip install quintrit
 ```
 
-The first release on PyPI is in preparation. Until then, build and install the package from
-source using [maturin](https://www.maturin.rs) (Rust 1.98 or newer is required):
+PyPI has these wheels for Linux x86-64 and AArch64 (glibc 2.28 or newer) and for Windows x86-64; NumPy is installed with
+the package. They run on the CPU; a package for NVIDIA GPUs is built from source ([`gpu.md`](gpu.md)).
+
+On Linux the wheels need pip 20.3 or newer. An older pip (AlmaLinux 8 comes with 20.2) skips them and tries to build the
+package from source instead, so run `python -m pip install --upgrade pip` first.
+
+### Build from source
+
+On other platforms pip builds the package from the source distribution, which needs Rust 1.98 or newer (macOS is not
+tested yet). To build and install it from a checkout of the repository with [maturin](https://www.maturin.rs):
 
 ```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
@@ -46,7 +54,8 @@ assert np.array_equal(result, weights.astype(np.int64) @ activations.astype(np.i
 ## Format level
 
 ```python
-with quintrit.open("model.gguf") as gguf:                 # memory-mapped, validated; closed at the end of the block
+# A model with I2_S weights. The file is memory-mapped and validated, and closed at the end of the block.
+with quintrit.open("ggml-model-i2_s.gguf") as gguf:
     print(gguf.architecture, len(gguf), "tensors")
     ternary = [t.name for t in gguf.tensors() if t.is_ternary]
     trits = gguf.read_trits(ternary[0])                   # int8 array with values -1, 0, +1
@@ -55,6 +64,10 @@ with quintrit.open("model.gguf") as gguf:                 # memory-mapped, valid
 
 `GgufFile` lists the tensors and the metadata (`get_metadata`), reads ternary tensors (`I2_S`, `TQ1_0`, `TQ2_0`) and
 converts them into packed matrices.
+
+It does not read the block-scaled `Q2_0` tensors of the Ternary Bonsai and Ternary Nemotron models, which include the
+model that the "Try it" section of the project README downloads. In such a file `is_ternary` is `False` for every tensor
+(`dtype` reads `UNKNOWN(42)`), so the example above finds nothing to read. The runtime level runs these models.
 
 ## Runtime level
 

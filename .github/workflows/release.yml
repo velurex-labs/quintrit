@@ -240,7 +240,7 @@ jobs:
           |---|---|
           | `quintrit-<platform>` | The `quintrit` command-line tool and the HTTP server `quintrit-server`. Unpack and run; no Rust toolchain is needed. |
           | `quintrit-c-<platform>` | The C and C++ library with headers (`include/`) and the shared and static library (`lib/`). |
-          | `quintrit-<version>-*.whl`, `quintrit-<version>.tar.gz` | The Python package (also on PyPI once published). |
+          | `quintrit-<version>-*.whl`, `quintrit-<version>.tar.gz` | The Python package. |
           | `SHA256SUMS.txt` | Checksums of all files: `sha256sum -c SHA256SUMS.txt`. |
 
           Platforms: Linux x86-64 and AArch64 (the programs and the C library need glibc 2.35 or newer; the wheels glibc 2.28 or

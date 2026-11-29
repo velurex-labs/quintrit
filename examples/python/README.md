@@ -4,11 +4,11 @@ This directory contains standalone examples demonstrating Quintrit from Python.
 
 ## Prerequisites
 
-Install the `quintrit` package and `numpy`:
+Install the `quintrit` package from PyPI (NumPy is installed with it; platforms and requirements are in the
+[Python guide](../../docs/guides/python.md)):
 
 ```bash
-# When released on PyPI:
-pip install quintrit numpy
+pip install quintrit
 
 # Or build from source using maturin:
 pip install maturin numpy
