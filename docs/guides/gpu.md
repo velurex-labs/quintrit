@@ -133,7 +133,7 @@ polynomial exponential, the half-precision attention dot products and value accu
 fused multiply-adds, and the key-value axis is split into four chunks beyond 256 positions exactly as the CPU runtime does
 it. As on the CPU, the rotary table is built on the host with the platform's math library, so on a given operating system
 GPU and CPU agree bit for bit; a platform whose math library rounds `expf`, `cosf`, `sinf` or `powf` differently in the last
-bit gives a different text after a few dozen tokens on the CPU and the GPU alike.
+bit gives a different text on the CPU and the GPU alike, in some models already after about a dozen tokens.
 
 ## Limits
 

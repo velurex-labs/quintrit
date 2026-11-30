@@ -34,8 +34,10 @@ holds `quintrit-server`, an [HTTP server with an OpenAI-compatible API](docs/gui
   AVX2, AVX-512 and ARM NEON are chosen when the program starts. [How it works](docs/how-it-works.md)
 - **Reads the models you already have.** Standard GGUF files (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`) are loaded directly:
   BitNet b1.58, Falcon3 and Falcon-E, Llama 3 1.58, Qwen3-based Ternary Bonsai and Nemotron-H.
-- **Exact.** The results are identical on AVX2, AVX-512, NEON and the GPU, and match the reference implementations
-  token for token. A faster kernel never trades away correctness.
+- **Exact.** On the same operating system the results are bit-identical on AVX2, AVX-512, NEON and the GPU, and match
+  the reference implementations on that system token for token. Between Windows and Linux, whose math libraries differ,
+  the generated text can differ ([details](docs/kernels.md#reproducible-text)). A faster kernel never trades away
+  correctness.
 - **Easy to embed.** One engine with a command-line tool, a Python package, a C library with a C++ wrapper, and Rust
   crates. An optional NVIDIA GPU backend gives the same results.
 
@@ -142,4 +144,4 @@ Planned, in no particular order:
 - **Conduct and security:** Participation follows the [`Code of Conduct`](CODE_OF_CONDUCT.md); report a vulnerability as described in [`SECURITY.md`](SECURITY.md), not in a public issue.
 - **License:** Quintrit is licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) for details.
 - **Citation:** If you use Quintrit or the velurex encoding in your research or project, please cite it using the metadata in [`CITATION.cff`](CITATION.cff).
-- **Maintainer and contact:** Quintrit is developed by Velurex Labs. Contact: <quintrit@velurex-labs.com>.
+- **Maintainer and contact:** Quintrit is developed by Lukáš Velecký under the name Velurex Labs. Contact: <quintrit@velurex-labs.com>.

@@ -78,7 +78,8 @@ the same across instruction sets (see below).
 With temperature 0 (greedy decoding), the generated text and the logits are identical for every kernel on the same
 operating system. The runtime reproduces the arithmetic of the reference runtimes it was checked against, including
 their fused multiply-adds; results can differ between platforms whose math library rounds `expf`, `cosf`, `sinf` or
-`powf` differently in the last bit, because a transformer amplifies such a difference after a few dozen tokens. Outside Windows the runtime
+`powf` differently in the last bit, because a transformer amplifies such a difference; in some models the text
+differs after about a dozen tokens, in others much later or not within a few hundred. Outside Windows the runtime
 evaluates `log1pf` with its own copy of the x86-64 glibc routine, so x86-64 and AArch64 Linux agree.
 
 ## GPU kernels (NVIDIA)
