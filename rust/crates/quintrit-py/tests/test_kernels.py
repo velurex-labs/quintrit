@@ -21,6 +21,8 @@ def test_version_and_kernel_listing():
     assert quintrit.best_kernel() in kernels
     features = quintrit.cpu_features()
     assert all(isinstance(k, str) and isinstance(v, bool) for k, v in features.items())
+    # SVE2 is reported on AArch64 only, next to the NEON features
+    assert ("sve2" in features) == ("neon" in features)
     # the AVX-512 kernel is listed exactly when the required features are present
     if "avx512vbmi" in features:
         expected = features["avx512f"] and features["avx512bw"] and features["avx512vbmi"]

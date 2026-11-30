@@ -522,14 +522,13 @@ pub fn gemv_lut_wide_1xn(
                 // Cores of the Neoverse N2 class: two 32-row blocks share every pass over the activation tables
                 // (also two weight streams per thread). On a Cortex-A76 class core the DRAM is saturated by the
                 // single stream of four threads and the second stream makes the whole GEMV slower (measured).
-                crate::simd::neon::gemv_lut_wide_neon_multi_driver::<2, false, 1024, 0>(
-                    transformed_weights.as_ptr(),
-                    lo.as_ptr(),
-                    hi.as_ptr(),
-                    rows / 32,
-                    bytes_per_row,
-                    out.as_mut_ptr(),
-                );
+                // With SVE2 the weight decode uses its byte multiply high (decode 3, measured faster on Neoverse-N2).
+                let run = if std::arch::is_aarch64_feature_detected!("sve2") {
+                    crate::simd::neon::gemv_lut_wide_neon_multi_driver::<2, false, 1024, 3>
+                } else {
+                    crate::simd::neon::gemv_lut_wide_neon_multi_driver::<2, false, 1024, 0>
+                };
+                run(transformed_weights.as_ptr(), lo.as_ptr(), hi.as_ptr(), rows / 32, bytes_per_row, out.as_mut_ptr());
                 return;
             }
             for b in 0..rows / 32 {
@@ -784,8 +783,9 @@ pub fn gemv_lut_wide_1xn_avx2_variant(
 }
 
 /// Experimental driver: runs the single-threaded wide GEMV with a selectable NEON block kernel.
-/// Variants: `0` = original fused kernel, `1` = `i8red` (int8 accumulation over three columns), `2..=12` = multi-block
-/// passes with selectable accumulation and prefetch distance (see the match).
+/// Variants: `0` = original fused kernel, `1` = `i8red` (int8 accumulation over three columns), `2..=17` = multi-block
+/// passes with selectable accumulation, prefetch distance and weight decode (see the match), `18` = the production
+/// multi-block kernel with the SVE2 decode (panics without SVE2).
 #[doc(hidden)]
 #[cfg(target_arch = "aarch64")]
 pub fn gemv_lut_wide_1xn_neon_variant(
@@ -820,6 +820,10 @@ pub fn gemv_lut_wide_1xn_neon_variant(
         15 => Some(multi::<2, false, 1024, 0>),
         16 => Some(multi::<2, false, 0, 0>),
         17 => Some(multi::<3, false, 0, 0>),
+        18 => {
+            assert!(std::arch::is_aarch64_feature_detected!("sve2"), "NEON variant 18 needs SVE2");
+            Some(multi::<2, false, 1024, 3>)
+        }
         _ => None,
     };
     if let Some(mf) = multi_f {

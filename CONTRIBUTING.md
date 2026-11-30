@@ -35,7 +35,7 @@ cargo test                      # all tests of the workspace, no model files and
 cargo test -p quintrit-core     # one crate
 ```
 
-SIMD variants run only on CPUs that advertise the required features, so tests for AVX-512 and `i8mm` are skipped on
+SIMD variants run only on CPUs that advertise the required features, so tests for AVX-512, `i8mm` and SVE2 are skipped on
 other machines. The language bindings have their own instructions:
 
 - C and C++: [`rust/crates/quintrit-c/README.md`](rust/crates/quintrit-c/README.md) (header, CMake project, tests)

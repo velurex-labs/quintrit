@@ -24,6 +24,38 @@ unsafe fn prefetch_l1(ptr: *const u8) {
     );
 }
 
+/// High byte of the 16-bit product of every byte of `a` with the byte of `k` in the same position: SVE2
+/// `UMULH Zd.B, Zn.B, Zm.B` on the low 128 bits of the Z registers, which are the NEON registers, so any SVE vector
+/// length works. The caller must have checked that the CPU has SVE2.
+///
+/// Rust has no SVE intrinsics and no operand modifier that names a Z register. Fixed registers would cost a register
+/// move for most operands, so the compiler chooses NEON registers and the assembler builds the instruction word from
+/// their numbers: the `.irp` loop finds the number `n` of each operand `v<n>`, and `.inst` emits
+/// `0x04206c00 | Zm << 16 | Zn << 5 | Zd`.
+#[inline(always)]
+pub(crate) unsafe fn umulh_u8_sve2(a: uint8x16_t, k: uint8x16_t) -> uint8x16_t {
+    let out: uint8x16_t;
+    core::arch::asm!(
+        ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        ".ifc {d:v},v\\n",
+        ".equ .Lumulh_d, \\n",
+        ".endif",
+        ".ifc {a:v},v\\n",
+        ".equ .Lumulh_a, \\n",
+        ".endif",
+        ".ifc {k:v},v\\n",
+        ".equ .Lumulh_k, \\n",
+        ".endif",
+        ".endr",
+        ".inst 0x04206c00 | (.Lumulh_k << 16) | (.Lumulh_a << 5) | .Lumulh_d",
+        d = lateout(vreg) out,
+        a = in(vreg) a,
+        k = in(vreg) k,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    out
+}
+
 /// ARMv8.6-A Matrix Multiply Int8 (I8MM) instruction primitive.
 ///
 /// Computes 2x2 matrix multiply of 8-bit integers accumulating into 32-bit integers:
@@ -1097,9 +1129,10 @@ static DECODE_DIV7: [u8; 64] = {
 };
 
 /// Weight decode of one 16-byte vector into `(h34, r3)`.
-/// `DEC = 0`: shifts and rounding halving add for `h34`, `vmls` for `r3` (the production decode);
+/// `DEC = 0`: shifts and rounding halving add for `h34`, `vmls` for `r3` (the production decode without SVE2);
 /// `DEC = 1`: same `h34`, `r3 = w - tbl(28 * h34)` (no multiply-accumulate);
-/// `DEC = 2`: `h34 = tbl4(w >> 2)` from a 64-entry table, `r3` by `vmls`.
+/// `DEC = 2`: `h34 = tbl4(w >> 2)` from a 64-entry table, `r3` by `vmls`;
+/// `DEC = 3`: SVE2 byte multiply high, see [`load_decode_neon`] (this function is not used for it).
 #[inline(always)]
 unsafe fn decode_neon<const DEC: u8>(w: uint8x16_t, t: &DecodeTables, c_28: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
     if DEC == 2 {
@@ -1115,20 +1148,52 @@ unsafe fn decode_neon<const DEC: u8>(w: uint8x16_t, t: &DecodeTables, c_28: uint
     }
 }
 
-/// [`column_sums_i8_neon`] with a selectable weight decode (see [`decode_neon`]).
+/// Loads and decodes the 32 weight bytes of one column of a 32-row block: `((h34, r3) rows 0..15, (h34, r3) rows 16..31)`.
+///
+/// `DEC = 3` computes `h34 = floor(w / 28) = umulh(w, 147) >> 4` with the SVE2 byte multiply high (exact for every
+/// valid byte `0..=250`): two instructions instead of the four of `DEC = 0`. Only the low 128 bits of the Z registers
+/// are used, so any SVE vector length works. The caller must have checked that the CPU has SVE2. Rust has no SVE
+/// intrinsics and no operand modifier that names a Z register, so the assembly uses fixed registers; the load is part
+/// of it so that the weights arrive in those registers without extra moves.
+#[inline(always)]
+unsafe fn load_decode_neon<const DEC: u8>(
+    w_ptr: *const u8,
+    t: &DecodeTables,
+    c_28: uint8x16_t,
+) -> ((uint8x16_t, uint8x16_t), (uint8x16_t, uint8x16_t)) {
+    if DEC == 3 {
+        let (w_lo, w_hi, m_lo, m_hi): (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t);
+        core::arch::asm!(
+            ".arch_extension sve2",
+            "ldp q17, q19, [{p}]",
+            "umulh z16.b, z17.b, z18.b",
+            "umulh z20.b, z19.b, z18.b",
+            p = in(reg) w_ptr,
+            out("v17") w_lo,
+            out("v19") w_hi,
+            out("v16") m_lo,
+            out("v20") m_hi,
+            in("v18") vdupq_n_u8(147),
+            options(pure, readonly, nostack, preserves_flags)
+        );
+        let (h_lo, h_hi) = (vshrq_n_u8(m_lo, 4), vshrq_n_u8(m_hi, 4));
+        return ((h_lo, vmlsq_u8(w_lo, h_lo, c_28)), (h_hi, vmlsq_u8(w_hi, h_hi, c_28)));
+    }
+    (decode_neon::<DEC>(vld1q_u8(w_ptr), t, c_28), decode_neon::<DEC>(vld1q_u8(w_ptr.add(16)), t, c_28))
+}
+
+/// [`column_sums_i8_neon`] with a selectable weight decode (see [`decode_neon`] and [`load_decode_neon`]).
 #[inline(always)]
 unsafe fn column_sums_i8_neon_dec<const DEC: u8>(
     t: &DecodeTables,
-    w_lo: uint8x16_t,
-    w_hi: uint8x16_t,
+    w_ptr: *const u8,
     tbl_34_lo: int8x16_t,
     tbl_012_lo: int8x16x2_t,
     tbl_34_hi: int8x16_t,
     tbl_012_hi: int8x16x2_t,
     c_28: uint8x16_t,
 ) -> (int8x16_t, int8x16_t, int8x16_t, int8x16_t) {
-    let (h34_lo, r3_lo) = decode_neon::<DEC>(w_lo, t, c_28);
-    let (h34_hi, r3_hi) = decode_neon::<DEC>(w_hi, t, c_28);
+    let ((h34_lo, r3_lo), (h34_hi, r3_hi)) = load_decode_neon::<DEC>(w_ptr, t, c_28);
     (
         vaddq_s8(vqtbl1q_s8(tbl_34_lo, h34_lo), vqtbl2q_s8(tbl_012_lo, r3_lo)),
         vaddq_s8(vqtbl1q_s8(tbl_34_hi, h34_lo), vqtbl2q_s8(tbl_012_hi, r3_lo)),
@@ -1140,7 +1205,8 @@ unsafe fn column_sums_i8_neon_dec<const DEC: u8>(
 /// `i8red` kernel for `NB` consecutive 32-row blocks (`block_stride` bytes apart) at once. The activation tables of a
 /// column are loaded once and applied to the weights of all `NB` blocks. With `SPLIT` the `lo` and `hi` sums of a group
 /// are kept in separate int16 accumulators (`vaddw`) and combined as `lo + 16 hi` once per chunk instead of using
-/// `vmlal` per group. `PF` is the prefetch distance in bytes ahead of every weight stream (0 = none).
+/// `vmlal` per group. `PF` is the prefetch distance in bytes ahead of every weight stream (0 = none). `DEC` selects
+/// the weight decode ([`decode_neon`], [`load_decode_neon`]); `DEC = 3` needs a CPU with SVE2.
 /// The result is bit-identical to [`gemv_lut_block32_wide_neon_i8red`].
 pub unsafe fn gemv_lut_blocks_wide_neon_multi<const NB: usize, const SPLIT: bool, const PF: usize, const DEC: u8>(
     weights: *const u8,
@@ -1186,8 +1252,7 @@ pub unsafe fn gemv_lut_blocks_wide_neon_multi<const NB: usize, const SPLIT: bool
                     }
                     let (a, b, d, e) = column_sums_i8_neon_dec::<DEC>(
                         &dec_tables,
-                        vld1q_u8(w_ptr),
-                        vld1q_u8(w_ptr.add(16)),
+                        w_ptr,
                         t34_lo,
                         t012_lo,
                         t34_hi,

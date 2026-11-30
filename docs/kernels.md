@@ -62,7 +62,7 @@ and do not approximate.
 |---|---|---|
 | AVX2 | shifts and byte averages, 32 rows per register | `vpshufb` |
 | AVX-512 | shuffle-based decode of 64 rows per register | `vpermb` (VBMI) |
-| NEON | shifts and byte averages | `vqtbl` |
+| NEON | shifts and byte averages; with SVE2, one byte multiply high and a shift | `vqtbl` |
 
 The summing of the looked-up partial products differs by instruction set and by CPU class (for example, the NEON
 kernel has a variant that accumulates with the `FEAT_DotProd` instruction `vdotq_s32`, and the AVX-512 kernel can use
@@ -115,11 +115,14 @@ and for extreme activations including `-128`.
 ## Requirements
 
 - x86-64: AVX2 for `quintrit`; AVX-512 BW and VBMI for `quintrit_512`.
-- AArch64: NEON (part of the architecture); the dot product (`dotprod`) is used where present.
+- AArch64: NEON (part of the architecture); the dot product (`dotprod`) is used where present, and so is SVE2's byte
+  multiply high: in the weight decode of the single-vector kernel on cores that also have `i8mm` (such as Neoverse N2),
+  and in the batched prompt kernel of the same weights.
 - Any other architecture: the portable kernel.
 - NVIDIA GPU (optional): compute capability 8.0 or newer, CUDA Toolkit 13.x to build.
 
-`quintrit.cpu_features()` in Python and `quintrit_cpu_features()` in C report what was detected.
+`quintrit.cpu_features()` in Python and `quintrit_cpu_features()` in C report what was detected, SVE2 included (`sve2`
+and `QUINTRIT_CPU_SVE2`).
 
 ## Compiler flags
 

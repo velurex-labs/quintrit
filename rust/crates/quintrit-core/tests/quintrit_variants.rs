@@ -226,6 +226,17 @@ mod neon {
 
     const VARIANTS: [u32; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 
+    /// The variants this CPU can run: variant 18 (SVE2 decode) only with SVE2.
+    fn variants() -> Vec<u32> {
+        let mut v = VARIANTS.to_vec();
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            v.push(18);
+        } else {
+            eprintln!("skipping NEON variant 18: the CPU has no SVE2");
+        }
+        v
+    }
+
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -257,7 +268,7 @@ mod neon {
         for &(rows, cols) in &[(32usize, 5usize), (32, 160), (64, 161), (64, 320), (96, 480), (64, 800), (32, 1280), (64, 2560), (32, 4000), (64, 3072), (32, 23040)] {
             let trits: Vec<i8> = (0..rows * cols).map(|_| (rng.next() % 3) as i8 - 1).collect();
             let acts: Vec<i8> = (0..cols).map(|_| (rng.next() % 256) as u8 as i8).collect();
-            for v in VARIANTS {
+            for v in variants() {
                 check(v, &trits, &acts, rows, cols, "random");
             }
         }
@@ -272,12 +283,12 @@ mod neon {
                 let trits = vec![w; rows * cols];
                 for &a in &extremes {
                     let acts = vec![a; cols];
-                    for v in VARIANTS {
+                    for v in variants() {
                         check(v, &trits, &acts, rows, cols, &format!("constant w={w} a={a}"));
                     }
                 }
                 let acts: Vec<i8> = (0..cols).map(|c| extremes[c % 8]).collect();
-                for v in VARIANTS {
+                for v in variants() {
                     check(v, &trits, &acts, rows, cols, &format!("alternating w={w}"));
                 }
             }

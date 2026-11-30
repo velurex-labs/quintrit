@@ -26,9 +26,9 @@ This encoding is called **velurex encoding**. The models are not converted in ad
 
 ## Decoding without division
 
-Packing five ternary weights into a byte is traditionally done with the base-3 powers $(1, 3, 9, 27, 81)$. Read as a plain integer, such a byte needs integer division and remainder to separate the digits, and SIMD vector lanes have neither. llama.cpp's `TQ1_0` therefore stores the byte as a base-3 fixed-point fraction and extracts every weight on its own, with a byte multiplication by a power of 3, a multiplication by 3 and a shift.
+Packing five ternary weights into a byte is traditionally done with the base-3 powers $(1, 3, 9, 27, 81)$. Read as a plain integer, such a byte needs integer division and remainder to separate the digits, and SIMD vector lanes have neither. llama.cpp's `TQ1_0` therefore stores the byte as a base-3 fixed-point fraction, whose digits come out by multiplications. llama.cpp's kernels extract every weight on its own, with a byte multiplication by a power of 3, a multiplication by 3 and a shift; the format does not require that order of work.
 
-Velurex encoding uses a different radix structure for vector hardware. It needs no division or remainder and splits each byte at once into two digit groups (two and three weights). The weights are decoded across vector lanes with only bitwise shifts, byte averages (`vpavgb`, `vrhadd`) or shuffles (`vpermb`), and the two groups index directly into fused look-up tables (LUT) that evaluate integer dot products against `int8` activations with no rounding error.
+Velurex encoding uses a different radix structure for vector hardware. It needs no division and splits each byte at once into two digit groups (two and three weights). The weights are decoded across vector lanes with a few instructions: bitwise shifts and byte averages (`vpavgb`, `vrhadd`), shuffles (`vpermb`) or, with SVE2, a byte multiply high. The two groups index directly into fused look-up tables (LUT) that evaluate integer dot products against `int8` activations with no rounding error.
 
 The complete definition and derivation are in [`velurex-encoding.md`](velurex-encoding.md).
 

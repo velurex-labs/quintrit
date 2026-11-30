@@ -519,6 +519,7 @@ mod avx512 {
 mod neon {
     use super::{Input, Prepared, ZERO_TRITS};
     use crate::pack::tile_row_bytes;
+    use crate::simd::neon::umulh_u8_sve2;
     use core::arch::aarch64::*;
     use std::cell::RefCell;
 
@@ -585,13 +586,19 @@ mod neon {
     }
 
     /// Decodes 16 bytes into the trits of the five planes and stores plane `p` at `out + p * step`.
-    /// `U = (byte * 147) >> 12` is exact for every valid byte (see the block-scaled kernel).
+    /// `U = (byte * 147) >> 12` is exact for every valid byte (see the block-scaled kernel). With `SVE2` the high
+    /// bytes of the products come from the SVE2 byte multiply high (the CPU must have SVE2).
     #[inline(always)]
-    unsafe fn decode_store(b: uint8x16_t, t: &Tables, out: *mut Vector, step: usize) {
+    unsafe fn decode_store<const SVE2: bool>(b: uint8x16_t, t: &Tables, out: *mut Vector, step: usize) {
         unsafe {
-            let lo = vmull_u8(vget_low_u8(b), vdup_n_u8(147));
-            let hi = vmull_high_u8(b, vdupq_n_u8(147));
-            let u = vshrq_n_u8::<4>(vuzp2q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi)));
+            let high = if SVE2 {
+                umulh_u8_sve2(b, vdupq_n_u8(147))
+            } else {
+                let lo = vmull_u8(vget_low_u8(b), vdup_n_u8(147));
+                let hi = vmull_high_u8(b, vdupq_n_u8(147));
+                vuzp2q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi))
+            };
+            let u = vshrq_n_u8::<4>(high);
             let l = vsubq_u8(b, vqtbl1q_u8(t.t28, u));
             vst1q_s8(out as *mut i8, vqtbl2q_s8(t.t0, l));
             vst1q_s8(out.add(step) as *mut i8, vqtbl2q_s8(t.t1, l));
@@ -611,9 +618,10 @@ mod neon {
     /// the order `[plane][v]`; vector `(p, v)` holds plane `p` of the rows `4 v .. 4 v + 4` and the four columns.
     ///
     /// # Safety
-    /// NEON; `tile` points at a 32-row tile of rows of `row_bytes` bytes, `buf` holds `40 n` vectors.
+    /// NEON, and SVE2 if `SVE2`; `tile` points at a 32-row tile of rows of `row_bytes` bytes, `buf` holds `40 n`
+    /// vectors.
     #[target_feature(enable = "neon")]
-    unsafe fn decode_dot(tile: *const u8, row_bytes: usize, seg: usize, n: usize, buf: &mut [Vector]) {
+    unsafe fn decode_dot<const SVE2: bool>(tile: *const u8, row_bytes: usize, seg: usize, n: usize, buf: &mut [Vector]) {
         unsafe {
             let t = tables();
             for q in 0..n {
@@ -628,10 +636,10 @@ mod neon {
                     let ab_hi = vreinterpretq_u16_u8(vzip2q_u8(c0v, c1v));
                     let cd_lo = vreinterpretq_u16_u8(vzip1q_u8(c2v, c3v));
                     let cd_hi = vreinterpretq_u16_u8(vzip2q_u8(c2v, c3v));
-                    decode_store(vreinterpretq_u8_u16(vzip1q_u16(ab_lo, cd_lo)), &t, out.add(4 * h), 8);
-                    decode_store(vreinterpretq_u8_u16(vzip2q_u16(ab_lo, cd_lo)), &t, out.add(4 * h + 1), 8);
-                    decode_store(vreinterpretq_u8_u16(vzip1q_u16(ab_hi, cd_hi)), &t, out.add(4 * h + 2), 8);
-                    decode_store(vreinterpretq_u8_u16(vzip2q_u16(ab_hi, cd_hi)), &t, out.add(4 * h + 3), 8);
+                    decode_store::<SVE2>(vreinterpretq_u8_u16(vzip1q_u16(ab_lo, cd_lo)), &t, out.add(4 * h), 8);
+                    decode_store::<SVE2>(vreinterpretq_u8_u16(vzip2q_u16(ab_lo, cd_lo)), &t, out.add(4 * h + 1), 8);
+                    decode_store::<SVE2>(vreinterpretq_u8_u16(vzip1q_u16(ab_hi, cd_hi)), &t, out.add(4 * h + 2), 8);
+                    decode_store::<SVE2>(vreinterpretq_u8_u16(vzip2q_u16(ab_hi, cd_hi)), &t, out.add(4 * h + 3), 8);
                 }
             }
         }
@@ -687,10 +695,27 @@ mod neon {
 
     /// The rows `first .. first + 32` of `job` for all tokens with the dot-product kernel.
     ///
+    /// The weights are decoded with the SVE2 byte multiply high on CPUs that have SVE2.
+    ///
     /// # Safety
     /// NEON with dot product; `job` checked, `input` prepared for this kernel, `first` a multiple of 32.
-    #[target_feature(enable = "neon,dotprod")]
     pub(super) unsafe fn run_group_dot(job: &Prepared<'_>, input: &Input, tokens: usize, first: usize, n_rows: usize) {
+        // SAFETY: guaranteed by the caller; the SVE2 path only on a CPU with SVE2.
+        unsafe {
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                group_dot::<true>(job, input, tokens, first, n_rows)
+            } else {
+                group_dot::<false>(job, input, tokens, first, n_rows)
+            }
+        }
+    }
+
+    /// [`run_group_dot`] with the decode selected.
+    ///
+    /// # Safety
+    /// As [`run_group_dot`], and SVE2 if `SVE2`.
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn group_dot<const SVE2: bool>(job: &Prepared<'_>, input: &Input, tokens: usize, first: usize, n_rows: usize) {
         const TOKENS: usize = 3;
         debug_assert_eq!(n_rows, 32);
         let row_bytes = tile_row_bytes(job.cols);
@@ -708,9 +733,9 @@ mod neon {
             while seg < units {
                 let n = SEGMENT_DOT.min(units - seg);
                 if job.tile_rows == 32 {
-                    decode_dot(tile, row_bytes, seg, n, buf);
+                    decode_dot::<SVE2>(tile, row_bytes, seg, n, buf);
                 } else {
-                    decode_dot_wide(tile, job.tile_rows, row_bytes, seg, n, buf);
+                    decode_dot_wide::<SVE2>(tile, job.tile_rows, row_bytes, seg, n, buf);
                 }
                 let acts = |t: usize| input.packed.as_ptr().add(t * units * 20 + seg * 20);
                 let mut t = 0;
@@ -739,7 +764,7 @@ mod neon {
     /// # Safety
     /// As [`decode_dot`]; `tile` points at the first of 32 rows whose byte columns are `stride` bytes apart.
     #[target_feature(enable = "neon")]
-    unsafe fn decode_dot_wide(tile: *const u8, stride: usize, row_bytes: usize, seg: usize, n: usize, buf: &mut [Vector]) {
+    unsafe fn decode_dot_wide<const SVE2: bool>(tile: *const u8, stride: usize, row_bytes: usize, seg: usize, n: usize, buf: &mut [Vector]) {
         unsafe {
             // Gather the 32-row group into the 32-row layout, then decode it.
             let mut narrow = vec![ZERO_TRITS; n * 4 * 32];
@@ -748,7 +773,7 @@ mod neon {
                     core::ptr::copy_nonoverlapping(tile.add((seg * 4 + c) * stride), narrow.as_mut_ptr().add(c * 32), 32);
                 }
             }
-            decode_dot(narrow.as_ptr(), n * 4, 0, n, buf);
+            decode_dot::<SVE2>(narrow.as_ptr(), n * 4, 0, n, buf);
         }
     }
 }

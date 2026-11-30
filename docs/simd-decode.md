@@ -195,6 +195,25 @@ flowchart TD
 
 Note the two parallel shifts at the top: `w >> 5` does not wait for `v11`, whereas on AVX2 it is derived from `v11`.
 
+### With SVE2: the quotient from a byte multiply high
+
+SVE2 adds `UMULH` on bytes, the high byte of the 16-bit product. The quotient then takes two instructions instead of four:
+
+```text
+h34  = USHR(UMULH(w, 147), 4)              // floor(w * 147 / 4096) = floor(w / 28)
+r3   = MLS(w, h34, 28)                     // unchanged
+```
+
+$147/4096 = 0.03589$ lies just above $1/28 = 0.03571$. For $w = 28U + L$ with $L \le 26$ the product stays below the next
+multiple of 4096 up to $U = 13$, so the result is exact for every valid byte. The instruction works on the low 128 bits
+of an SVE register, which is the NEON register, so the rest of the kernel stays NEON and the result does not depend on
+the SVE vector length. The single-vector kernel uses this form on cores with SVE2 and `i8mm` (such as Neoverse N2),
+and the batched prompt kernel of the same weights ([`batch.rs`](../rust/crates/quintrit-core/src/batch.rs)), which
+otherwise takes the high byte of $147\,w$ from two widening multiplies and an unzip, on every core with SVE2. Both are
+chosen at run time and the results are the same bits. Rust has no SVE intrinsics, so the instruction is inline assembly:
+in the single-vector kernel on fixed registers together with the load of the weight bytes, in the batched kernel on
+registers that the compiler chooses, with the instruction word assembled from their numbers.
+
 ### Alternatives that were measured and not adopted
 
 - Computing the remainder with a table lookup instead of `MLS` gave no measurable gain on Neoverse-N2 or Cortex-A76.
@@ -286,8 +305,8 @@ by the decode. See [`benchmarks.md`](benchmarks.md) for measured results.
 | How $U$ is obtained | shift, mask, shift, mask, average, shift, mask | shift, shift, average, shift | shift, one `vpermb` on $w \gg 2$ |
 | How the lower trits are indexed | hash $h_{01}$ of $(d_0, d_1)$ + separate $d_2$ | remainder $L$ by `MLS`, one 32-entry `TBL` | remainder $L + 9$ by `vpermb` + `vpsubb`, 64-entry table |
 | Lookups per column and table | 2 `vpshufb` + 1 `vpsignb` | 1 one-register `TBL` + 1 two-register `TBL` | 2 `vpermb` |
-| Instructions to get the indices | 17 | 5 | 4 (12 on the arithmetic path) |
-| Same, per weight byte | 0.53 | 0.31 | 0.063 (0.19 arithmetic) |
+| Instructions to get the indices | 17 | 5 (3 with SVE2) | 4 (12 on the arithmetic path) |
+| Same, per weight byte | 0.53 | 0.31 (0.19 with SVE2) | 0.063 (0.19 arithmetic) |
 | Why this shape | 16-entry `vpshufb`, no byte shift | byte shifts, `MLS`, two-register `TBL` | 64-entry `vpermb` that ignores the top index bits |
 | Hardware needed | AVX2 | any AArch64 NEON | AVX-512 F, BW, VBMI (Intel Ice Lake, AMD Zen 4 or newer) |
 

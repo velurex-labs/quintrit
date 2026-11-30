@@ -28,6 +28,7 @@ pub const QUINTRIT_CPU_AVX512VNNI: u64 = 1 << 4;
 pub const QUINTRIT_CPU_NEON: u64 = 1 << 8;
 pub const QUINTRIT_CPU_NEON_DOTPROD: u64 = 1 << 9;
 pub const QUINTRIT_CPU_NEON_I8MM: u64 = 1 << 10;
+pub const QUINTRIT_CPU_SVE2: u64 = 1 << 11;
 
 /// Maximum thread count accepted by the API (every distinct count creates a persistent worker pool).
 pub const QUINTRIT_MAX_THREADS: u32 = quintrit_core::MAX_THREADS as u32;
@@ -188,6 +189,9 @@ pub unsafe extern "C" fn quintrit_cpu_features(out_mask: *mut u64) -> c_int {
             }
             if std::arch::is_aarch64_feature_detected!("i8mm") {
                 mask |= QUINTRIT_CPU_NEON_I8MM;
+            }
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                mask |= QUINTRIT_CPU_SVE2;
             }
         }
         // SAFETY: validated by write_out.

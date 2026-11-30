@@ -58,11 +58,11 @@ If standard base-3 powers $(1, 3, 9, 27, 81)$ were used, separating the groups w
 - Integer division and modulo by 27 do not exist in SIMD instruction sets (AVX2, AVX-512, ARM NEON).
 - Emulating division by 27 across vector lanes requires multi-instruction multiplication with large magic constants and wide bit shifts, introducing register pressure and pipeline latency.
 
-llama.cpp's `TQ1_0` avoids the division in a different way. It stores the five digits as a base-3 fixed-point fraction, $q = \lceil 256 \cdot v / 243 \rceil$ with $v = 81\,d_0 + 27\,d_1 + 9\,d_2 + 3\,d_3 + d_4$ (first weight most significant), and extracts weight $n$ as
+llama.cpp's `TQ1_0` avoids the division in a different way. It stores the five digits as a base-3 fixed-point fraction, $q = \lceil 256 \cdot v / 243 \rceil$ with $v = 81\,d_0 + 27\,d_1 + 9\,d_2 + 3\,d_3 + d_4$ (first weight most significant). Weight $n$ can be read from such a byte as
 
 $$d_n = \left\lfloor \frac{3 \cdot (3^n q \bmod 256)}{256} \right\rfloor$$
 
-that is, a byte multiplication by $3^n$ (wrapping modulo 256), a multiplication by 3 and a shift by 8 bits (`dequantize_row_tq1_0`; its AVX2 kernel builds the multiplications from shifts and additions and the final step from two `vpavgb` and a shift). This needs no division either, but it extracts the five weights one by one. Velurex encoding splits the byte at once into a group of three digits and a group of two, and both groups are used directly as table indices.
+that is, a byte multiplication by $3^n$ (wrapping modulo 256), a multiplication by 3 and a shift by 8 bits. This is how llama.cpp reads it (`dequantize_row_tq1_0`; its AVX2 kernel builds the multiplications from shifts and additions and the final step from two `vpavgb` and a shift), and it needs no division either. Extracting the five weights one by one is a property of these kernels and not of the format: multiplications can also turn the byte into the index of a group of digits. In velurex encoding the two groups are parts of the byte's integer value, a group of three digits plus 28 times a group of two, and both groups are used directly as table indices.
 
 By choosing **28 instead of 27**, we exploit the factorization:
 
@@ -85,7 +85,7 @@ U   = v17 >> 2                              // Final quotient: floor(B / 28)
 The sequence above is the common principle. Each instruction set implements it differently, because the building blocks it offers differ (per-byte shifts, the size of the byte table lookup, a byte multiply-subtract):
 
 - **AVX2** has no per-byte shift and only a 16-entry `vpshufb`. Every shift is followed by a mask, the lower trits $(d_0, d_1)$ are indexed through a hash that makes $U$ vanish modulo 16, and $d_2$ is obtained from an interval test and applied with `vpsignb`, without any table (17 instructions for 32 rows).
-- **ARM NEON** shifts bytes natively (`USHR`), computes the exact remainder $L = B - 28U$ with one `MLS` and looks up all 27 values of $L$ with a two-register `TBL` (5 instructions for 16 rows).
+- **ARM NEON** shifts bytes natively (`USHR`), computes the exact remainder $L = B - 28U$ with one `MLS` and looks up all 27 values of $L$ with a two-register `TBL` (5 instructions for 16 rows). With SVE2 the quotient comes from a byte multiply high and a shift, which leaves 3 instructions.
 - **AVX-512 with VBMI** skips the shift-and-average approximation entirely: since $28$ is a multiple of $4$, $\lfloor B / 28 \rfloor = \lfloor (B \gg 2) / 7 \rfloor$, and $B \gg 2$ is a 6-bit index into a 64-entry `vpermb` table. One unmasked shift, two `vpermb` and one subtraction yield both indices (4 instructions for 64 rows).
 
 The instruction sequences, data-flow diagrams and the reasoning behind each bit trick are described in [`simd-decode.md`](simd-decode.md).
@@ -141,14 +141,14 @@ Both parts share the identical decoded weight indices, and partial products are 
 |:---|:---:|:---:|:---:|:---|:---|
 | **Microsoft `I2_S`** *(BitNet)* | 4 | 2.00 bpw | Baseline (0.0%) | 1 per tensor | Bit-slicing / planar MAD |
 | **`TQ2_0`** *(GGUF type 35)* | 4 | 2.0625 bpw | $-3.1\%$ (larger) | Block scale (66B / 256w) | 2-bit lookup |
-| **`TQ1_0`** *(GGUF type 34)* | 5 | 1.6875 bpw | $+15.6\%$ | Block scale (54B / 256w) | Per weight: byte multiply by $3^n$, multiply by 3, shift |
+| **`TQ1_0`** *(GGUF type 34)* | 5 | 1.6875 bpw | $+15.6\%$ | Block scale (54B / 256w) | In llama.cpp's kernels, per weight: byte multiply by $3^n$, multiply by 3, shift |
 | **Microsoft TL2** *(BitNet, x86)* | 3 per 5 bits | ≈1.67 bpw | $\approx +16.7\%$ | 1 per tensor | 4-bit table index + sign bit per 3 weights |
 | **Velurex Encoding** *(Quintrit)* | **5** | **1.60 bpw** | **$+20.0\%$** | 1 per tensor | **Division-free SIMD ALU / LUT** |
 | *Shannon Entropy Limit* | — | 1.585 bpw | $+20.7\%$ | — | Theoretical bound ($\log_2 3$) |
 
 ### Key Takeaways:
 - **Exact 20.0% Bandwidth Reduction:** Compared to `I2_S`, weight streaming traffic drops from 250 MB to 200 MB per billion parameters per token.
-- **5.2% Denser than `TQ1_0`:** Avoids the per-block scale overhead of `TQ1_0` and its weight-by-weight extraction (multiply and shift per weight).
+- **5.2% Denser than `TQ1_0`:** No scale inside every block of 256 weights, and no bytes that hold only four weights (`TQ1_0` stores 16 of the 256 weights of a block that way). The difference comes from the layout, not from the byte code: both put five trits into a byte.
 - **Denser than TL2:** BitNet's TL2 stores three weights in 5 bits: the magnitude of $9t_0 + 3t_1 + t_2$ as a 4-bit index into a 14-entry activation table plus a separate sign bit. The tail of each row that is not a multiple of the three-weight blocks falls back to TL1 (two weights in 4 bits), so the effective density lies slightly above 1.67 bpw (about 1.69 bpw for 3072 columns, against 1.60 bpw).
 - **Hardware-Native:** Directly matches the 32-row and 64-row SIMD execution widths on modern server and edge processors. For empirical bandwidth measurements, see [`benchmarks.md`](benchmarks.md).
 

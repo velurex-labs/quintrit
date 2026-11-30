@@ -121,6 +121,7 @@ pub fn cpu_features() -> Vec<(&'static str, bool)> {
         v.push(("neon", std::arch::is_aarch64_feature_detected!("neon")));
         v.push(("dotprod", std::arch::is_aarch64_feature_detected!("dotprod")));
         v.push(("i8mm", std::arch::is_aarch64_feature_detected!("i8mm")));
+        v.push(("sve2", std::arch::is_aarch64_feature_detected!("sve2")));
     }
     v
 }

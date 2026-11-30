@@ -79,7 +79,12 @@ fn cpu_features_and_kernel_queries_are_consistent() {
         assert_eq!(mask & QUINTRIT_CPU_NEON, 0);
     }
     #[cfg(target_arch = "aarch64")]
-    assert_ne!(mask & QUINTRIT_CPU_NEON, 0);
+    {
+        assert_ne!(mask & QUINTRIT_CPU_NEON, 0);
+        assert_eq!(mask & QUINTRIT_CPU_SVE2 != 0, std::arch::is_aarch64_feature_detected!("sve2"));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    assert_eq!(mask & QUINTRIT_CPU_SVE2, 0);
 
     // AUTO and SCALAR are always supported.
     assert!(supported(QUINTRIT_KERNEL_AUTO));
