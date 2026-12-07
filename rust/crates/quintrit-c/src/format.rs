@@ -8,7 +8,10 @@ use crate::tiles::{layout, pack_tiled, TiledLayout};
 use crate::util::{
     c_str, check_handle, check_out_struct, out_slice, write_out, HasMagic, MAGIC_GGUF,
 };
-use quintrit_format::{GgufFile, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0};
+use quintrit_format::{
+    GgufFile, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0,
+    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CString};
 use std::path::Path;
@@ -19,18 +22,21 @@ pub const QUINTRIT_MAX_DIMS: usize = 8;
 /// GGML type ids known by name (mirrors the `QUINTRIT_GGML_*` macros of the header).
 pub const QUINTRIT_GGML_F32: i32 = GGML_TYPE_F32 as i32;
 pub const QUINTRIT_GGML_F16: i32 = GGML_TYPE_F16 as i32;
+pub const QUINTRIT_GGML_Q4_0: i32 = GGML_TYPE_Q4_0 as i32;
 pub const QUINTRIT_GGML_Q8_0: i32 = GGML_TYPE_Q8_0 as i32;
+pub const QUINTRIT_GGML_Q6_K: i32 = GGML_TYPE_Q6_K as i32;
 pub const QUINTRIT_GGML_BF16: i32 = GGML_TYPE_BF16 as i32;
 pub const QUINTRIT_GGML_TQ1_0: i32 = GGML_TYPE_TQ1_0 as i32;
 pub const QUINTRIT_GGML_TQ2_0: i32 = GGML_TYPE_TQ2_0 as i32;
 pub const QUINTRIT_GGML_I2_S: i32 = GGML_TYPE_I2_S as i32;
+pub const QUINTRIT_GGML_Q2_0: i32 = GGML_TYPE_Q2_0 as i32;
 
 /// Description of one tensor of a GGUF file (`quintrit_tensor_info_t`).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct TensorInfo {
     pub struct_size: u32,
-    /// GGML type id (0 = F32, 1 = F16, 8 = Q8_0, 30 = BF16, 34 = TQ1_0, 35 = TQ2_0, 36 = I2_S).
+    /// GGML type id (0 = F32, 1 = F16, 8 = Q8_0, 30 = BF16, 34 = TQ1_0, 35 = TQ2_0, 36 = I2_S, 42 = Q2_0).
     pub ggml_type: i32,
     pub n_dims: u32,
     /// 1 if the tensor holds ternary weights this library can convert (I2_S, TQ1_0, TQ2_0).
@@ -86,11 +92,14 @@ fn type_name(t: u32) -> &'static [u8] {
     match t {
         GGML_TYPE_F32 => b"F32\0",
         GGML_TYPE_F16 => b"F16\0",
+        GGML_TYPE_Q4_0 => b"Q4_0\0",
         GGML_TYPE_Q8_0 => b"Q8_0\0",
+        GGML_TYPE_Q6_K => b"Q6_K\0",
         GGML_TYPE_BF16 => b"BF16\0",
         GGML_TYPE_TQ1_0 => b"TQ1_0\0",
         GGML_TYPE_TQ2_0 => b"TQ2_0\0",
         GGML_TYPE_I2_S => b"I2_S\0",
+        GGML_TYPE_Q2_0 => b"Q2_0\0",
         _ => b"UNKNOWN\0",
     }
 }
@@ -346,7 +355,7 @@ pub unsafe extern "C" fn quintrit_gguf_metadata_u64(gguf: *const GgufHandle, key
 }
 
 /// Returns a pointer to the raw payload of a tensor inside the memory-mapped file. The pointer stays valid until
-/// `quintrit_gguf_close`. Only readable tensor types (F32, F16, I2_S, TQ1_0, TQ2_0) have a payload.
+/// `quintrit_gguf_close`. Only readable tensor types (F32, F16, BF16, Q8_0, I2_S, TQ1_0, TQ2_0, Q2_0) have a payload.
 ///
 /// # Safety
 /// `out_data` and `out_len` must point to a `const uint8_t*` and a `size_t`.

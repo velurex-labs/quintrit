@@ -106,8 +106,16 @@ impl TransformerBlock {
             &mut scratchpad.x_norm[..hidden_size],
         );
 
-        if self.gate_proj.is_block_scaled() {
+        if self.gate_proj.is_block_scaled() && self.up_proj.is_block_scaled() && self.down_proj.is_block_scaled() {
             self.ffn_block_scaled(scratchpad);
+            add_residual(&mut scratchpad.x[..hidden_size], &scratchpad.ffn_out[..hidden_size]);
+            return;
+        }
+        if !self.gate_proj.is_per_tensor_ternary()
+            || !self.up_proj.is_per_tensor_ternary()
+            || !self.down_proj.is_per_tensor_ternary()
+        {
+            self.ffn_mixed(scratchpad);
             add_residual(&mut scratchpad.x[..hidden_size], &scratchpad.ffn_out[..hidden_size]);
             return;
         }
@@ -241,6 +249,28 @@ impl TransformerBlock {
         quantize_q8_0(down_in, &mut scratchpad.q8_qs[..n], &mut scratchpad.q8_d[..n / 32]);
         self.down_proj.forward_q8(&scratchpad.q8_qs[..n], &scratchpad.q8_d[..n / 32], &mut scratchpad.ffn_out[..h]);
     }
+
+    /// FFN for mixed-precision or dense-quantized projections (`Q8_0`, `Q4_0`, `Q6_K`, `BF16`, `F16`, or mixed
+    /// ternary + dense).
+    fn ffn_mixed(&self, scratchpad: &mut crate::scratchpad::InferenceScratchpad) {
+        let (h, n) = (self.hidden_size, self.intermediate_size);
+        self.gate_proj.forward_f32(&scratchpad.x_norm[..h], &mut scratchpad.gate[..n]);
+        self.up_proj.forward_f32(&scratchpad.x_norm[..h], &mut scratchpad.up[..n]);
+        match self.hidden_act {
+            ActivationType::Relu2 => {
+                relu2(&scratchpad.gate[..n], &mut scratchpad.act_gate[..n]);
+                elementwise_mul(&scratchpad.act_gate[..n], &scratchpad.up[..n], &mut scratchpad.inter[..n]);
+            }
+            ActivationType::Silu => swiglu(&scratchpad.gate[..n], &scratchpad.up[..n], &mut scratchpad.inter[..n]),
+        }
+        let down_in = if let Some(sub_norm) = &self.ffn_sub_norm {
+            rms_norm(&scratchpad.inter[..n], sub_norm, self.rms_norm_eps, &mut scratchpad.ffn_sub_buf[..n]);
+            &scratchpad.ffn_sub_buf[..n]
+        } else {
+            &scratchpad.inter[..n]
+        };
+        self.down_proj.forward_f32(down_in, &mut scratchpad.ffn_out[..h]);
+    }
 }
 
 /// Complete autoregressive ternary causal language model.
@@ -341,6 +371,19 @@ impl QuintritModel {
         self.forward_hidden(token_id, pos, kv_cache, scratchpad);
     }
 
+    /// Writes the embedding row of `token_id` as `f32` values into `out` (`hidden_size` elements).
+    pub fn embed_row_f32(&self, token_id: u32, out: &mut [f32]) {
+        let hidden_size = self.config.hidden_size;
+        assert_eq!(out.len(), hidden_size);
+        if let Some(emb) = &self.embedding_layer {
+            emb.dequantize_row(token_id as usize, out);
+        } else {
+            let emb_offset = (token_id as usize) * hidden_size;
+            let emb_slice = &self.token_embeddings[emb_offset..emb_offset + hidden_size];
+            f16_to_f32_slice(emb_slice, out);
+        }
+    }
+
     /// The embedding and the layers: leaves the hidden state of the token in `scratchpad.x`.
     fn forward_hidden(&self, token_id: u32, pos: usize, kv_cache: &mut KVCache, scratchpad: &mut crate::scratchpad::InferenceScratchpad) {
         let hidden_size = self.config.hidden_size;
@@ -354,14 +397,8 @@ impl QuintritModel {
             return;
         }
 
-        // 1. Token Embedding lookup (F16 -> F32, or a dequantized Q2_0 row)
-        if let Some(LinearLayer::BlockScaled(emb)) = &self.embedding_layer {
-            emb.dequantize_row(token_id as usize, &mut scratchpad.x[..hidden_size]);
-        } else {
-            let emb_offset = (token_id as usize) * hidden_size;
-            let emb_slice = &self.token_embeddings[emb_offset..emb_offset + hidden_size];
-            f16_to_f32_slice(emb_slice, &mut scratchpad.x[..hidden_size]);
-        }
+        // 1. Token Embedding lookup (F16 -> F32, or dequantized Q2_0 / Q8_0 / Q4_0 / Q6_K / BF16 row)
+        self.embed_row_f32(token_id, &mut scratchpad.x[..hidden_size]);
 
         // 2. Pass sequentially through all transformer blocks
         for (layer_idx, block) in self.blocks.iter().enumerate() {
@@ -397,6 +434,8 @@ impl QuintritModel {
             let nb = hidden_size / 32;
             quantize_q8_0(&scratchpad.x_final[..hidden_size], &mut scratchpad.q8_qs[..hidden_size], &mut scratchpad.q8_d[..nb]);
             lm_head_layer.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], logits);
+        } else if let Some(lm_head_layer) = self.lm_head.as_ref().filter(|l| l.is_dense_quant()) {
+            lm_head_layer.forward_f32(&scratchpad.x_final[..hidden_size], logits);
         } else if let Some(lm_head_layer) = &self.lm_head {
             let act_scale = quantize_activations_int8_with_range(
                 &scratchpad.x_final[..hidden_size],

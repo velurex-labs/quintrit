@@ -232,3 +232,111 @@ fn simd_q8_0_dot_equals_its_definition() {
         assert_eq!(dot_q8_0(&w, &wd, &w, &ad).to_bits(), dot_q8_0_scalar(&w, &wd, &w, &ad).to_bits(), "extreme {blocks}");
     }
 }
+
+#[test]
+fn simd_q4_0_and_q6_k_dot_equal_their_definitions() {
+    use quintrit_runtime::quant::{
+        dot_q4_0_q8_0, dot_q4_0_q8_0_scalar, dot_q6_k_q8_k, dot_q6_k_q8_k_scalar, quantize_q8_k,
+        Q4_0Layer, Q6KLayer, Q8Layer, Bf16Layer, F16Layer,
+    };
+    let mut r = Rng(17);
+
+    for blocks in [1usize, 2, 3, 7, 16, 33] {
+        let n = 32 * blocks;
+        let w: Vec<u8> = (0..n / 2).map(|k| ((r.next().abs() * 255.0) as u8).wrapping_add(k as u8)).collect();
+        let a: Vec<i8> = (0..n).map(|_| ((r.next() * 127.0) as i32).clamp(-128, 127) as i8).collect();
+        let wd: Vec<f32> = (0..blocks).map(|_| r.next() * 0.05).collect();
+        let ad: Vec<f32> = (0..blocks).map(|_| r.next() * 0.25).collect();
+        assert_eq!(
+            dot_q4_0_q8_0(&w, &wd, &a, &ad).to_bits(),
+            dot_q4_0_q8_0_scalar(&w, &wd, &a, &ad).to_bits(),
+            "q4_0 {blocks}"
+        );
+    }
+
+    for nb in [1usize, 2, 3, 5] {
+        let n = 256 * nb;
+        let mut x: Vec<f32> = (0..n).map(|_| r.next() * 4.0).collect();
+        if nb >= 2 {
+            x[256..512].fill(0.0);
+        }
+        let mut a_qs = vec![0i8; n];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(&x, &mut a_qs, &mut a_bsums, &mut a_d);
+
+        let w_ql: Vec<u8> = (0..nb * 128).map(|k| ((k * 37) as u8) ^ 0xA5).collect();
+        let w_qh: Vec<u8> = (0..nb * 64).map(|k| ((k * 53) as u8) ^ 0x5A).collect();
+        let w_sc: Vec<i8> = (0..nb * 16).map(|k| ((k as i32 * 19 % 127) - 63) as i8).collect();
+        let w_d: Vec<f32> = (0..nb).map(|_| r.next() * 0.03).collect();
+
+        assert_eq!(
+            dot_q6_k_q8_k(&w_ql, &w_qh, &w_sc, &w_d, &a_qs, &a_bsums, &a_d).to_bits(),
+            dot_q6_k_q8_k_scalar(&w_ql, &w_qh, &w_sc, &w_d, &a_qs, &a_bsums, &a_d).to_bits(),
+            "q6_k {nb}"
+        );
+    }
+
+    // Smoke-check dequantize_row vs forward_f32 across all dense quantized layer types.
+    let (rows, cols) = (8usize, 256usize);
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.013).sin()).collect();
+    let f16_bytes: Vec<u8> = (0..rows * cols)
+        .flat_map(|i| f32_to_f16(((i as f32) * 0.021).cos()).to_le_bytes())
+        .collect();
+    let bf16_bytes: Vec<u8> = (0..rows * cols)
+        .flat_map(|i| f32_to_bf16(((i as f32) * 0.021).cos()).to_le_bytes())
+        .collect();
+    let q8_bytes: Vec<u8> = (0..rows * (cols / 32))
+        .flat_map(|b| {
+            let mut blk = Vec::with_capacity(34);
+            blk.extend_from_slice(&f32_to_f16(0.05 * ((b % 5 + 1) as f32)).to_le_bytes());
+            for j in 0..32 {
+                blk.push((((b + j * 7) % 120) as i32 - 60) as i8 as u8);
+            }
+            blk
+        })
+        .collect();
+    let q4_bytes: Vec<u8> = (0..rows * (cols / 32))
+        .flat_map(|b| {
+            let mut blk = Vec::with_capacity(18);
+            blk.extend_from_slice(&f32_to_f16(0.1 * ((b % 4 + 1) as f32)).to_le_bytes());
+            for j in 0..16 {
+                blk.push((((j + b) % 16) as u8) | ((((j * 3 + b) % 16) as u8) << 4));
+            }
+            blk
+        })
+        .collect();
+    let q6_bytes: Vec<u8> = (0..rows * (cols / 256))
+        .flat_map(|b| {
+            let mut blk = vec![0u8; 210];
+            for j in 0..128 {
+                blk[j] = ((b + j * 11) & 0xFF) as u8;
+            }
+            for j in 0..64 {
+                blk[128 + j] = ((b * 3 + j * 13) & 0xFF) as u8;
+            }
+            for j in 0..16 {
+                blk[192 + j] = (((j as i32 * 5 + b as i32) % 60) - 30) as i8 as u8;
+            }
+            blk[208..210].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+            blk
+        })
+        .collect();
+
+    let f16_l = F16Layer::from_f16_bytes(&f16_bytes, rows, cols, 2).unwrap();
+    let bf16_l = Bf16Layer::from_bf16_bytes(&bf16_bytes, rows, cols, 2).unwrap();
+    let q8_l = Q8Layer::from_q8_0(&q8_bytes, rows, cols, 2).unwrap();
+    let q4_l = Q4_0Layer::from_q4_0(&q4_bytes, rows, cols, 2).unwrap();
+    let q6_l = Q6KLayer::from_q6_k(&q6_bytes, rows, cols, 2).unwrap();
+
+    for (name, fwd, deq) in [
+        ("f16", { let mut o = vec![0.0; rows]; f16_l.forward_f32(&x, &mut o); o }, { let mut d = vec![0.0; cols]; f16_l.dequantize_row(3, &mut d); d }),
+        ("bf16", { let mut o = vec![0.0; rows]; bf16_l.forward_f32(&x, &mut o); o }, { let mut d = vec![0.0; cols]; bf16_l.dequantize_row(3, &mut d); d }),
+        ("q8_0", { let mut o = vec![0.0; rows]; q8_l.forward_f32(&x, &mut o); o }, { let mut d = vec![0.0; cols]; q8_l.dequantize_row(3, &mut d); d }),
+        ("q4_0", { let mut o = vec![0.0; rows]; q4_l.forward_f32(&x, &mut o); o }, { let mut d = vec![0.0; cols]; q4_l.dequantize_row(3, &mut d); d }),
+        ("q6_k", { let mut o = vec![0.0; rows]; q6_l.forward_f32(&x, &mut o); o }, { let mut d = vec![0.0; cols]; q6_l.dequantize_row(3, &mut d); d }),
+    ] {
+        let exact = dot64(&deq, &x);
+        assert!((fwd[3] as f64 - exact).abs() < 0.25, "{name}: got {} vs exact {exact}", fwd[3]);
+    }
+}

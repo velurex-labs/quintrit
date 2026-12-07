@@ -29,6 +29,11 @@ pub struct AttentionBlock {
     q_norm: Option<Vec<f32>>,
     /// RMSNorm weights applied to every key head before RoPE (`attn_k_norm`, `head_dim` values).
     k_norm: Option<Vec<f32>>,
+    /// Optional projection biases (`attn_{q,k,v,output}.bias`).
+    q_bias: Option<Vec<f32>>,
+    k_bias: Option<Vec<f32>>,
+    v_bias: Option<Vec<f32>>,
+    o_bias: Option<Vec<f32>>,
     /// Accumulate the attention values in FP32 (llama.cpp) instead of FP16 (bitnet.cpp).
     f32_values: bool,
 }
@@ -67,6 +72,10 @@ impl AttentionBlock {
             scale_factor,
             q_norm: None,
             k_norm: None,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            o_bias: None,
             f32_values: config.numerics == Numerics::LlamaCpp,
         }
     }
@@ -77,6 +86,35 @@ impl AttentionBlock {
         assert_eq!(k_norm.len(), self.head_dim, "attn_k_norm length");
         self.q_norm = Some(q_norm);
         self.k_norm = Some(k_norm);
+        self
+    }
+
+    /// Attaches optional 1D biases added after the Q, K, V, and output projections (e.g., Qwen2 / Qwen2.5).
+    pub fn with_biases(
+        mut self,
+        q_bias: Option<Vec<f32>>,
+        k_bias: Option<Vec<f32>>,
+        v_bias: Option<Vec<f32>>,
+        o_bias: Option<Vec<f32>>,
+    ) -> Self {
+        let q_dim = self.num_q_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        if let Some(ref b) = q_bias {
+            assert_eq!(b.len(), q_dim, "attn_q.bias length");
+        }
+        if let Some(ref b) = k_bias {
+            assert_eq!(b.len(), kv_dim, "attn_k.bias length");
+        }
+        if let Some(ref b) = v_bias {
+            assert_eq!(b.len(), kv_dim, "attn_v.bias length");
+        }
+        if let Some(ref b) = o_bias {
+            assert_eq!(b.len(), self.hidden_size, "attn_output.bias length");
+        }
+        self.q_bias = q_bias;
+        self.k_bias = k_bias;
+        self.v_bias = v_bias;
+        self.o_bias = o_bias;
         self
     }
 
@@ -120,8 +158,20 @@ impl AttentionBlock {
         kv_cache: &mut KVCache,
         scratchpad: &mut crate::scratchpad::InferenceScratchpad,
     ) {
-        if self.q_proj.is_block_scaled() {
+        if self.q_proj.is_block_scaled()
+            && self.k_proj.is_block_scaled()
+            && self.v_proj.is_block_scaled()
+            && self.o_proj.is_block_scaled()
+        {
             self.forward_block_scaled(layer_idx, pos, kv_cache, scratchpad);
+            return;
+        }
+        if !self.q_proj.is_per_tensor_ternary()
+            || !self.k_proj.is_per_tensor_ternary()
+            || !self.v_proj.is_per_tensor_ternary()
+            || !self.o_proj.is_per_tensor_ternary()
+        {
+            self.forward_mixed(layer_idx, pos, kv_cache, scratchpad);
             return;
         }
         let hidden_size = self.hidden_size;
@@ -185,6 +235,24 @@ impl AttentionBlock {
             num_threads,
         );
 
+        // 2b. Optional Q/K/V biases and per-head QK-Norm before RoPE
+        apply_bias(&mut scratchpad.q[..q_dim], self.q_bias.as_deref());
+        apply_bias(&mut scratchpad.k[..kv_dim], self.k_bias.as_deref());
+        apply_bias(&mut scratchpad.v[..kv_dim], self.v_bias.as_deref());
+        if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
+            let hd = self.head_dim;
+            for h in 0..self.num_q_heads {
+                let head = &mut scratchpad.q[h * hd..(h + 1) * hd];
+                scratchpad.head_acc[..hd].copy_from_slice(head);
+                rms_norm(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
+            }
+            for h in 0..self.num_kv_heads {
+                let head = &mut scratchpad.k[h * hd..(h + 1) * hd];
+                scratchpad.head_acc[..hd].copy_from_slice(head);
+                rms_norm(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
+            }
+        }
+
         // 3. Apply RoPE rotary positional embeddings to Q and K
         apply_rope(
             &mut scratchpad.q[..q_dim],
@@ -234,6 +302,7 @@ impl AttentionBlock {
             o_act_scale,
             &mut scratchpad.attn_out[..hidden_size],
         );
+        apply_bias(&mut scratchpad.attn_out[..hidden_size], self.o_bias.as_deref());
     }
 
 
@@ -271,6 +340,9 @@ impl AttentionBlock {
         self.q_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.q[..q_dim]);
         self.k_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.k[..kv_dim]);
         self.v_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.v[..kv_dim]);
+        apply_bias(&mut scratchpad.q[..q_dim], self.q_bias.as_deref());
+        apply_bias(&mut scratchpad.k[..kv_dim], self.k_bias.as_deref());
+        apply_bias(&mut scratchpad.v[..kv_dim], self.v_bias.as_deref());
 
         if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
             let hd = self.head_dim;
@@ -312,6 +384,67 @@ impl AttentionBlock {
         let nq = q_dim / 32;
         quantize_q8_0(o_in, &mut scratchpad.q8_qs[..q_dim], &mut scratchpad.q8_d[..nq]);
         self.o_proj.forward_q8(&scratchpad.q8_qs[..q_dim], &scratchpad.q8_d[..nq], &mut scratchpad.attn_out[..hidden_size]);
+        apply_bias(&mut scratchpad.attn_out[..hidden_size], self.o_bias.as_deref());
+    }
+
+    /// Forward pass for mixed-precision or dense-quantized projections (`Q8_0`, `Q4_0`, `Q6_K`, `BF16`, `F16`, or
+    /// mixed ternary + dense projections in one block).
+    fn forward_mixed(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        kv_cache: &mut KVCache,
+        scratchpad: &mut crate::scratchpad::InferenceScratchpad,
+    ) {
+        let hidden_size = self.hidden_size;
+        let q_dim = self.num_q_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+
+        self.q_proj.forward_f32(&scratchpad.x_norm[..hidden_size], &mut scratchpad.q[..q_dim]);
+        self.k_proj.forward_f32(&scratchpad.x_norm[..hidden_size], &mut scratchpad.k[..kv_dim]);
+        self.v_proj.forward_f32(&scratchpad.x_norm[..hidden_size], &mut scratchpad.v[..kv_dim]);
+        apply_bias(&mut scratchpad.q[..q_dim], self.q_bias.as_deref());
+        apply_bias(&mut scratchpad.k[..kv_dim], self.k_bias.as_deref());
+        apply_bias(&mut scratchpad.v[..kv_dim], self.v_bias.as_deref());
+
+        if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
+            let hd = self.head_dim;
+            for h in 0..self.num_q_heads {
+                let head = &mut scratchpad.q[h * hd..(h + 1) * hd];
+                scratchpad.head_acc[..hd].copy_from_slice(head);
+                rms_norm(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
+            }
+            for h in 0..self.num_kv_heads {
+                let head = &mut scratchpad.k[h * hd..(h + 1) * hd];
+                scratchpad.head_acc[..hd].copy_from_slice(head);
+                rms_norm(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
+            }
+        }
+
+        apply_rope(
+            &mut scratchpad.q[..q_dim],
+            &mut scratchpad.k[..kv_dim],
+            pos,
+            self.num_q_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            &self.rope,
+        );
+
+        f32_to_f16_slice(&scratchpad.k[..kv_dim], &mut scratchpad.k_f16[..kv_dim]);
+        f32_to_f16_slice(&scratchpad.v[..kv_dim], &mut scratchpad.v_f16[..kv_dim]);
+        kv_cache.append(layer_idx, pos, &scratchpad.k_f16[..kv_dim], &scratchpad.v_f16[..kv_dim]);
+
+        let seq_len = pos + 1;
+        self.attend_all_heads(layer_idx, seq_len, self.scale_factor, kv_cache, scratchpad);
+
+        if let Some(sub_norm) = &self.attn_sub_norm {
+            rms_norm(&scratchpad.attn_out[..q_dim], sub_norm, self.rms_norm_eps, &mut scratchpad.attn_sub_buf[..q_dim]);
+        } else {
+            scratchpad.attn_sub_buf[..q_dim].copy_from_slice(&scratchpad.attn_out[..q_dim]);
+        }
+        self.o_proj.forward_f32(&scratchpad.attn_sub_buf[..q_dim], &mut scratchpad.attn_out[..hidden_size]);
+        apply_bias(&mut scratchpad.attn_out[..hidden_size], self.o_bias.as_deref());
     }
 
     /// [`AttentionBlock::forward_with_scratchpad`] for the `tokens` normalized hidden states in `s.x_norm`, which stand
@@ -358,19 +491,23 @@ impl AttentionBlock {
             }
         }
 
-        // 2. Per-head norms (block-scaled models), RoPE and the FP16 copies of every token.
-        let norms = if block_scaled { self.q_norm.as_ref().zip(self.k_norm.as_ref()) } else { None };
+        // 2. Optional Q/K/V biases, per-head norms, RoPE and the FP16 copies of every token.
+        let norms = self.q_norm.as_ref().zip(self.k_norm.as_ref());
+        let (qb, kb, vb) = (self.q_bias.as_deref(), self.k_bias.as_deref(), self.v_bias.as_deref());
         pool.install(|| {
             s.q[..tokens * q_dim]
                 .par_chunks_mut(q_dim)
                 .zip(s.k.par_chunks_mut(kv_dim))
                 .zip(s.k_f16.par_chunks_mut(kv_dim))
                 .zip(s.v_f16.par_chunks_mut(kv_dim))
-                .zip(s.v.par_chunks(kv_dim))
+                .zip(s.v.par_chunks_mut(kv_dim))
                 .zip(s.head_acc.par_chunks_mut(q_dim))
                 .zip(s.q_f16.par_chunks_mut(q_dim))
                 .enumerate()
                 .for_each(|(t, ((((((q, k), k16), v16), v), tmp), q16))| {
+                    apply_bias(q, qb);
+                    apply_bias(k, kb);
+                    apply_bias(v, vb);
                     if let Some((qn, kn)) = norms {
                         for (head, weights) in
                             q.chunks_exact_mut(hd).map(|q| (q, qn)).chain(k.chunks_exact_mut(hd).map(|k| (k, kn)))
@@ -443,6 +580,11 @@ impl AttentionBlock {
         } else {
             crate::layer::forward_batch_int8(&[&self.o_proj], outs, &s.acts, &s.act_scales[..tokens], tokens, threads);
         }
+        if let Some(ob) = self.o_bias.as_deref() {
+            pool.install(|| {
+                s.attn_out[..tokens * h].par_chunks_mut(h).for_each(|row| apply_bias(row, Some(ob)));
+            });
+        }
     }
 
     /// Total memory footprint of all attention weight matrices in bytes.
@@ -486,6 +628,16 @@ impl AttentionBlock {
     /// Accessor for Output projection layer.
     pub fn o_proj(&self) -> &LinearLayer {
         &self.o_proj
+    }
+}
+
+/// Adds an optional 1D bias vector elementwise to `dst`.
+#[inline]
+fn apply_bias(dst: &mut [f32], bias: Option<&[f32]>) {
+    if let Some(b) = bias {
+        for (y, &bi) in dst.iter_mut().zip(b.iter()) {
+            *y += bi;
+        }
     }
 }
 

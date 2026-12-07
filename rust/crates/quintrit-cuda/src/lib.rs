@@ -41,6 +41,7 @@ pub mod prefill_nemotron;
 pub mod prefill_q2;
 pub mod q2;
 pub mod profile;
+pub mod quant;
 
 pub use device::{
     device_count, Args, Arena, Device, DeviceBuffer, DeviceInfo, DevicePtr, Event, Function, Graph, GraphExec, Module, PinnedBuffer, Stream, Upload,
@@ -58,6 +59,7 @@ pub use prefill_layer::{AttentionBatchWorkspace, PrefillLayer};
 pub use prefill_nemotron::{expert_tile_bound, expert_tile_words, PrefillNemotron};
 pub use prefill_q2::{activation_pair_words, PrefillQ2, EXPERT_TILE_ENTRIES};
 pub use profile::{DeviceProfile, GemvConfig, Role};
+pub use quant::{Q4_0Matrix, Q6KMatrix, QuantKernels};
 
 /// Compiles the Rust examples of the crate README as doctests, so that they cannot drift from the API.
 #[cfg(doctest)]

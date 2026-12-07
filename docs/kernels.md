@@ -5,7 +5,7 @@ weight. They differ in the instruction set and with it in the tile height of the
 
 | Kernel | Instruction set | Tile rows | CLI `--kernel` | C and C++ | Python |
 |---|---|---:|---|---|---|
-| `quintrit` | AVX2 (x86-64) or NEON (AArch64), with the ARMv8.2-A dot product where present | 32 | `quintrit` (default) | `QUINTRIT_KERNEL_SIMD32` | `"quintrit"` |
+| `quintrit` | AVX2 (x86-64), NEON (AArch64, with the ARMv8.2-A dot product where present), or RVV 1.0 (RISC-V 64; verified in QEMU) | 32 | `quintrit` (default) | `QUINTRIT_KERNEL_SIMD32` | `"quintrit"` |
 | `quintrit_512` | AVX-512 (BW and VBMI) on x86-64 | 64 | `quintrit_512` | `QUINTRIT_KERNEL_AVX512` | `"quintrit_512"` |
 | portable | none; runs the NEON code on AArch64 | 32 | – | `QUINTRIT_KERNEL_SCALAR` | – |
 
@@ -25,7 +25,7 @@ table kernel with one scale per tensor cannot apply per-block scales. The loader
 `ggml_vec_dot_q2_0_q8_0` bit for bit. It has an AVX-512 path (VL, VBMI and VNNI: the weights are decoded with byte
 permutes and the products formed with `vpdpbusd`; a 512-bit register holds both of ggml's accumulator chains, so it
 takes two activation blocks per step without changing the order of any sum), an AVX2 path, a NEON path (AArch64 with
-the dot product) and a portable path, which all give the same bits. The other numerical routines these models need
+the dot product), an RVV 1.0 path (RISC-V 64; verified in QEMU) and a portable path, which all give the same bits. The other numerical routines these models need
 (F32, BF16 and `Q8_0` dot products, the F16 x F32 attention dot product and value accumulation) have AVX-512 and NEON
 paths with the same property, and the `Q8_0` quantization of the activations and the Walsh-Hadamard transform have
 AVX-512 paths.
@@ -63,6 +63,7 @@ and do not approximate.
 | AVX2 | shifts and byte averages, 32 rows per register | `vpshufb` |
 | AVX-512 | shuffle-based decode of 64 rows per register | `vpermb` (VBMI) |
 | NEON | shifts and byte averages; with SVE2, one byte multiply high and a shift | `vqtbl` |
+| RVV 1.0 (RISC-V 64) | vector shifts and byte averages (verified in QEMU; not yet benchmarked on hardware) | `vrgather.vv` |
 
 The summing of the looked-up partial products differs by instruction set and by CPU class (for example, the NEON
 kernel has a variant that accumulates with the `FEAT_DotProd` instruction `vdotq_s32`, and the AVX-512 kernel can use
@@ -118,6 +119,7 @@ and for extreme activations including `-128`.
 - AArch64: NEON (part of the architecture); the dot product (`dotprod`) is used where present, and so is SVE2's byte
   multiply high: in the weight decode of the single-vector kernel on cores that also have `i8mm` (such as Neoverse N2),
   and in the batched prompt kernel of the same weights.
+- RISC-V 64: Vector extension (RVV 1.0, `VLEN >= 128`); verified in a Docker/QEMU emulator, not yet tested or benchmarked on real hardware.
 - Any other architecture: the portable kernel.
 - NVIDIA GPU (optional): compute capability 8.0 or newer, CUDA Toolkit 13.x to build.
 

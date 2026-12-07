@@ -25,6 +25,9 @@ pub use crate::simd::avx512::{
 #[cfg(target_arch = "aarch64")]
 use crate::simd::neon::{gemv_lut_block32_neon, gemv_lut_block64_neon};
 
+#[cfg(target_arch = "riscv64")]
+use crate::simd::rvv::{gemv_lut_block32_rvv, gemv_lut_block32_wide_rvv, rvv_supported};
+
 /// Deterministic slot mapping for Hash h34 in [0..15] -> (t3, t4) in {-1, 0, +1}
 pub const MAP_34: [(i8, i8); 16] = [
     (-1, -1), // Slot 0:  d3=0, d4=0
@@ -306,6 +309,13 @@ pub fn build_activation_lut_into(activations: &[i8], cols: usize, qlut: &mut [i8
         build_activation_lut_neon(activations, cols, bytes_per_row, a2_offset, qlut);
     }
 
+    #[cfg(target_arch = "riscv64")]
+    if rvv_supported() {
+        crate::simd::rvv::build_activation_lut_2table(activations, cols, bytes_per_row, a2_offset, qlut);
+        qlut[a2_offset + bytes_per_row..total_len].fill(0);
+        return total_len;
+    }
+
     #[cfg(not(target_arch = "aarch64"))]
     {
         for c in 0..bytes_per_row {
@@ -540,6 +550,20 @@ pub fn gemv_lut_wide_1xn(
         return;
     }
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_supported() {
+            unsafe {
+                for b in 0..rows / 32 {
+                    let block_w = transformed_weights.as_ptr().add(b * (32 * bytes_per_row));
+                    let block_out = out.as_mut_ptr().add(b * 32);
+                    gemv_lut_block32_wide_rvv(block_w, lo.as_ptr(), hi.as_ptr(), bytes_per_row, block_out);
+                }
+            }
+            return;
+        }
+    }
+
     // Portable fallback: two kernel passes over cache-sized row blocks.
     #[allow(unreachable_code)]
     {
@@ -642,6 +666,20 @@ pub fn gemv_lut_1xn(
         return;
     }
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        if rvv_supported() {
+            unsafe {
+                for b in 0..num_blocks {
+                    let block_w = transformed_weights.as_ptr().add(b * (32 * bytes_per_row));
+                    let block_out = out.as_mut_ptr().add(b * 32);
+                    gemv_lut_block32_rvv(block_w, qlut.as_ptr(), bytes_per_row, block_out);
+                }
+            }
+            return;
+        }
+    }
+
     #[allow(unreachable_code)]
     {
         for b in 0..num_blocks {
@@ -724,6 +762,20 @@ pub fn gemv_lut_parallel(
                         }
                     }
                     return;
+                }
+
+                #[cfg(target_arch = "riscv64")]
+                {
+                    if rvv_supported() {
+                        unsafe {
+                            for b in 0..b_count {
+                                let block_w = thread_w.as_ptr().add(b * (32 * bytes_per_row));
+                                let block_out = out_chunk.as_mut_ptr().add(b * 32);
+                                gemv_lut_block32_rvv(block_w, qlut_ptr, bytes_per_row, block_out);
+                            }
+                        }
+                        return;
+                    }
                 }
 
                 #[allow(unreachable_code)]

@@ -327,3 +327,33 @@ fn damaged_files_never_panic() {
     }
     assert!(opened > 0 && rejected > 0, "the fuzz mix should hit both outcomes (opened {opened}, rejected {rejected})");
 }
+
+#[test]
+fn q2_0_and_q8_0_tensor_metadata() {
+    let dir = TempDir::new("gguf-q2");
+    let file = dir.path("hybrid.gguf");
+    write_hybrid_model(&file, 1, Hybrid::Qwen35, CONTEXT);
+    let h = open(&file).unwrap();
+
+    let out = tensor_info(h, "output.weight");
+    assert_eq!(out.ggml_type, QUINTRIT_GGML_Q2_0);
+    assert_eq!(from_c(out.type_name), "Q2_0");
+    assert_eq!(out.is_ternary, 0);
+    assert_eq!(out.data_bytes, (HIDDEN * VOCAB / 64 * 18) as u64);
+    let mut ptr: *const u8 = null();
+    let mut n = 0usize;
+    expect_status(unsafe { quintrit_gguf_tensor_data(h, cstr("output.weight").as_ptr(), &mut ptr, &mut n) }, QUINTRIT_OK);
+    assert_eq!(n, out.data_bytes as usize);
+    assert!(!ptr.is_null());
+
+    let emb = tensor_info(h, "token_embd.weight");
+    assert_eq!(emb.ggml_type, QUINTRIT_GGML_Q8_0);
+    assert_eq!(from_c(emb.type_name), "Q8_0");
+    assert_eq!(emb.is_ternary, 0);
+    assert_eq!(emb.data_bytes, (HIDDEN * VOCAB / 32 * 34) as u64);
+    expect_status(unsafe { quintrit_gguf_tensor_data(h, cstr("token_embd.weight").as_ptr(), &mut ptr, &mut n) }, QUINTRIT_OK);
+    assert_eq!(n, emb.data_bytes as usize);
+    assert!(!ptr.is_null());
+
+    expect_status(unsafe { quintrit_gguf_close(h) }, QUINTRIT_OK);
+}

@@ -11,7 +11,7 @@ categories = ["web-programming::http-server", "command-line-utilities"]
 description = "HTTP server with an OpenAI-compatible API for the Quintrit inference runtime"
 
 [dependencies]
-quintrit-runtime = { path = "../quintrit-runtime", version = "0.3.0" }
+quintrit-runtime = { path = "../quintrit-runtime", version = "0.4.0" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 tokio = { version = "1.44", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "0.7", features = ["cors"] }
@@ -21,7 +21,7 @@ serde_json = "1.0"
 
 [dev-dependencies]
 # The tests write small synthetic GGUF models and run the server on a runtime of their own.
-quintrit-format = { path = "../quintrit-format", version = "0.3.0" }
+quintrit-format = { path = "../quintrit-format", version = "0.4.0" }
 
 [features]
 default = []

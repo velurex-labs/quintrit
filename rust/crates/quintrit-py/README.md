@@ -97,8 +97,9 @@ Supported ternary tensor types: `I2_S`, `TQ1_0`, `TQ2_0`. GGUF stores dimensions
 is in numpy order (`(rows, cols)`), `TensorInfo.ggml_shape` is the stored order. The file is memory-mapped;
 `close()` (or leaving the `with` block) unmaps it. GGUF is the only file format that is read.
 
-The block-scaled `Q2_0` tensors (the Ternary Bonsai and Ternary Nemotron models) are not read at this level: `is_ternary`
-is `False` for them and `dtype` reads `UNKNOWN(42)`. The runtime level runs these models.
+The block-scaled `Q2_0` tensors (the Ternary Bonsai and Ternary Nemotron models) are listed with `dtype == "Q2_0"` and
+`nbytes` and can be read as raw bytes with `read_raw`, while `is_ternary` is `False` and `read_trits` / `transcode` do
+not decode them. The runtime level runs these models.
 
 ### Runtime
 

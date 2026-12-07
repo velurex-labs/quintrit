@@ -5,8 +5,8 @@ The code of Quintrit. Overview, documentation and examples are in the [repositor
 
 | Crate | Content |
 |---|---|
-| [`quintrit-core`](crates/quintrit-core/README.md) | Kernels: velurex encoding, activation tables, tiled layouts, SIMD GEMV (AVX2, AVX-512, NEON, portable), threading |
-| [`quintrit-format`](crates/quintrit-format/README.md) | GGUF reader, ternary tensor decoders (`I2_S`, `TQ1_0`, `TQ2_0`), transcoder into the tiled layout |
+| [`quintrit-core`](crates/quintrit-core/README.md) | Kernels: velurex encoding, activation tables, tiled layouts, SIMD GEMV (AVX2, AVX-512, NEON/SVE2, RVV 1.0, portable), threading |
+| [`quintrit-format`](crates/quintrit-format/README.md) | GGUF reader, ternary tensor decoders (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`), transcoder into the tiled layout |
 | [`quintrit-bitnet`](crates/quintrit-bitnet/README.md) | Rust transcription of the 4-trit BitNet kernels, the baseline for kernel comparisons (Rust only) |
 | [`quintrit-runtime`](crates/quintrit-runtime/README.md) | Transformer engine, KV cache, tokenizer, sampling and the `quintrit` command-line tool |
 | [`quintrit-c`](crates/quintrit-c/README.md) | C ABI (`quintrit_c` library, `include/quintrit.h`) and the C++ wrapper `include/quintrit.hpp` |
@@ -41,8 +41,8 @@ other kernel and is checked against the same ground truth. Floating-point primit
 an `f64` evaluation within a stated tolerance instead.
 
 The numerical primitives of the runtime (half-precision dot product and multiply-add, SiLU and SwiGLU, softmax, RMSNorm)
-perform the same arithmetic on AVX2 and on NEON; their unit tests print checksums that must be equal on x86-64 and
-AArch64.
+perform the same arithmetic on AVX2, NEON and RISC-V; their unit tests print checksums that must be equal across
+architectures.
 
 ## Benchmarks
 

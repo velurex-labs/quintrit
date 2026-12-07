@@ -14,8 +14,7 @@ use crate::kv_cache::KVCache;
 use crate::layer::{forward_batch_int8, forward_batch_q8, LinearLayer};
 use crate::model::{QuintritModel, TransformerBlock};
 use crate::ops::{
-    add_residual, elementwise_mul, f16_to_f32_slice, quantize_activations_int8_with_range, quantize_q8_0, relu2,
-    rms_norm, swiglu,
+    add_residual, elementwise_mul, quantize_activations_int8_with_range, quantize_q8_0, relu2, rms_norm, swiglu,
 };
 use rayon::prelude::*;
 
@@ -115,15 +114,17 @@ impl QuintritModel {
         if self.blocks.is_empty() {
             return false;
         }
-        let layers = self.blocks.iter().flat_map(|b| b.projections());
         let mut int8 = false;
         let mut q8 = false;
-        for layer in layers {
-            if !layer.supports_batch() {
+        for block in &self.blocks {
+            let projs = block.projections();
+            let all_q2 = projs.iter().all(|l| l.is_block_scaled() && l.supports_batch());
+            let all_i8 = projs.iter().all(|l| l.is_per_tensor_ternary() && l.supports_batch());
+            if !all_q2 && !all_i8 {
                 return false;
             }
-            int8 |= !layer.is_block_scaled();
-            q8 |= layer.is_block_scaled();
+            int8 |= all_i8;
+            q8 |= all_q2;
         }
         (!int8 || quintrit_core::batch::BatchKernel::best().is_some())
             && (!q8 || quintrit_core::block_scaled::batch_is_vectorized())
@@ -170,14 +171,9 @@ impl QuintritModel {
         }
     }
 
-    /// The embedding of `token` (F16 row, or a dequantized `Q2_0` row).
+    /// The embedding of `token` (F16 row, or dequantized quantized row).
     fn embed_into(&self, token: u32, x: &mut [f32]) {
-        if let Some(LinearLayer::BlockScaled(emb)) = &self.embedding_layer {
-            emb.dequantize_row(token as usize, x);
-        } else {
-            let offset = token as usize * x.len();
-            f16_to_f32_slice(&self.token_embeddings[offset..offset + x.len()], x);
-        }
+        self.embed_row_f32(token, x);
     }
 }
 

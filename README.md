@@ -21,7 +21,8 @@ curl -L -o model.gguf https://huggingface.co/prism-ml/Ternary-Bonsai-1.7B-gguf/r
 ./quintrit-linux-x86_64/quintrit --model model.gguf --prompt "What is ternary computing?" --chat-template --max-tokens 100
 ```
 
-The same program also chats (`--chat`) and measures the speed of your machine (`--bench`). The step-by-step walkthrough
+The same program also chats (`--chat`), measures the speed of your machine (`--bench`), and checks whether a GGUF file is
+supported before loading its weights (`inspect` / `--check`). The step-by-step walkthrough
 for Linux, ARM and Windows is in [`examples/cli/`](examples/cli/README.md). From release 0.3.0 on the same archive
 holds `quintrit-server`, an [HTTP server with an OpenAI-compatible API](docs/guides/server.md).
 
@@ -33,7 +34,8 @@ holds `quintrit-server`, an [HTTP server with an OpenAI-compatible API](docs/gui
   single slow core the arithmetic can become the limit; the [benchmarks](docs/benchmarks.md) show where.) Kernels for
   AVX2, AVX-512 and ARM NEON are chosen when the program starts. [How it works](docs/how-it-works.md)
 - **Reads the models you already have.** Standard GGUF files (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`) are loaded directly:
-  BitNet b1.58, Falcon3 and Falcon-E, Llama 3 1.58, Qwen3-based Ternary Bonsai and Nemotron-H.
+  BitNet b1.58, Falcon3 and Falcon-E, Llama 3 1.58, Qwen2, Qwen3-based Ternary Bonsai and Nemotron-H
+  ([compatibility matrix](docs/gguf-compatibility.md)).
 - **Exact.** On the same operating system the results are bit-identical on AVX2, AVX-512, NEON and the GPU, and match
   the reference implementations on that system token for token. Between Windows and Linux, whose math libraries differ,
   the generated text can differ ([details](docs/kernels.md#reproducible-text)). A faster kernel never trades away
@@ -100,6 +102,7 @@ number, are in [`model_benchmarks/`](model_benchmarks/README.md).
 |---|---|---|
 | Linux x86-64 (AVX2, AVX-512) | yes | yes |
 | Linux ARM64 (NEON; tested on Raspberry Pi 5 and Neoverse-N2) | yes | yes |
+| Linux RISC-V 64 (RVV 1.0) | build from source; verified in QEMU, not yet tested on hardware | build from source; not tested yet |
 | Windows x86-64 | yes | yes |
 | macOS (Apple silicon, Intel) | build from source; not tested yet | not tested yet |
 | NVIDIA GPU (compute capability 8.0 or newer) | build from source with the CUDA toolkit ([guide](docs/guides/gpu.md)) | build from source |
@@ -123,6 +126,7 @@ Good to know:
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Kernel comparisons, memory ceilings and how to reproduce the measurements |
 | [`docs/velurex-encoding.md`](docs/velurex-encoding.md) | The exact definition of the encoding |
 | [`docs/architecture.md`](docs/architecture.md), [`docs/kernels.md`](docs/kernels.md), [`docs/simd-decode.md`](docs/simd-decode.md) | Crates, kernels and the instruction sequences |
+| [`docs/gguf-compatibility.md`](docs/gguf-compatibility.md) | Supported GGUF architectures, tensor types, tokenizers and preflight checks |
 
 To build from source (Rust 1.98 or newer): `cd rust && cargo test --workspace` runs the tests, which need no model and no
 network, and `cargo build --release -p quintrit-runtime --bin quintrit` builds the program.
@@ -133,7 +137,7 @@ Planned, in no particular order:
 
 - macOS and Apple silicon: tests, wheels, program archives and benchmarks.
 - A pre-tiled weight format with direct memory mapping, so that a model loads without conversion.
-- RISC-V kernels for processors with the vector extension (RVV 1.0).
+- RISC-V (RVV 1.0): verification and benchmarks on real hardware (the inference kernels are implemented and verified in a Docker/QEMU emulator, not yet measured on physical RISC-V silicon).
 - Faster kernels for the block-scaled `Q2_0` models on the NVIDIA GPU, and further GPU backends.
 - Energy per generated token on edge devices.
 - Hardware-level implementations (FPGA prototypes, ASIC designs) that use the division-free decoding.

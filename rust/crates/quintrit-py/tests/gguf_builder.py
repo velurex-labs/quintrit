@@ -14,7 +14,7 @@ from typing import Any, Sequence
 import numpy as np
 
 # GGML type ids (see quintrit_format::gguf)
-F32, F16, TQ2_0, I2_S = 0, 1, 35, 36
+F32, F16, Q8_0, BF16, TQ2_0, I2_S, Q2_0 = 0, 1, 8, 30, 35, 36, 42
 
 ALIGNMENT = 32
 

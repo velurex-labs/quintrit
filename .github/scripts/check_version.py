@@ -3,7 +3,7 @@
 
 Usage (from the repository root):
 
-    python .github/scripts/check_version.py [v0.3.0]
+    python .github/scripts/check_version.py [v0.4.0]
 
 The version of the workspace (`rust/Cargo.toml`, `[workspace.package]`) is the reference. The Python package
 (`rust/crates/quintrit-py/Cargo.toml`) and every `version = "..."` requirement on a sibling crate in a `path`

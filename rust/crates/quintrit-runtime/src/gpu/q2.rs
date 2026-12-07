@@ -2,7 +2,7 @@
 //! of every projection are quantized in blocks of 32 (`Q8_0`) on the device, and the attention follows upstream llama.cpp (F32 query and value accumulator).
 //! Every kernel is bit-identical to the CPU runtime (`quintrit-cuda`, `kernels/q2.cu` and the F32 variant of the attention in `kernels/layer.cu`).
 
-use super::{err, GpuModel, GpuSession};
+use super::{check_gpu_table_type, err, load_gpu_head, upload_opt_f32, upload_qkv_bias, GpuHead, GpuModel, GpuSession};
 use crate::config::{ActivationType, ModelArchitecture, ModelConfig, Numerics};
 use crate::ops::{f16_to_f32, f32_to_f16};
 use quintrit_cuda::{AttentionLayout, BlockScaledKernels, BlockScaledMatrix, Device, DeviceBuffer, RopeKvLayout, RopeMode as GpuRopeMode};
@@ -19,13 +19,17 @@ pub(super) struct Q2Layer {
     pub(super) ffn_norm: DeviceBuffer<f32>,
     pub(super) q_norm: Option<DeviceBuffer<f32>>,
     pub(super) k_norm: Option<DeviceBuffer<f32>>,
+    pub(super) attn_sub_norm: Option<DeviceBuffer<f32>>,
+    pub(super) ffn_sub_norm: Option<DeviceBuffer<f32>>,
+    pub(super) qkv_bias: Option<DeviceBuffer<f32>>,
+    pub(super) o_bias: Option<DeviceBuffer<f32>>,
 }
 
 /// The weights of a block-scaled model on the device.
 pub(super) struct Q2Weights {
     pub(super) layers: Vec<Q2Layer>,
-    out_norm: DeviceBuffer<f32>,
-    head: BlockScaledMatrix,
+    pub(super) out_norm: DeviceBuffer<f32>,
+    pub(super) head: GpuHead,
     pub(super) kernels: BlockScaledKernels,
 }
 
@@ -35,14 +39,16 @@ pub(super) struct Q2Buffers {
     qs: DeviceBuffer<i8>,
     ad: DeviceBuffer<f32>,
     qkv: DeviceBuffer<f32>,
+    attn_sub: Option<DeviceBuffer<f32>>,
     o_out: DeviceBuffer<f32>,
     gate_up: DeviceBuffer<f32>,
     v: DeviceBuffer<f32>,
+    ffn_sub: Option<DeviceBuffer<f32>>,
     down_out: DeviceBuffer<f32>,
 }
 
 impl Q2Buffers {
-    pub(super) fn new(device: &Device, config: &ModelConfig) -> Result<Q2Buffers, String> {
+    pub(super) fn new(device: &Device, config: &ModelConfig, has_attn_sub: bool, has_ffn_sub: bool) -> Result<Q2Buffers, String> {
         let (hidden, inter) = (config.hidden_size, config.intermediate_size);
         let q_dim = config.num_attention_heads * config.head_dim;
         let kv_dim = config.num_key_value_heads * config.head_dim;
@@ -52,9 +58,11 @@ impl Q2Buffers {
             qs: device.alloc_zeroed(widest).map_err(err)?,
             ad: device.alloc_zeroed(widest / 32).map_err(err)?,
             qkv: device.alloc_zeroed(q_dim + 2 * kv_dim).map_err(err)?,
+            attn_sub: if has_attn_sub { Some(device.alloc_zeroed(q_dim).map_err(err)?) } else { None },
             o_out: device.alloc_zeroed(hidden).map_err(err)?,
             gate_up: device.alloc_zeroed(2 * inter).map_err(err)?,
             v: device.alloc_zeroed(inter).map_err(err)?,
+            ffn_sub: if has_ffn_sub { Some(device.alloc_zeroed(inter).map_err(err)?) } else { None },
             down_out: device.alloc_zeroed(hidden).map_err(err)?,
         })
     }
@@ -62,7 +70,9 @@ impl Q2Buffers {
 
 /// Whether the file holds block-scaled weights.
 pub(super) fn is_block_scaled(gguf: &GgufFile) -> bool {
-    gguf.tensors.values().any(|t| t.tensor_type == GGML_TYPE_Q2_0)
+    gguf.tensors
+        .iter()
+        .any(|(name, t)| t.tensor_type == GGML_TYPE_Q2_0 && name != "token_embd.weight" && name != "output.weight")
 }
 
 /// Checks that the GPU decoder can run this block-scaled model; the error says why not.
@@ -73,12 +83,6 @@ pub(super) fn check_supported(config: &ModelConfig, gguf: &GgufFile) -> Result<(
     if config.numerics != Numerics::LlamaCpp {
         return Err("block-scaled models follow the llama.cpp numerics".into());
     }
-    if config.has_sub_norm {
-        return Err("block-scaled models with sub-layer normalization run on the CPU only".into());
-    }
-    if config.hidden_act != ActivationType::Silu {
-        return Err("block-scaled models with another activation than SwiGLU run on the CPU only".into());
-    }
     if !matches!(config.head_dim, 32 | 64 | 128 | 256) {
         return Err(format!("head dimension {} is not supported on the GPU (32, 64, 128 or 256)", config.head_dim));
     }
@@ -87,22 +91,28 @@ pub(super) fn check_supported(config: &ModelConfig, gguf: &GgufFile) -> Result<(
     }
     let q_dim = config.num_attention_heads * config.head_dim;
     for (what, n) in [("hidden size", config.hidden_size), ("attention width", q_dim), ("intermediate size", config.intermediate_size)] {
-        if n % 64 != 0 {
+        if !n.is_multiple_of(64) {
             return Err(format!("the {what} ({n}) must be a multiple of 64 for the block-scaled projections"));
         }
     }
-    if config.intermediate_size % 8 != 0 {
+    if !config.intermediate_size.is_multiple_of(8) {
         return Err("the intermediate size must be a multiple of 8".into());
     }
-    match gguf.tensors.get("token_embd.weight").map(|t| t.tensor_type) {
-        Some(GGML_TYPE_Q2_0) => {}
-        _ => return Err("token_embd.weight is not Q2_0; the GPU decoder needs a block-scaled embedding in a block-scaled model".into()),
-    }
-    if let Some(t) = gguf.tensors.get("output.weight") {
-        if t.tensor_type != GGML_TYPE_Q2_0 {
-            return Err("output.weight is not Q2_0; the GPU decoder needs a block-scaled head in a block-scaled model".into());
+    for l in 0..config.num_hidden_layers {
+        for proj in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+            let name = format!("blk.{l}.{proj}.weight");
+            if let Some(t) = gguf.tensors.get(&name) {
+                if t.tensor_type != GGML_TYPE_Q2_0 {
+                    return Err("mixed-precision transformer block projections run on the CPU only".into());
+                }
+            }
         }
     }
+    if !gguf.tensors.contains_key("token_embd.weight") {
+        return Err("Missing token_embd.weight".into());
+    }
+    check_gpu_table_type(gguf, "token_embd.weight", config.hidden_size)?;
+    check_gpu_table_type(gguf, "output.weight", config.hidden_size)?;
     Ok(())
 }
 
@@ -146,7 +156,7 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
     let (hd, qh, kvh) = (config.head_dim, config.num_attention_heads, config.num_key_value_heads);
     let (q_dim, kv_dim) = (qh * hd, kvh * hd);
     let upload_f32 = |name: &str| -> Result<DeviceBuffer<f32>, String> {
-        let v = gguf.get_tensor_f32(name).ok_or_else(|| format!("Missing {name}"))?;
+        let v = gguf.get_tensor_f32_cast(name).ok_or_else(|| format!("Missing {name}"))?;
         device.upload(&v).map_err(err)
     };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
@@ -165,11 +175,15 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
             ffn_norm: upload_f32(&name("ffn_norm"))?,
             q_norm: if config.qk_norm { Some(upload_f32(&name("attn_q_norm"))?) } else { None },
             k_norm: if config.qk_norm { Some(upload_f32(&name("attn_k_norm"))?) } else { None },
+            attn_sub_norm: upload_opt_f32(device, gguf, &name("attn_sub_norm"), q_dim)?,
+            ffn_sub_norm: upload_opt_f32(device, gguf, &name("ffn_sub_norm"), inter)?,
+            qkv_bias: upload_qkv_bias(device, gguf, l, q_dim, kv_dim)?,
+            o_bias: upload_opt_f32(device, gguf, &format!("blk.{l}.attn_output.bias"), hidden)?,
         });
     }
     let out_norm = upload_f32("output_norm.weight")?;
     let head_name = if gguf.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
-    let head = matrix(device, gguf, &[head_name.to_string()], &[config.vocab_size], hidden)?;
+    let head = load_gpu_head(device, gguf, head_name, config.vocab_size, hidden)?;
     Ok(Q2Weights { layers, out_norm, head, kernels })
 }
 
@@ -185,7 +199,8 @@ impl GpuSession {
         let b = &self.buf;
         let (hidden, inter, hd) = (c.hidden_size, c.intermediate_size, c.head_dim);
         let (qh, kvh) = (c.num_attention_heads, c.num_key_value_heads);
-        let (q_dim, _kv_dim) = (qh * hd, kvh * hd);
+        let (q_dim, kv_dim) = (qh * hd, kvh * hd);
+        let qkv_rows = q_dim + 2 * kv_dim;
         let eps = c.rms_norm_eps;
         let attn_layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len: self.context, max_len: self.context };
         let mode = match c.rope.mode {
@@ -198,29 +213,50 @@ impl GpuSession {
             k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &q.xn, 0, 1, hidden, eps)?;
             k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
             k.gemv(st, &layer.qkv, &q.qs, &q.ad, &q.qkv)?;
+            if let Some(qb) = &layer.qkv_bias {
+                model.quant_k.add_bias_f32(st, &q.qkv, qb, qkv_rows, 1)?;
+            }
             if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
                 k.rms_norm_rows(st, &q.qkv, 0, qn, &q.qkv, 0, qh, hd, eps)?;
                 k.rms_norm_rows(st, &q.qkv, q_dim, kn, &q.qkv, q_dim, kvh, hd, eps)?;
             }
             k.rope_kv(st, rope_layout, &q.qkv, &model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
             model.layer.attention_f32(st, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.attn_ws)?;
-            k.quantize(st, &b.attn, &q.qs, &q.ad, q_dim)?;
+            let o_src = if let Some(sub) = &layer.attn_sub_norm {
+                let dst = q.attn_sub.as_ref().expect("attn_sub allocated");
+                k.rms_norm_rows(st, &b.attn, 0, sub, dst, 0, 1, q_dim, eps)?;
+                dst
+            } else {
+                &b.attn
+            };
+            k.quantize(st, o_src, &q.qs, &q.ad, q_dim)?;
             k.gemv(st, &layer.o, &q.qs, &q.ad, &q.o_out)?;
+            if let Some(ob) = &layer.o_bias {
+                model.quant_k.add_bias_f32(st, &q.o_out, ob, hidden, 1)?;
+            }
             k.add(st, &b.h, &q.o_out, hidden)?;
 
             k.rms_norm_rows(st, &b.h, 0, &layer.ffn_norm, &q.xn, 0, 1, hidden, eps)?;
             k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
             k.gemv(st, &layer.gate_up, &q.qs, &q.ad, &q.gate_up)?;
-            k.swiglu(st, &q.gate_up, &q.v, inter)?;
-            k.quantize(st, &q.v, &q.qs, &q.ad, inter)?;
+            match c.hidden_act {
+                ActivationType::Silu => k.swiglu(st, &q.gate_up, &q.v, inter)?,
+                ActivationType::Relu2 => model.quant_k.relu2_f32(st, &q.gate_up, &q.v, inter, 1)?,
+            }
+            let down_src = if let Some(sub) = &layer.ffn_sub_norm {
+                let dst = q.ffn_sub.as_ref().expect("ffn_sub allocated");
+                k.rms_norm_rows(st, &q.v, 0, sub, dst, 0, 1, inter, eps)?;
+                dst
+            } else {
+                &q.v
+            };
+            k.quantize(st, down_src, &q.qs, &q.ad, inter)?;
             k.gemv(st, &layer.down, &q.qs, &q.ad, &q.down_out)?;
             k.add(st, &b.h, &q.down_out, hidden)?;
         }
         if !head {
             return Ok(());
         }
-        k.rms_norm_rows(st, &b.h, 0, &w.out_norm, &q.xn, 0, 1, hidden, eps)?;
-        k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
-        k.gemv(st, &w.head, &q.qs, &q.ad, &b.logits)
+        self.enqueue_head(&w.head, &w.out_norm)
     }
 }

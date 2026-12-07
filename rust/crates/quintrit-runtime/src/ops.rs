@@ -410,6 +410,11 @@ pub fn silu(x: &[f32], out: &mut [f32]) {
         unsafe { silu_neon(x, out) };
         return;
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        silu_riscv(x, out);
+        return;
+    }
     #[allow(unreachable_code)]
     for i in 0..n {
         let v = x[i];
@@ -453,6 +458,11 @@ pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { swiglu_neon(gate, up, out) };
+        return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        swiglu_riscv(gate, up, out);
         return;
     }
     #[allow(unreachable_code)]
@@ -1193,6 +1203,10 @@ pub fn ggml_vec_dot_f16(x: &[u16], y: &[u16]) -> f32 {
     {
         return unsafe { ggml_vec_dot_f16_neon(x, y) };
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        return ggml_vec_dot_f16_riscv(x, y);
+    }
     #[allow(unreachable_code)]
     ggml_vec_dot_f16_scalar(x, y)
 }
@@ -1213,6 +1227,10 @@ pub fn vec_dot_f32_f16(q: &[f32], k_f16: &[u16]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { vec_dot_f32_f16_neon(q, k_f16) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        return vec_dot_f32_f16_riscv(q, k_f16);
     }
     #[allow(unreachable_code)]
     {
@@ -1290,6 +1308,11 @@ pub fn vec_mad_f32_f16(out: &mut [f32], v_f16: &[u16], scale: f32) {
         unsafe { vec_mad_f32_f16_neon(out, v_f16, scale) };
         return;
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        vec_mad_f32_f16_riscv(out, v_f16, scale);
+        return;
+    }
     #[allow(unreachable_code)]
     for i in 0..n {
         out[i] += f16_to_f32(v_f16[i]) * scale;
@@ -1332,6 +1355,10 @@ pub fn ggml_vec_soft_max_f32(x: &mut [f32], max: f32) -> f32 {
     #[cfg(target_arch = "aarch64")]
     {
         return unsafe { ggml_vec_soft_max_f32_neon(x, max) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        return ggml_vec_soft_max_f32_riscv(x, max);
     }
     #[allow(unreachable_code)]
     {
@@ -1396,6 +1423,11 @@ pub fn ggml_vec_mad_f16(y: &mut [u16], x: &[u16], v: f32) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { ggml_vec_mad_f16_neon(y, x, v) };
+        return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        ggml_vec_mad_f16_riscv(y, x, v);
         return;
     }
     #[allow(unreachable_code)]
@@ -1483,6 +1515,183 @@ unsafe fn ggml_vec_scale_f16_avx2(y: &mut [u16], v: f32) {
         let fy = f16_to_f32(y[i]);
         y[i] = f32_to_f16(fy * v);
         i += 1;
+    }
+}
+
+// ============================================================================
+// RISC-V bit-exact primitives matching AVX2 / NEON operation order
+// ============================================================================
+
+/// Scalar lane-wise `ggml_v_expf` matching [`ggml_v_expf_avx2`] and [`ggml_v_expf_neon`] bit for bit.
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn ggml_v_expf_scalar(x: f32) -> f32 {
+    let r = f32::from_bits(0x4b400000);
+    let z = x.mul_add(f32::from_bits(0x3fb8aa3b), r);
+    let n = z - r;
+    let b = n.mul_add(
+        -f32::from_bits(0x35bfbe8e),
+        n.mul_add(-f32::from_bits(0x3f317200), x),
+    );
+    let e = z.to_bits() << 23;
+    let k = f32::from_bits(e.wrapping_add(1.0f32.to_bits()));
+    let c = n.abs() > 126.0;
+    let u = b * b;
+    let inner_a = f32::from_bits(0x3c072010).mul_add(b, f32::from_bits(0x3d2b9f17));
+    let inner_b = f32::from_bits(0x3e2aaf33).mul_add(b, f32::from_bits(0x3efffedb));
+    let mid = inner_a.mul_add(u, inner_b);
+    let j = mid.mul_add(u, f32::from_bits(0x3f7ffff6) * b);
+    if !c {
+        return j.mul_add(k, k);
+    }
+    let g = if n <= 0.0 { 0x8200_0000u32 } else { 0 };
+    let s1 = f32::from_bits(g.wrapping_add(0x7f00_0000));
+    let s2 = f32::from_bits(e.wrapping_sub(g));
+    if n.abs() > 192.0 {
+        s1 * s1
+    } else {
+        s2.mul_add(j, s2) * s1
+    }
+}
+
+/// Scalar lane-wise `ggml_v_silu` matching [`ggml_v_silu_avx2`] and [`ggml_v_silu_neon`].
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn ggml_v_silu_scalar(x: f32) -> f32 {
+    let exp_neg_x = ggml_v_expf_scalar(0.0 - x);
+    x / (1.0 + exp_neg_x)
+}
+
+#[cfg(target_arch = "riscv64")]
+fn silu_riscv(x: &[f32], out: &mut [f32]) {
+    let n = x.len();
+    let np = n & !7;
+    for i in 0..np {
+        out[i] = ggml_v_silu_scalar(x[i]);
+    }
+    for i in np..n {
+        let v = x[i];
+        out[i] = v / (1.0 + (-v).exp());
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn swiglu_riscv(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len();
+    let np = n & !7;
+    for i in 0..np {
+        out[i] = ggml_v_silu_scalar(gate[i]) * up[i];
+    }
+    for i in np..n {
+        let v = gate[i];
+        out[i] = (v / (1.0 + (-v).exp())) * up[i];
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ggml_vec_soft_max_f32_riscv(x: &mut [f32], max: f32) -> f32 {
+    let n = x.len();
+    let mut i = 0;
+    let mut sum: f64 = 0.0;
+    while i + 8 <= n {
+        let mut e = [0.0f32; 8];
+        for l in 0..8 {
+            let val = ggml_v_expf_scalar(x[i + l] - max);
+            x[i + l] = val;
+            e[l] = val;
+        }
+        let v = [e[4] + e[0], e[5] + e[1], e[6] + e[2], e[7] + e[3]];
+        sum += ((v[0] + v[2]) + (v[1] + v[3])) as f64;
+        i += 8;
+    }
+    while i < n {
+        let val = (x[i] - max).exp();
+        x[i] = val;
+        sum += val as f64;
+        i += 1;
+    }
+    sum as f32
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ggml_vec_dot_f16_riscv(x: &[u16], y: &[u16]) -> f32 {
+    let n = x.len();
+    let np = n & !31;
+    let mut acc = [[0.0f32; 8]; 4];
+    let mut i = 0;
+    while i < np {
+        for (j, a) in acc.iter_mut().enumerate() {
+            for (l, lane) in a.iter_mut().enumerate() {
+                let k = i + 8 * j + l;
+                *lane = f16_to_f32_soft(x[k]).mul_add(f16_to_f32_soft(y[k]), *lane);
+            }
+        }
+        i += 32;
+    }
+    let mut red = [0.0f32; 8];
+    for l in 0..8 {
+        red[l] = (acc[0][l] + acc[2][l]) + (acc[1][l] + acc[3][l]);
+    }
+    let t0 = [red[0] + red[4], red[1] + red[5], red[2] + red[6], red[3] + red[7]];
+    let mut sumf = (t0[0] + t0[1]) + (t0[2] + t0[3]);
+    while i < n {
+        sumf += f16_to_f32_soft(x[i]) * f16_to_f32_soft(y[i]);
+        i += 1;
+    }
+    sumf
+}
+
+#[cfg(target_arch = "riscv64")]
+fn vec_dot_f32_f16_riscv(q: &[f32], k_f16: &[u16]) -> f32 {
+    let n = q.len();
+    let np = n & !31;
+    let mut acc = [[0.0f32; 8]; 4];
+    let mut i = 0;
+    while i < np {
+        for (j, a) in acc.iter_mut().enumerate() {
+            for (l, lane) in a.iter_mut().enumerate() {
+                let k = i + 8 * j + l;
+                *lane = q[k].mul_add(f16_to_f32_soft(k_f16[k]), *lane);
+            }
+        }
+        i += 32;
+    }
+    let mut red = [0.0f32; 8];
+    for l in 0..8 {
+        red[l] = (acc[0][l] + acc[2][l]) + (acc[1][l] + acc[3][l]);
+    }
+    let t0 = [red[0] + red[4], red[1] + red[5], red[2] + red[6], red[3] + red[7]];
+    let mut sumf = (t0[0] + t0[1]) + (t0[2] + t0[3]);
+    while i < n {
+        sumf += q[i] * f16_to_f32_soft(k_f16[i]);
+        i += 1;
+    }
+    sumf
+}
+
+#[cfg(target_arch = "riscv64")]
+fn vec_mad_f32_f16_riscv(out: &mut [f32], v_f16: &[u16], scale: f32) {
+    let n = out.len();
+    let np = n & !7;
+    for i in 0..np {
+        out[i] = f16_to_f32_soft(v_f16[i]).mul_add(scale, out[i]);
+    }
+    for i in np..n {
+        out[i] += f16_to_f32_soft(v_f16[i]) * scale;
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ggml_vec_mad_f16_riscv(y: &mut [u16], x: &[u16], v: f32) {
+    let n = y.len();
+    let np = n & !31;
+    for i in 0..np {
+        y[i] = f32_to_f16_soft(f16_to_f32_soft(x[i]).mul_add(v, f16_to_f32_soft(y[i])));
+    }
+    for i in np..n {
+        let fy = f16_to_f32_soft(y[i]);
+        let fx = f16_to_f32_soft(x[i]);
+        y[i] = f32_to_f16_soft(fy + fx * v);
     }
 }
 

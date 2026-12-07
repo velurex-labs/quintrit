@@ -106,7 +106,7 @@ class TensorInfo:
         """Shape as stored in the file (innermost dimension first)."""
     @property
     def dtype(self) -> str:
-        """GGML type name, for example ``"I2_S"`` or ``"F16"``."""
+        """GGML type name, for example ``"I2_S"``, ``"Q2_0"`` or ``"F16"``."""
     @property
     def dtype_id(self) -> int: ...
     @property
@@ -196,7 +196,7 @@ class Model:
         context: Optional[int] = None,
     ) -> "Model":
         """Loads a model. ``device`` is ``None`` / ``"cpu"``, ``"cuda"`` (GPU 0) or ``"cuda:<index>"`` (needs a build with GPU support, an NVIDIA GPU
-        of compute capability 8.0 or newer and an ``I2_S`` model); ``context`` bounds the context window on a GPU (default 4096, at most 7936).
+        of compute capability 8.0 or newer and an ``I2_S`` or block-scaled ``Q2_0`` model); ``context`` bounds the context window on a GPU (default 4096, at most 7936).
         On a GPU ``threads`` and ``kernel`` are ignored."""
     @property
     def path(self) -> str: ...

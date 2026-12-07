@@ -54,6 +54,7 @@ pub(super) struct BatchBuffers {
     act_sum: DeviceBuffer<i32>,
     act_scale: DeviceBuffer<f32>,
     qkv: DeviceBuffer<i32>,
+    qkv_f32: Option<DeviceBuffer<f32>>,
     q: DeviceBuffer<f32>,
     attn: DeviceBuffer<f32>,
     o_out: DeviceBuffer<i32>,
@@ -69,7 +70,7 @@ pub(super) struct BatchBuffers {
 }
 
 impl BatchBuffers {
-    fn new(device: &Device, c: &ModelConfig, n: usize) -> quintrit_cuda::Result<BatchBuffers> {
+    fn new(device: &Device, c: &ModelConfig, need_qkv_f32: bool, n: usize) -> quintrit_cuda::Result<BatchBuffers> {
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
         let (hd, qh, kvh) = (c.head_dim, c.num_attention_heads, c.num_key_value_heads);
         let (q_dim, kv_dim) = (qh * hd, kvh * hd);
@@ -81,6 +82,7 @@ impl BatchBuffers {
             act_sum: device.alloc_zeroed(n)?,
             act_scale: device.alloc_zeroed(n)?,
             qkv: device.alloc_zeroed(n * (q_dim + 2 * kv_dim))?,
+            qkv_f32: if need_qkv_f32 { Some(device.alloc_zeroed(n * (q_dim + 2 * kv_dim))?) } else { None },
             q: device.alloc_zeroed(n * q_dim)?,
             attn: device.alloc_zeroed(n * q_dim)?,
             o_out: device.alloc_zeroed(n * hidden)?,
@@ -133,8 +135,9 @@ impl GpuSession {
         let c = &model.cfg;
         let hidden = c.hidden_size;
         self.check_chunk(embeddings.len(), pos0)?;
+        let need_qkv_f32 = model.layers.iter().any(|l| l.q_norm.is_some() || l.qkv_bias.is_some());
         if self.batch.is_none() {
-            self.batch = self.allocate_piece(|device, tokens| BatchBuffers::new(device, c, tokens))?;
+            self.batch = self.allocate_piece(|device, tokens| BatchBuffers::new(device, c, need_qkv_f32, tokens))?;
         }
         let Some(piece) = self.batch.as_ref().map(|b| b.tokens) else {
             for (t, row) in embeddings.chunks_exact(hidden).enumerate() {
@@ -201,8 +204,40 @@ impl GpuSession {
         } else if self.model.q2.is_some() {
             self.prefill_chunk_q2(embeddings, pos0)
         } else {
-            Err("a model with per-tensor scales takes the embedding as F16 bit patterns (GpuSession::prefill_chunk)".into())
+            self.prefill_chunk_per_tensor_f32(embeddings, pos0)
         }
+    }
+
+    /// Batched prompt pass for a per-tensor-scale model whose embedding rows are supplied as F32 values (host-dequantized
+    /// `Q2_0`/`Q8_0`/`Q4_0`/`Q6_K`/`BF16`).
+    fn prefill_chunk_per_tensor_f32(&mut self, embeddings: &[f32], pos0: usize) -> Result<(), String> {
+        let model = self.model.clone();
+        let c = &model.cfg;
+        let hidden = c.hidden_size;
+        self.check_chunk(embeddings.len(), pos0)?;
+        let need_qkv_f32 = model.layers.iter().any(|l| l.q_norm.is_some() || l.qkv_bias.is_some());
+        if self.batch.is_none() {
+            self.batch = self.allocate_piece(|device, tokens| BatchBuffers::new(device, c, need_qkv_f32, tokens))?;
+        }
+        let Some(piece) = self.batch.as_ref().map(|b| b.tokens) else {
+            for (t, row) in embeddings.chunks_exact(hidden).enumerate() {
+                self.prefill_f32(row, pos0 + t)?;
+            }
+            return Ok(());
+        };
+        for (i, rows) in embeddings.chunks(piece * hidden).enumerate() {
+            let (tokens, first) = (rows.len() / hidden, pos0 + i * piece);
+            let b = self.batch.as_mut().expect("allocated above");
+            b.emb_pin.as_mut_slice()[..rows.len()].copy_from_slice(rows);
+            for (t, p) in b.pos_pin.as_mut_slice()[..tokens].iter_mut().enumerate() {
+                *p = (first + t) as i32;
+            }
+            b.emb_pin.copy_to_device_async(&b.h, rows.len(), &self.stream).map_err(err)?;
+            b.pos_pin.copy_to_device_async(&b.pos, tokens, &self.stream).map_err(err)?;
+            self.enqueue_chunk(&model, tokens, first).map_err(err)?;
+            self.stream.synchronize().map_err(err)?;
+        }
+        Ok(())
     }
 
     /// The token count of a chunk of `len` embedding values at the position `pos0`, checked against the chunk size and the context window.
@@ -251,11 +286,30 @@ impl GpuSession {
         pl.rms_quant(st, tokens, &b.h, Some(&model.layers[0].attn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, None)?;
         for (l, w) in model.layers.iter().enumerate() {
             pf.gemm(st, rows, hidden, tokens, &w.qkv, &b.act, &b.act_sum, &b.qkv)?;
-            pl.rope_kv(st, tokens, rope_layout, &b.qkv, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), &model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
-            pl.attention(st, tokens, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.ws)?;
+            if w.q_norm.is_some() || w.qkv_bias.is_some() {
+                let qkv_f = b.qkv_f32.as_ref().expect("allocated for qk_norm/qkv_bias");
+                model.quant_k.post_scale_bias_qkv(st, &b.qkv, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), w.qkv_bias.as_ref(), qkv_f, q_dim, kv_dim, tokens)?;
+                if let (Some(qn), Some(kn)) = (&w.q_norm, &w.k_norm) {
+                    model.prefill_q2.rms_norm_heads(st, tokens, qkv_f, 0, rows, qn, qh, hd, eps)?;
+                    model.prefill_q2.rms_norm_heads(st, tokens, qkv_f, q_dim, rows, kn, kvh, hd, eps)?;
+                }
+                model.prefill_q2.rope_kv(st, tokens, rope_layout, qkv_f, &model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
+            } else {
+                pl.rope_kv(st, tokens, rope_layout, &b.qkv, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), &model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
+            }
+            if c.numerics == Numerics::LlamaCpp {
+                pl.attention_f32(st, tokens, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.ws)?;
+            } else {
+                pl.attention(st, tokens, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.ws)?;
+            }
             pl.rms_quant(st, tokens, &b.attn, w.attn_sub_norm.as_ref(), &b.act, &b.act_sum, &b.act_scale, q_dim, eps, None)?;
             pf.gemm(st, hidden, q_dim, tokens, &w.o, &b.act, &b.act_sum, &b.o_out)?;
-            pl.rms_quant(st, tokens, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, Some((&b.o_out, w.ws.o)))?;
+            if let Some(ob) = &w.o_bias {
+                model.quant_k.residual_add_bias(st, &b.h, &b.o_out, &b.act_scale, w.ws.o, ob, hidden, tokens)?;
+                pl.rms_quant(st, tokens, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, None)?;
+            } else {
+                pl.rms_quant(st, tokens, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, Some((&b.o_out, w.ws.o)))?;
+            }
             pf.gemm(st, 2 * inter, hidden, tokens, &w.gate_up, &b.act, &b.act_sum, &b.gu)?;
             pl.gated(st, tokens, inter, &b.gu, &b.act_scale, &b.v, (w.ws.gate, w.ws.up), activation)?;
             pl.rms_quant(st, tokens, &b.v, w.ffn_sub_norm.as_ref(), &b.act_ff, &b.sum_ff, &b.act_scale, inter, eps, None)?;

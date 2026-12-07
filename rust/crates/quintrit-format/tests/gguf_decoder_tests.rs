@@ -711,3 +711,59 @@ fn unread_tensors_lists_the_tensors_nobody_requested() {
     drop(g);
     std::fs::remove_file(path).ok();
 }
+
+#[test]
+fn q4_0_q6_k_bf16_and_f32_cast_work_and_per_tensor_q2_0_block_sizes_coexist() {
+    let (cols, n) = (2048usize, 4096usize);
+    let codes: Vec<u8> = (0..n).map(|i| (i % 3) as u8).collect();
+    let pack = |c: &[u8]| -> Vec<u8> { c.chunks(4).map(|q| q[0] | q[1] << 2 | q[2] << 4 | q[3] << 6).collect() };
+    let mut b64 = Vec::new();
+    for blk in codes.chunks(64) {
+        b64.extend([0x00, 0x38]);
+        b64.extend(pack(blk));
+    }
+    let mut b128 = Vec::new();
+    for blk in codes.chunks(128) {
+        b128.extend([0x00, 0x38]);
+        b128.extend(pack(blk));
+    }
+
+    let q4_payload = vec![0xAAu8; (256 / 32) * 18];
+    let q6_payload = vec![0x55u8; 210];
+    // F16 1.5 (0x3E00), -2.0 (0xC000)
+    let f16_payload: Vec<u8> = [0x3E00u16, 0xC000]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    // BF16 1.5 (0x3FC0), -2.0 (0xC000)
+    let bf16_payload: Vec<u8> = [0x3FC0u16, 0xC000]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    let bytes = build_gguf(
+        &[("general.architecture", Kv::Str("qwen3"))],
+        &[
+            TensorSpec { name: "q2_64", shape: vec![cols as u64, 2], tensor_type: GGML_TYPE_Q2_0, payload: b64 },
+            TensorSpec { name: "q2_128", shape: vec![cols as u64, 2], tensor_type: GGML_TYPE_Q2_0, payload: b128 },
+            TensorSpec { name: "q4", shape: vec![256], tensor_type: GGML_TYPE_Q4_0, payload: q4_payload.clone() },
+            TensorSpec { name: "q6", shape: vec![256], tensor_type: GGML_TYPE_Q6_K, payload: q6_payload.clone() },
+            TensorSpec { name: "n_f32", shape: vec![2], tensor_type: GGML_TYPE_F32, payload: f32_bytes(&[1.5, -2.0]) },
+            TensorSpec { name: "n_f16", shape: vec![2], tensor_type: GGML_TYPE_F16, payload: f16_payload },
+            TensorSpec { name: "n_bf16", shape: vec![2], tensor_type: GGML_TYPE_BF16, payload: bf16_payload },
+        ],
+        32,
+    );
+    let path = write_temp("step1_formats", &bytes);
+    let g = GgufFile::open(&path).unwrap();
+    assert_eq!(g.tensors["q2_64"].block_size, Some(64));
+    assert_eq!(g.tensors["q2_128"].block_size, Some(128));
+    assert_eq!(g.get_tensor_data("q4").unwrap(), &q4_payload[..]);
+    assert_eq!(g.get_tensor_data("q6").unwrap(), &q6_payload[..]);
+    assert_eq!(g.get_tensor_bf16("n_bf16").unwrap(), &[0x3FC0u16, 0xC000]);
+    assert_eq!(g.get_tensor_f32_cast("n_f32").unwrap(), vec![1.5, -2.0]);
+    assert_eq!(g.get_tensor_f32_cast("n_f16").unwrap(), vec![1.5, -2.0]);
+    assert_eq!(g.get_tensor_f32_cast("n_bf16").unwrap(), vec![1.5, -2.0]);
+    drop(g);
+    std::fs::remove_file(path).ok();
+}

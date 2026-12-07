@@ -151,6 +151,21 @@ impl Proj {
                     )
                 });
             }
+            Weights::Q4_0(l) => {
+                for t in 0..tokens {
+                    l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                }
+            }
+            Weights::Q6K(l) => {
+                for t in 0..tokens {
+                    l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                }
+            }
+            Weights::F16(l) => {
+                for t in 0..tokens {
+                    l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                }
+            }
         }
     }
 }

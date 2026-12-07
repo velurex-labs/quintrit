@@ -227,6 +227,7 @@ fn arch_name(a: ModelArchitecture) -> &'static str {
         ModelArchitecture::BitNet => "bitnet",
         ModelArchitecture::Falcon3 => "falcon3",
         ModelArchitecture::Llama => "llama",
+        ModelArchitecture::Qwen2 => "qwen2",
         ModelArchitecture::Qwen3 => "qwen3",
         ModelArchitecture::Qwen35 => "qwen35",
         ModelArchitecture::NemotronHMoe => "nemotron_h_moe",
@@ -329,9 +330,8 @@ fn open_gpu_model(path: &str, opts: Option<GpuOptions>) -> Res<ModelHandle> {
             Failure::new(code, m)
         })?
     };
-    // The sessions of the C interface take the F16 embedding table of the model; a block-scaled model keeps its embedding in another form that only the Rust API and
-    // the Python package (which use the engine) handle.
-    if engine.model.token_embeddings.is_empty() {
+    // The sessions of the C interface take the F16 embedding table or a host embedding layer; block-scaled models keep their embedding in another form.
+    if engine.model.token_embeddings.is_empty() && engine.model.embedding_layer.is_none() {
         fail!(QUINTRIT_ERR_UNSUPPORTED, "block-scaled (Q2_0) models run on a GPU through the Rust API, the CLI and the Python package; the C interface does not support them there yet");
     }
     let weights = engine.gpu_model().cloned();
@@ -348,14 +348,25 @@ fn forward_one(model: &ModelInner, st: &mut SessionState, token: u32, pos: usize
     #[cfg(feature = "cuda")]
     if let Some(gpu) = st.gpu.as_mut() {
         let hidden = model.model.config.hidden_size;
-        let off = token as usize * hidden;
-        let row = &model.model.token_embeddings[off..off + hidden];
-        if need_logits {
-            gpu.forward(row, pos, &mut st.logits)
+        if model.model.embedding_layer.is_some() {
+            model.model.embed_row_f32(token, &mut st.scratch.x[..hidden]);
+            let row = &st.scratch.x[..hidden];
+            if need_logits {
+                gpu.forward_f32(row, pos, &mut st.logits)
+            } else {
+                gpu.prefill_f32(row, pos)
+            }
+            .map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
         } else {
-            gpu.prefill(row, pos)
+            let off = token as usize * hidden;
+            let row = &model.model.token_embeddings[off..off + hidden];
+            if need_logits {
+                gpu.forward(row, pos, &mut st.logits)
+            } else {
+                gpu.prefill(row, pos)
+            }
+            .map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
         }
-        .map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
         st.kv.mark_position(pos);
         return Ok(());
     }
@@ -416,6 +427,13 @@ fn generate(
     {
         tokens.insert(0, bos);
     }
+    if !keep
+        && model.tokenizer.add_eos_token()
+        && let Some(eos) = model.tokenizer.eos_token_id()
+        && tokens.last() != Some(&eos)
+    {
+        tokens.push(eos);
+    }
     if tokens.is_empty() {
         fail!(QUINTRIT_ERR_INVALID_ARGUMENT, "the prompt produced no tokens");
     }
@@ -461,16 +479,30 @@ fn generate(
         let head_len = tokens.len() - 1;
         if head_len >= 2 && gpu.batched_prefill_supported() {
             let hidden = model.model.config.hidden_size;
-            let mut rows: Vec<u16> = Vec::with_capacity(quintrit_runtime::gpu::PREFILL_CHUNK * hidden);
-            for chunk in tokens[..head_len].chunks(quintrit_runtime::gpu::PREFILL_CHUNK) {
-                rows.clear();
-                for &tok in chunk {
-                    let off = tok as usize * hidden;
-                    rows.extend_from_slice(&model.model.token_embeddings[off..off + hidden]);
+            if model.model.embedding_layer.is_some() {
+                let mut rows: Vec<f32> = Vec::with_capacity(quintrit_runtime::gpu::PREFILL_CHUNK * hidden);
+                for chunk in tokens[..head_len].chunks(quintrit_runtime::gpu::PREFILL_CHUNK) {
+                    rows.resize(chunk.len() * hidden, 0.0);
+                    for (j, &tok) in chunk.iter().enumerate() {
+                        model.model.embed_row_f32(tok, &mut rows[j * hidden..(j + 1) * hidden]);
+                    }
+                    gpu.prefill_chunk_f32(&rows, pos0 + done)
+                        .map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
+                    done += chunk.len();
+                    st.kv.mark_position(pos0 + done - 1);
                 }
-                gpu.prefill_chunk(&rows, pos0 + done).map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
-                done += chunk.len();
-                st.kv.mark_position(pos0 + done - 1);
+            } else {
+                let mut rows: Vec<u16> = Vec::with_capacity(quintrit_runtime::gpu::PREFILL_CHUNK * hidden);
+                for chunk in tokens[..head_len].chunks(quintrit_runtime::gpu::PREFILL_CHUNK) {
+                    rows.clear();
+                    for &tok in chunk {
+                        let off = tok as usize * hidden;
+                        rows.extend_from_slice(&model.model.token_embeddings[off..off + hidden]);
+                    }
+                    gpu.prefill_chunk(&rows, pos0 + done).map_err(|m| Failure::new(QUINTRIT_ERR_DEVICE, m))?;
+                    done += chunk.len();
+                    st.kv.mark_position(pos0 + done - 1);
+                }
             }
         }
     }

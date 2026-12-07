@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
-use quintrit_format::{GgufFile, GgufMetadataValue};
+use quintrit_format::GgufFile;
 
 /// Single conversation message for multi-turn chat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +73,24 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
                 }
             }
             prompt.push_str("<|assistant|>\n");
+            prompt
+        }
+        ModelArchitecture::Qwen2 => {
+            // ChatML without thinking block (Qwen2 / Qwen2.5).
+            let mut prompt = String::new();
+            for msg in messages {
+                let role = match msg.role.trim().to_lowercase().as_str() {
+                    "system" => "system",
+                    "assistant" => "assistant",
+                    _ => "user",
+                };
+                prompt.push_str("<|im_start|>");
+                prompt.push_str(role);
+                prompt.push('\n');
+                prompt.push_str(&msg.content);
+                prompt.push_str("<|im_end|>\n");
+            }
+            prompt.push_str("<|im_start|>assistant\n");
             prompt
         }
         ModelArchitecture::Qwen3 | ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe => {
@@ -149,7 +167,7 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
 /// ends a generation without being listed here.
 pub fn default_chat_stop_sequences(arch: ModelArchitecture) -> &'static [&'static str] {
     match arch {
-        ModelArchitecture::Qwen3 | ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe => {
+        ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3 | ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe => {
             &["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
         }
         ModelArchitecture::Falcon3 => &[
@@ -363,9 +381,9 @@ impl InferenceEngine {
             emb.embed(token, &mut row);
             return gpu.time_token_f32(&row, context - 1, blocks, iterations);
         }
-        if let Some(crate::layer::LinearLayer::BlockScaled(emb)) = &self.model.embedding_layer {
+        if self.model.embedding_layer.is_some() {
             let mut row = vec![0f32; hidden];
-            emb.dequantize_row(token, &mut row);
+            self.model.embed_row_f32(token as u32, &mut row);
             return gpu.time_token_f32(&row, context - 1, blocks, iterations);
         }
         let row = self.model.token_embeddings[token * hidden..(token + 1) * hidden].to_vec();
@@ -397,11 +415,11 @@ impl InferenceEngine {
                 }
                 emb.embed(token_id as usize, &mut self.scratchpad.x[..hidden]);
                 gpu.forward_f32(&self.scratchpad.x[..hidden], pos, logits)?;
-            } else if let Some(crate::layer::LinearLayer::BlockScaled(emb)) = &self.model.embedding_layer {
+            } else if self.model.embedding_layer.is_some() {
                 if token_id as usize >= self.model.config.vocab_size {
                     return Err(format!("token {token_id} is outside the vocabulary"));
                 }
-                emb.dequantize_row(token_id as usize, &mut self.scratchpad.x[..hidden]);
+                self.model.embed_row_f32(token_id, &mut self.scratchpad.x[..hidden]);
                 gpu.forward_f32(&self.scratchpad.x[..hidden], pos, logits)?;
             } else {
                 let off = token_id as usize * hidden;
@@ -432,8 +450,8 @@ impl InferenceEngine {
             if let Some(emb) = &self.gpu_embedding {
                 emb.embed(token_id as usize, &mut self.scratchpad.x[..hidden]);
                 gpu.prefill_f32(&self.scratchpad.x[..hidden], pos)?;
-            } else if let Some(crate::layer::LinearLayer::BlockScaled(emb)) = &self.model.embedding_layer {
-                emb.dequantize_row(token_id as usize, &mut self.scratchpad.x[..hidden]);
+            } else if self.model.embedding_layer.is_some() {
+                self.model.embed_row_f32(token_id, &mut self.scratchpad.x[..hidden]);
                 gpu.prefill_f32(&self.scratchpad.x[..hidden], pos)?;
             } else {
                 let off = token_id as usize * hidden;
@@ -499,12 +517,9 @@ impl InferenceEngine {
                 if let Some(&token_id) = tokens.iter().find(|&&t| t as usize >= self.model.config.vocab_size) {
                     return Err(format!("token {token_id} is outside the vocabulary"));
                 }
-                // A hybrid model computes its embedding rows and a block-scaled model dequantizes them on the host (F32); the others hand over the F16 rows of
-                // their table.
-                let block_scaled = match &self.model.embedding_layer {
-                    Some(crate::layer::LinearLayer::BlockScaled(emb)) => Some(emb),
-                    _ => None,
-                };
+                // A hybrid model computes its embedding rows and a quantized/BF16 embedding model dequantizes them on the host (F32);
+                // F16 embeddings pass raw half-precision rows directly.
+                let host_f32_emb = self.model.embedding_layer.is_some();
                 let (mut rows, mut rows_f32): (Vec<u16>, Vec<f32>) = (Vec::new(), Vec::new());
                 for chunk in tokens.chunks(crate::gpu::PREFILL_CHUNK) {
                     if let Some(emb) = &self.gpu_embedding {
@@ -513,10 +528,10 @@ impl InferenceEngine {
                             emb.embed(token_id as usize, row);
                         }
                         gpu.prefill_chunk_f32(&rows_f32, first_pos + done)?;
-                    } else if let Some(emb) = block_scaled {
+                    } else if host_f32_emb {
                         rows_f32.resize(chunk.len() * hidden, 0.0);
                         for (row, &token_id) in rows_f32.chunks_exact_mut(hidden).zip(chunk) {
-                            emb.dequantize_row(token_id as usize, row);
+                            self.model.embed_row_f32(token_id, row);
                         }
                         gpu.prefill_chunk_f32(&rows_f32, first_pos + done)?;
                     } else {
@@ -610,38 +625,9 @@ impl InferenceEngine {
             target_kernel
         );
 
-        // 2. Load Tokenizer directly from GGUF metadata tokens/merges
-        progress!("==> Initializing HuggingFace BPE tokenizer from model metadata...");
-        let tokens = gguf
-            .metadata
-            .get("tokenizer.ggml.tokens")
-            .and_then(|v| v.as_string_array())
-            .ok_or_else(|| "GGUF metadata missing tokenizer.ggml.tokens".to_string())?;
-
-        let merges = gguf
-            .metadata
-            .get("tokenizer.ggml.merges")
-            .and_then(|v| v.as_string_array());
-
-        let token_types: Option<Vec<i32>> = match gguf.metadata.get("tokenizer.ggml.token_type") {
-            Some(GgufMetadataValue::Array(items)) => items
-                .iter()
-                .map(|v| match v {
-                    GgufMetadataValue::Int32(t) => Some(*t),
-                    other => other.as_u64().and_then(|t| i32::try_from(t).ok()),
-                })
-                .collect(),
-            _ => None,
-        };
-
-        let tokenizer = QuintritTokenizer::from_gguf_metadata_with_pre(
-            &tokens,
-            merges.as_deref(),
-            token_types.as_deref(),
-            gguf.metadata.get("tokenizer.ggml.pre").and_then(|v| v.as_str()),
-            config.bos_token_id,
-            config.eos_token_id,
-        )?;
+        // 2. Load Tokenizer directly from GGUF metadata (BPE or SentencePiece)
+        progress!("==> Initializing tokenizer from model metadata...");
+        let tokenizer = QuintritTokenizer::from_gguf(gguf, config.bos_token_id, config.eos_token_id)?;
         progress!("    [{:.2?}] tokenizer ready", t0.elapsed());
 
         let gpu_branch = gpu_target;
@@ -660,14 +646,32 @@ impl InferenceEngine {
                         crate::hybrid::load_nemotron_embedding(gguf, &config, num_threads)?
                     });
                     (Vec::new(), None)
-                } else if gguf.tensors.get("token_embd.weight").map(|t| t.tensor_type) == Some(quintrit_format::GGML_TYPE_Q2_0) {
-                    let layer = load_projection(gguf, "token_embd.weight", config.vocab_size, config.hidden_size, target_kernel, num_threads)?;
-                    (Vec::new(), Some(layer))
                 } else {
-                    let table = gguf.get_tensor_f16("token_embd.weight").ok_or_else(|| "Missing token_embd.weight tensor".to_string())?.to_vec();
-                    (table, None)
+                    match gguf.tensors.get("token_embd.weight").map(|t| t.tensor_type) {
+                        Some(quintrit_format::GGML_TYPE_F16) => {
+                            let table = gguf
+                                .get_tensor_f16("token_embd.weight")
+                                .ok_or_else(|| "Missing token_embd.weight tensor".to_string())?
+                                .to_vec();
+                            (table, None)
+                        }
+                        Some(
+                            quintrit_format::GGML_TYPE_Q2_0
+                            | quintrit_format::GGML_TYPE_Q8_0
+                            | quintrit_format::GGML_TYPE_Q4_0
+                            | quintrit_format::GGML_TYPE_Q6_K
+                            | quintrit_format::GGML_TYPE_BF16,
+                        ) => {
+                            let layer = load_projection(gguf, "token_embd.weight", config.vocab_size, config.hidden_size, target_kernel, num_threads)?;
+                            (Vec::new(), Some(layer))
+                        }
+                        Some(other) => return Err(format!("token_embd.weight has unsupported tensor type {other}")),
+                        None => return Err("Missing token_embd.weight tensor".to_string()),
+                    }
                 };
-                let output_norm = gguf.get_tensor_f32("output_norm.weight").ok_or_else(|| "Missing output_norm.weight tensor".to_string())?;
+                let output_norm = gguf
+                    .get_tensor_f32_cast("output_norm.weight")
+                    .ok_or_else(|| "Missing output_norm.weight tensor".to_string())?;
                 // The cache of the engine is a placeholder (the keys and values live on the device); a hybrid model has a recurrent state, which a placeholder entry
                 // announces so that a prompt is reused only when it continues the cached sequence.
                 let kv = if hybrid_gpu { KVCache::try_new_hybrid(1, weights.max_context(), 1, 2, &[(1, 1)])? } else { KVCache::try_new(1, weights.max_context(), 1, 2)? };
@@ -695,7 +699,7 @@ impl InferenceEngine {
         } else if matches!(config.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe) {
             progress!("==> Loading hybrid layers ({:?})...", config.architecture);
             let output_norm = gguf
-                .get_tensor_f32("output_norm.weight")
+                .get_tensor_f32_cast("output_norm.weight")
                 .ok_or_else(|| "Missing output_norm.weight tensor".to_string())?;
             let (hybrid, kv) = if config.architecture == ModelArchitecture::Qwen35 {
                 crate::hybrid::load_qwen35(gguf, &config, num_threads)?
@@ -714,19 +718,27 @@ impl InferenceEngine {
             };
             (model, kv)
         } else {
-            // 3. Load Token Embeddings (F16, or Q2_0 as a block-scaled layer whose rows are dequantized per token)
+            // 3. Load Token Embeddings (F16, or quantized / BF16 layer whose rows are dequantized per token)
             progress!("==> Loading token embeddings...");
             let (token_embeddings, embedding_layer) = match gguf.tensors.get("token_embd.weight").map(|t| t.tensor_type) {
-                Some(quintrit_format::GGML_TYPE_Q2_0) => (
-                    Vec::new(),
-                    Some(load_projection(gguf, "token_embd.weight", config.vocab_size, config.hidden_size, target_kernel, num_threads)?),
-                ),
-                _ => (
+                Some(quintrit_format::GGML_TYPE_F16) => (
                     gguf.get_tensor_f16("token_embd.weight")
                         .ok_or_else(|| "Missing token_embd.weight tensor".to_string())?
                         .to_vec(),
                     None,
                 ),
+                Some(
+                    quintrit_format::GGML_TYPE_Q2_0
+                    | quintrit_format::GGML_TYPE_Q8_0
+                    | quintrit_format::GGML_TYPE_Q4_0
+                    | quintrit_format::GGML_TYPE_Q6_K
+                    | quintrit_format::GGML_TYPE_BF16,
+                ) => (
+                    Vec::new(),
+                    Some(load_projection(gguf, "token_embd.weight", config.vocab_size, config.hidden_size, target_kernel, num_threads)?),
+                ),
+                Some(other) => return Err(format!("token_embd.weight has unsupported tensor type {other}")),
+                None => return Err("Missing token_embd.weight tensor".to_string()),
             };
 
             progress!("    [{:.2?}] token embeddings loaded", t0.elapsed());
@@ -734,7 +746,7 @@ impl InferenceEngine {
             // 4. Load Output RMSNorm
             progress!("==> Loading output RMSNorm...");
             let output_norm = gguf
-                .get_tensor_f32("output_norm.weight")
+                .get_tensor_f32_cast("output_norm.weight")
                 .ok_or_else(|| "Missing output_norm.weight tensor".to_string())?;
 
             // 5. Load and Transcode Transformer Blocks into host RAM
@@ -748,12 +760,26 @@ impl InferenceEngine {
 
             for l in 0..config.num_hidden_layers {
                 let norm = |name: &str| -> Result<Vec<f32>, String> {
-                    gguf.get_tensor_f32(&format!("blk.{l}.{name}.weight")).ok_or_else(|| format!("Missing blk.{l}.{name}.weight"))
+                    gguf.get_tensor_f32_cast(&format!("blk.{l}.{name}.weight"))
+                        .ok_or_else(|| format!("Missing blk.{l}.{name}.weight"))
+                };
+                let opt_tensor = |suffix: &str, expected_len: usize| -> Result<Option<Vec<f32>>, String> {
+                    let tname = format!("blk.{l}.{suffix}");
+                    if !gguf.tensors.contains_key(&tname) {
+                        return Ok(None);
+                    }
+                    let v = gguf
+                        .get_tensor_f32_cast(&tname)
+                        .ok_or_else(|| format!("Unsupported type or invalid data for '{tname}'"))?;
+                    if v.len() != expected_len {
+                        return Err(format!("tensor '{tname}' has {} elements, expected {expected_len}", v.len()));
+                    }
+                    Ok(Some(v))
                 };
                 let attn_norm = norm("attn_norm")?;
                 let ffn_norm = norm("ffn_norm")?;
-                let attn_sub_norm = if config.has_sub_norm { gguf.get_tensor_f32(&format!("blk.{l}.attn_sub_norm.weight")) } else { None };
-                let ffn_sub_norm = if config.has_sub_norm { gguf.get_tensor_f32(&format!("blk.{l}.ffn_sub_norm.weight")) } else { None };
+                let attn_sub_norm = opt_tensor("attn_sub_norm.weight", q_dim)?;
+                let ffn_sub_norm = opt_tensor("ffn_sub_norm.weight", config.intermediate_size)?;
 
                 let proj = |name: &str, rows: usize, cols: usize| {
                     load_projection(gguf, &format!("blk.{l}.{name}.weight"), rows, cols, target_kernel, num_threads)
@@ -766,7 +792,13 @@ impl InferenceEngine {
                 let up_proj = proj("ffn_up", config.intermediate_size, config.hidden_size)?;
                 let down_proj = proj("ffn_down", config.hidden_size, config.intermediate_size)?;
 
-                let mut attn_block = AttentionBlock::new(q_proj, k_proj, v_proj, o_proj, attn_sub_norm, &config);
+                let q_bias = opt_tensor("attn_q.bias", q_dim)?;
+                let k_bias = opt_tensor("attn_k.bias", kv_dim)?;
+                let v_bias = opt_tensor("attn_v.bias", kv_dim)?;
+                let o_bias = opt_tensor("attn_output.bias", config.hidden_size)?;
+
+                let mut attn_block = AttentionBlock::new(q_proj, k_proj, v_proj, o_proj, attn_sub_norm, &config)
+                    .with_biases(q_bias, k_bias, v_bias, o_bias);
                 if config.qk_norm {
                     attn_block = attn_block.with_qk_norm(norm("attn_q_norm")?, norm("attn_k_norm")?);
                 }
@@ -788,13 +820,30 @@ impl InferenceEngine {
 
             progress!("    [{:.2?}] decoder layers transcoded", t0.elapsed());
 
-            // The output head: an F16 table, a Q2_0 matrix, or the token embedding (tied).
+            // The output head: an F16 table, a quantized/BF16 matrix, or the token embedding (tied).
             let (lm_head, lm_head_f16) = match gguf.tensors.get("output.weight").map(|t| t.tensor_type) {
-                Some(quintrit_format::GGML_TYPE_Q2_0) => (
+                Some(quintrit_format::GGML_TYPE_F16) => (
+                    None,
+                    Some(
+                        gguf.get_tensor_f16("output.weight")
+                            .ok_or_else(|| "Missing output.weight tensor".to_string())?
+                            .to_vec(),
+                    ),
+                ),
+                Some(
+                    quintrit_format::GGML_TYPE_Q2_0
+                    | quintrit_format::GGML_TYPE_Q8_0
+                    | quintrit_format::GGML_TYPE_Q4_0
+                    | quintrit_format::GGML_TYPE_Q6_K
+                    | quintrit_format::GGML_TYPE_BF16
+                    | quintrit_format::GGML_TYPE_I2_S
+                    | quintrit_format::GGML_TYPE_TQ1_0
+                    | quintrit_format::GGML_TYPE_TQ2_0,
+                ) => (
                     Some(load_projection(gguf, "output.weight", config.vocab_size, config.hidden_size, target_kernel, num_threads)?),
                     None,
                 ),
-                Some(_) => (None, gguf.get_tensor_f16("output.weight").map(|s| s.to_vec())),
+                Some(other) => return Err(format!("output.weight has unsupported tensor type {other}")),
                 None => (embedding_layer.clone(), None),
             };
 
@@ -932,13 +981,19 @@ impl InferenceEngine {
         self.encode_prompt(prompt).len()
     }
 
-    /// The tokens of `prompt`, with the beginning-of-sequence token in front where the model has one.
+    /// The tokens of `prompt`, with BOS in front and EOS at the end when the model metadata requests them.
     fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
         let mut tokens = self.tokenizer.encode(prompt);
         if let Some(bos) = self.tokenizer.bos_token_id()
             && tokens.first() != Some(&bos)
         {
             tokens.insert(0, bos);
+        }
+        if self.tokenizer.add_eos_token()
+            && let Some(eos) = self.tokenizer.eos_token_id()
+            && tokens.last() != Some(&eos)
+        {
+            tokens.push(eos);
         }
         tokens
     }
@@ -1178,12 +1233,7 @@ impl InferenceEngine {
         self.kv_cache.reset();
         self.sampler = Sampler::new(SamplingConfig::greedy());
 
-        let mut prompt_tokens = self.tokenizer.encode(prompt);
-        if let Some(bos) = self.tokenizer.bos_token_id() {
-            if prompt_tokens.first() != Some(&bos) {
-                prompt_tokens.insert(0, bos);
-            }
-        }
+        let mut prompt_tokens = self.encode_prompt(prompt);
         if prompt_tokens.is_empty() {
             prompt_tokens.push(1);
         }
@@ -1228,30 +1278,25 @@ impl InferenceEngine {
             total_weight_bytes += block.up_proj.memory_bytes();
             total_weight_bytes += block.down_proj.memory_bytes();
 
-            for k in [
-                block.attn.q_proj().kernel_type(),
-                block.attn.k_proj().kernel_type(),
-                block.attn.v_proj().kernel_type(),
-                block.attn.o_proj().kernel_type(),
-                block.gate_proj.kernel_type(),
-                block.up_proj.kernel_type(),
-                block.down_proj.kernel_type(),
+            for layer in [
+                block.attn.q_proj(),
+                block.attn.k_proj(),
+                block.attn.v_proj(),
+                block.attn.o_proj(),
+                &block.gate_proj,
+                &block.up_proj,
+                &block.down_proj,
             ] {
-                let name = match k {
-                    TernaryKernelType::QuintritLut => "QuintritLut",
-                    TernaryKernelType::QuintritLutAVX512 => "QuintritLutAVX512",
-                    #[cfg(feature = "bitnet-baseline")]
-                    TernaryKernelType::BitnetMad => "BitnetMad",
-                    #[cfg(feature = "bitnet-baseline")]
-                    TernaryKernelType::BitnetMad512 => "BitnetMad512",
-                    TernaryKernelType::QuintritBlockScaled => "QuintritBlockScaled",
-                };
-                *kernel_counts.entry(name.to_string()).or_insert(0) += 1;
+                *kernel_counts.entry(layer.kernel_name().to_string()).or_insert(0) += 1;
             }
         }
 
-        // The F16 vocabulary projection (`lm_head`) is read in full for every token as well.
-        total_weight_bytes += self.model.lm_head_f16.as_ref().unwrap_or(&self.model.token_embeddings).len() * std::mem::size_of::<u16>();
+        // The vocabulary projection (`lm_head`) is read in full for every token as well.
+        total_weight_bytes += if let Some(lm) = &self.model.lm_head {
+            lm.memory_bytes()
+        } else {
+            self.model.lm_head_f16.as_ref().unwrap_or(&self.model.token_embeddings).len() * std::mem::size_of::<u16>()
+        };
         let traffic_known = self.gpu_device_name().is_none() && self.model.hybrid.is_none();
         let dram_mb_per_token = traffic_known.then(|| (total_weight_bytes as f64) / (1024.0 * 1024.0));
         let bandwidth_gb_s = dram_mb_per_token.map(|mb| (mb * tokens_per_sec) / 1024.0);
@@ -1322,8 +1367,8 @@ fn filter_stops<F: FnMut(&str)>(
 }
 
 /// Loads the projection `name` (`rows x cols`) for the requested kernel: `Q2_0` tensors become block-scaled layers
-/// (one scale per 64 weights), the per-tensor-scaled ternary formats (`I2_S`, `TQ1_0`, `TQ2_0`) are transcoded for
-/// `target_kernel`.
+/// (one scale per 64 weights), `Q8_0`/`Q4_0`/`Q6_K`/`BF16`/`F16` become dense quantized layers, and the
+/// per-tensor-scaled ternary formats (`I2_S`, `TQ1_0`, `TQ2_0`) are transcoded for `target_kernel`.
 pub(crate) fn load_projection(
     gguf: &GgufFile,
     name: &str,
@@ -1337,10 +1382,39 @@ pub(crate) fn load_projection(
         return Err(format!("tensor '{name}' has shape {:?}, expected [{cols}, {rows}]", info.shape));
     }
     let data = gguf.get_tensor_data(name).ok_or_else(|| format!("Failed to read tensor '{name}'"))?;
-    if info.tensor_type == quintrit_format::GGML_TYPE_Q2_0 {
-        let block = info.block_size.ok_or_else(|| format!("tensor '{name}': unknown Q2_0 block size"))?;
-        let layer = crate::layer::BlockScaledLayer::from_q2_0(data, rows, cols, block, num_threads).map_err(|e| format!("{name}: {e}"))?;
-        return Ok(crate::layer::LinearLayer::BlockScaled(layer));
+    match info.tensor_type {
+        quintrit_format::GGML_TYPE_Q2_0 => {
+            let block = info.block_size.ok_or_else(|| format!("tensor '{name}': unknown Q2_0 block size"))?;
+            let layer = crate::layer::BlockScaledLayer::from_q2_0(data, rows, cols, block, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::BlockScaled(layer));
+        }
+        quintrit_format::GGML_TYPE_Q8_0 => {
+            let layer = crate::quant::Q8Layer::from_q8_0(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Q8_0(layer));
+        }
+        quintrit_format::GGML_TYPE_Q4_0 => {
+            let layer = crate::quant::Q4_0Layer::from_q4_0(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Q4_0(layer));
+        }
+        quintrit_format::GGML_TYPE_Q6_K => {
+            let layer = crate::quant::Q6KLayer::from_q6_k(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Q6K(layer));
+        }
+        quintrit_format::GGML_TYPE_BF16 => {
+            let layer = crate::quant::Bf16Layer::from_bf16_bytes(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Bf16(layer));
+        }
+        quintrit_format::GGML_TYPE_F16 => {
+            let layer = crate::quant::F16Layer::from_f16_bytes(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::F16(layer));
+        }
+        _ => {}
     }
     let scale = match gguf.get_tensor_scale(name) {
         Some(scale) => scale,

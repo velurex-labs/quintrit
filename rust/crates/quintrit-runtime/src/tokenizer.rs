@@ -1,9 +1,18 @@
-//! HuggingFace `tokenizers` crate integration for sub-millisecond BPE encoding and decoding.
+//! Tokenizer integration supporting HuggingFace BPE and SentencePiece (`llama`) vocabularies from GGUF metadata.
 
 use ahash::AHashMap;
+use quintrit_format::{GgufFile, GgufMetadataValue};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::path::Path;
 use tokenizers::models::bpe::BPE;
 use tokenizers::{AddedToken, Tokenizer};
+
+/// GGUF token type of a normal vocabulary token (`LLAMA_TOKEN_TYPE_NORMAL`).
+pub const GGUF_TOKEN_TYPE_NORMAL: i32 = 1;
+
+/// GGUF token type of an unknown token (`LLAMA_TOKEN_TYPE_UNKNOWN`).
+pub const GGUF_TOKEN_TYPE_UNKNOWN: i32 = 2;
 
 /// GGUF token type of a control token (`tokenizer.ggml.token_type`, llama.cpp `LLAMA_TOKEN_TYPE_CONTROL`), such as
 /// `<|endoftext|>`.
@@ -13,11 +22,23 @@ pub const GGUF_TOKEN_TYPE_CONTROL: i32 = 3;
 /// vocabularies or the line feed in Falcon3's.
 pub const GGUF_TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
-/// High-performance tokenizer wrapper providing BPE text encoding and decoding.
+/// GGUF token type of an unused token slot (`LLAMA_TOKEN_TYPE_UNUSED`).
+pub const GGUF_TOKEN_TYPE_UNUSED: i32 = 5;
+
+/// GGUF token type of a byte fallback token (`LLAMA_TOKEN_TYPE_BYTE`), such as `<0x0A>`.
+pub const GGUF_TOKEN_TYPE_BYTE: i32 = 6;
+
+enum TokenizerBackend {
+    Hf(Tokenizer),
+    Spm(SpmTokenizer),
+}
+
+/// High-performance tokenizer wrapper providing text encoding and decoding for BPE and SentencePiece models.
 pub struct QuintritTokenizer {
-    inner: Tokenizer,
+    backend: TokenizerBackend,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
+    add_eos_token: bool,
 }
 
 impl QuintritTokenizer {
@@ -29,10 +50,111 @@ impl QuintritTokenizer {
     ) -> Result<Self, String> {
         let tokenizer = Tokenizer::from_file(path).map_err(|e| e.to_string())?;
         Ok(Self {
-            inner: tokenizer,
+            backend: TokenizerBackend::Hf(tokenizer),
             bos_token_id: bos_id,
             eos_token_id: eos_id,
+            add_eos_token: false,
         })
+    }
+
+    /// Constructs a tokenizer directly from GGUF metadata, dispatching on `tokenizer.ggml.model` (`"gpt2"` or `"llama"`).
+    pub fn from_gguf(
+        gguf: &GgufFile,
+        bos_id: Option<u32>,
+        eos_id: Option<u32>,
+    ) -> Result<Self, String> {
+        let tokens = gguf
+            .metadata
+            .get("tokenizer.ggml.tokens")
+            .and_then(|v| v.as_string_array())
+            .ok_or_else(|| "GGUF metadata missing tokenizer.ggml.tokens".to_string())?;
+
+        let token_types: Option<Vec<i32>> = match gguf.metadata.get("tokenizer.ggml.token_type") {
+            Some(GgufMetadataValue::Array(items)) => items
+                .iter()
+                .map(|v| match v {
+                    GgufMetadataValue::Int32(t) => Some(*t),
+                    other => other.as_u64().and_then(|t| i32::try_from(t).ok()),
+                })
+                .collect(),
+            _ => None,
+        };
+
+        let model_kind = gguf
+            .metadata
+            .get("tokenizer.ggml.model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gpt2");
+        let add_eos_token = gguf
+            .metadata
+            .get("tokenizer.ggml.add_eos_token")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        match model_kind {
+            "llama" => {
+                let scores: Option<Vec<f32>> = match gguf.metadata.get("tokenizer.ggml.scores") {
+                    Some(GgufMetadataValue::Array(items)) => items
+                        .iter()
+                        .map(|v| match v {
+                            GgufMetadataValue::Float32(f) => Some(*f),
+                            GgufMetadataValue::Float64(f) => Some(*f as f32),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => None,
+                };
+                // In llama.cpp, SPM defaults add_space_prefix to true unless overridden in metadata.
+                let add_space_prefix = gguf
+                    .metadata
+                    .get("tokenizer.ggml.add_space_prefix")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let unk_id = gguf
+                    .metadata
+                    .get("tokenizer.ggml.unknown_token_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                let spm = SpmTokenizer::from_gguf_metadata(
+                    &tokens,
+                    scores.as_deref(),
+                    token_types.as_deref(),
+                    add_space_prefix,
+                    bos_id,
+                    eos_id,
+                    unk_id,
+                )?;
+                Ok(Self {
+                    backend: TokenizerBackend::Spm(spm),
+                    bos_token_id: bos_id,
+                    eos_token_id: eos_id,
+                    add_eos_token,
+                })
+            }
+            "gpt2" => {
+                let merges = gguf
+                    .metadata
+                    .get("tokenizer.ggml.merges")
+                    .and_then(|v| v.as_string_array());
+                let pre = gguf
+                    .metadata
+                    .get("tokenizer.ggml.pre")
+                    .and_then(|v| v.as_str());
+                let mut tok = Self::build(
+                    &tokens,
+                    merges.as_deref(),
+                    token_types.as_deref(),
+                    PreTokenizerKind::from_gguf(pre)?,
+                    bos_id,
+                    eos_id,
+                )?;
+                tok.add_eos_token = add_eos_token;
+                Ok(tok)
+            }
+            other => Err(format!(
+                "tokenizer model '{other}' is not supported (expected 'gpt2' or 'llama')"
+            )),
+        }
     }
 
     /// Constructs a HuggingFace BPE tokenizer directly from GGUF metadata tokens and merges.
@@ -79,6 +201,34 @@ impl QuintritTokenizer {
         Self::build(tokens, merges, token_types, PreTokenizerKind::from_gguf(pre)?, bos_id, eos_id)
     }
 
+    /// Constructs a SentencePiece (`"llama"`) tokenizer directly from GGUF token, score and type arrays.
+    pub fn from_spm_metadata(
+        tokens: &[String],
+        scores: Option<&[f32]>,
+        token_types: Option<&[i32]>,
+        add_space_prefix: bool,
+        add_eos_token: bool,
+        bos_id: Option<u32>,
+        eos_id: Option<u32>,
+        unk_id: Option<u32>,
+    ) -> Result<Self, String> {
+        let spm = SpmTokenizer::from_gguf_metadata(
+            tokens,
+            scores,
+            token_types,
+            add_space_prefix,
+            bos_id,
+            eos_id,
+            unk_id,
+        )?;
+        Ok(Self {
+            backend: TokenizerBackend::Spm(spm),
+            bos_token_id: bos_id,
+            eos_token_id: eos_id,
+            add_eos_token,
+        })
+    }
+
     fn build(
         tokens: &[String],
         merges: Option<&[String]>,
@@ -115,9 +265,13 @@ impl QuintritTokenizer {
         let bpe_model = bpe_builder.build().map_err(|e| e.to_string())?;
         let mut tokenizer = Tokenizer::new(bpe_model);
 
-        // Configure ByteLevel pre-tokenizer and decoder for GPT-2/Falcon/LLaMA BPE compatibility
+        // Configure pre-tokenizer and decoder for GPT-2/Falcon/LLaMA/Gemma BPE compatibility
         tokenizer.with_pre_tokenizer(Some(pre_kind.build()?));
-        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        if pre_kind.uses_metaspace() {
+            tokenizer.with_decoder(Some(tokenizers::decoders::metaspace::Metaspace::default()));
+        } else {
+            tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        }
 
         if let Some(types) = token_types {
             let specials: Vec<AddedToken> = tokens
@@ -140,35 +294,57 @@ impl QuintritTokenizer {
         }
 
         Ok(Self {
-            inner: tokenizer,
+            backend: TokenizerBackend::Hf(tokenizer),
             bos_token_id: bos_id,
             eos_token_id: eos_id,
+            add_eos_token: false,
         })
     }
 
     /// Encodes text into a vector of token IDs.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        match self.inner.encode(text, false) {
-            Ok(encoding) => encoding.get_ids().to_vec(),
-            Err(_) => Vec::new(),
+        match &self.backend {
+            TokenizerBackend::Hf(inner) => match inner.encode(text, false) {
+                Ok(encoding) => encoding.get_ids().to_vec(),
+                Err(_) => Vec::new(),
+            },
+            TokenizerBackend::Spm(spm) => spm.encode(text),
         }
     }
 
     /// Decodes a sequence of token IDs back into human-readable text.
     pub fn decode(&self, token_ids: &[u32]) -> String {
-        let s = self.inner.decode(token_ids, true).unwrap_or_default();
-        s.replace('Ġ', " ").replace('Ċ', "\n")
+        match &self.backend {
+            TokenizerBackend::Hf(inner) => {
+                let s = inner.decode(token_ids, true).unwrap_or_default();
+                s.replace('Ġ', " ").replace('Ċ', "\n")
+            }
+            TokenizerBackend::Spm(spm) => spm.decode(token_ids),
+        }
     }
 
     /// Decodes a single token ID into a string fragment.
     ///
-    /// A byte-level token can hold only part of a multi-byte UTF-8 character, which comes back as U+FFFD. Use
-    /// [`StreamDecoder`] to decode generated tokens one at a time.
+    /// A byte-level or `<0xXX>` token can hold only part of a multi-byte UTF-8 character, which comes back as U+FFFD.
+    /// Use [`StreamDecoder`] to decode generated tokens one at a time.
     pub fn decode_token(&self, token_id: u32) -> String {
-        let s = self.inner.decode(&[token_id], true).unwrap_or_else(|_| {
-            self.inner.id_to_token(token_id).unwrap_or_default()
-        });
-        s.replace('Ġ', " ").replace('Ċ', "\n")
+        match &self.backend {
+            TokenizerBackend::Hf(inner) => {
+                let s = inner
+                    .decode(&[token_id], true)
+                    .unwrap_or_else(|_| inner.id_to_token(token_id).unwrap_or_default());
+                s.replace('Ġ', " ").replace('Ċ', "\n")
+            }
+            TokenizerBackend::Spm(spm) => spm.decode_token(token_id),
+        }
+    }
+
+    /// Returns the raw vocabulary string for `id`, if present.
+    pub fn id_to_token(&self, id: u32) -> Option<String> {
+        match &self.backend {
+            TokenizerBackend::Hf(inner) => inner.id_to_token(id),
+            TokenizerBackend::Spm(spm) => spm.tokens.get(id as usize).cloned(),
+        }
     }
 
     /// Returns the Beginning-of-Sequence (BOS) token ID.
@@ -183,15 +359,363 @@ impl QuintritTokenizer {
         self.eos_token_id
     }
 
+    /// Whether prompts encoded with this tokenizer should append `eos_token_id` (`tokenizer.ggml.add_eos_token`).
+    #[inline]
+    pub fn add_eos_token(&self) -> bool {
+        self.add_eos_token
+    }
+
     /// Total vocabulary size.
     #[inline]
     pub fn vocab_size(&self) -> usize {
-        self.inner.get_vocab_size(true)
+        match &self.backend {
+            TokenizerBackend::Hf(inner) => inner.get_vocab_size(true),
+            TokenizerBackend::Spm(spm) => spm.tokens.len(),
+        }
     }
 
-    /// Access inner tokenizer
-    pub fn inner(&self) -> &Tokenizer {
-        &self.inner
+    /// Access the underlying HuggingFace tokenizer when the backend is BPE (`None` for SentencePiece).
+    pub fn inner(&self) -> Option<&Tokenizer> {
+        match &self.backend {
+            TokenizerBackend::Hf(inner) => Some(inner),
+            TokenizerBackend::Spm(_) => None,
+        }
+    }
+}
+
+/// SentencePiece (`tokenizer.ggml.model = "llama"`) encoder/decoder matching llama.cpp's `llm_tokenizer_spm_session`.
+struct SpmTokenizer {
+    tokens: Vec<String>,
+    scores: Vec<f32>,
+    token_types: Vec<i32>,
+    token_to_id: AHashMap<String, u32>,
+    /// `(text, id)` pairs of control and user-defined tokens scanned in order to partition raw text before BPE.
+    special_tokens: Vec<(String, u32)>,
+    byte_tokens: [Option<u32>; 256],
+    unk_token_id: Option<u32>,
+    bos_token_id: Option<u32>,
+    add_space_prefix: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SpmSymbol {
+    prev: isize,
+    next: isize,
+    start: usize,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SpmBigram {
+    left: usize,
+    right: usize,
+    score: f32,
+    size: usize,
+}
+
+impl PartialEq for SpmBigram {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.left == other.left
+    }
+}
+
+impl Eq for SpmBigram {}
+
+impl PartialOrd for SpmBigram {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SpmBigram {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap: higher score wins; equal score breaks ties by smaller left byte/symbol index.
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+impl SpmTokenizer {
+    fn from_gguf_metadata(
+        tokens: &[String],
+        scores: Option<&[f32]>,
+        token_types: Option<&[i32]>,
+        add_space_prefix: bool,
+        bos_id: Option<u32>,
+        _eos_id: Option<u32>,
+        unk_id: Option<u32>,
+    ) -> Result<Self, String> {
+        let n = tokens.len();
+        let mut token_to_id = AHashMap::with_capacity(n);
+        let mut scores_vec = Vec::with_capacity(n);
+        let mut types_vec = Vec::with_capacity(n);
+        let mut byte_tokens = [None; 256];
+        let mut special_tokens = Vec::new();
+        let mut resolved_unk = unk_id;
+
+        for (i, text) in tokens.iter().enumerate() {
+            let id = i as u32;
+            let score = scores.and_then(|s| s.get(i).copied()).unwrap_or(0.0);
+            let ty = token_types
+                .and_then(|t| t.get(i).copied())
+                .unwrap_or(GGUF_TOKEN_TYPE_NORMAL);
+            scores_vec.push(score);
+            types_vec.push(ty);
+
+            if ty == GGUF_TOKEN_TYPE_UNKNOWN && resolved_unk.is_none() {
+                resolved_unk = Some(id);
+            }
+            if ty == GGUF_TOKEN_TYPE_BYTE {
+                if let Some(b) = parse_spm_byte_token(text) {
+                    byte_tokens[b as usize] = Some(id);
+                }
+            } else if (ty == GGUF_TOKEN_TYPE_CONTROL || ty == GGUF_TOKEN_TYPE_USER_DEFINED)
+                && !text.is_empty()
+            {
+                special_tokens.push((text.clone(), id));
+            }
+            token_to_id.entry(text.clone()).or_insert(id);
+        }
+
+        // Fill any byte slots whose token_type array was omitted or typed as normal.
+        for (i, text) in tokens.iter().enumerate() {
+            if let Some(b) = parse_spm_byte_token(text) {
+                byte_tokens[b as usize].get_or_insert(i as u32);
+            }
+        }
+
+        // Longest special token first so longer delimiters such as `<|im_start|>` win over shorter prefixes.
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        Ok(Self {
+            tokens: tokens.to_vec(),
+            scores: scores_vec,
+            token_types: types_vec,
+            token_to_id,
+            special_tokens,
+            byte_tokens,
+            unk_token_id: resolved_unk,
+            bos_token_id: bos_id,
+            add_space_prefix,
+        })
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        enum Fragment<'a> {
+            Raw(&'a str),
+            Token(u32),
+        }
+
+        let mut fragments = vec![Fragment::Raw(text)];
+        for (pat, id) in &self.special_tokens {
+            let mut next_fragments = Vec::with_capacity(fragments.len());
+            for frag in fragments {
+                match frag {
+                    Fragment::Token(t) => next_fragments.push(Fragment::Token(t)),
+                    Fragment::Raw(mut s) => {
+                        while let Some(pos) = s.find(pat.as_str()) {
+                            if pos > 0 {
+                                next_fragments.push(Fragment::Raw(&s[..pos]));
+                            }
+                            next_fragments.push(Fragment::Token(*id));
+                            s = &s[pos + pat.len()..];
+                        }
+                        if !s.is_empty() {
+                            next_fragments.push(Fragment::Raw(s));
+                        }
+                    }
+                }
+            }
+            fragments = next_fragments;
+        }
+
+        let mut output = Vec::new();
+        let mut is_prev_special = true;
+        for frag in fragments {
+            match frag {
+                Fragment::Token(id) => {
+                    output.push(id);
+                    is_prev_special = true;
+                }
+                Fragment::Raw(raw) => {
+                    let mut escaped = String::with_capacity(raw.len() + 4);
+                    if self.add_space_prefix && is_prev_special {
+                        escaped.push('\u{2581}');
+                    }
+                    for ch in raw.chars() {
+                        if ch == ' ' {
+                            escaped.push('\u{2581}');
+                        } else {
+                            escaped.push(ch);
+                        }
+                    }
+                    self.tokenize_fragment(&escaped, &mut output);
+                    is_prev_special = false;
+                }
+            }
+        }
+        output
+    }
+
+    fn tokenize_fragment(&self, text: &str, output: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        let mut symbols: Vec<SpmSymbol> = Vec::new();
+        for (idx, ch) in text.char_indices() {
+            let len = ch.len_utf8();
+            symbols.push(SpmSymbol {
+                prev: symbols.len() as isize - 1,
+                next: -1,
+                start: idx,
+                len,
+            });
+        }
+        for i in 0..symbols.len().saturating_sub(1) {
+            symbols[i].next = (i + 1) as isize;
+        }
+
+        let mut rev_merge: AHashMap<String, (usize, usize)> = AHashMap::new();
+        let mut heap = BinaryHeap::new();
+
+        let try_add = |left: isize,
+                       right: isize,
+                       symbols: &[SpmSymbol],
+                       heap: &mut BinaryHeap<SpmBigram>,
+                       rev_merge: &mut AHashMap<String, (usize, usize)>| {
+            if left < 0 || right < 0 {
+                return;
+            }
+            let l = left as usize;
+            let r = right as usize;
+            let merged_len = symbols[l].len + symbols[r].len;
+            let slice = &text[symbols[l].start..symbols[l].start + merged_len];
+            if let Some(&id) = self.token_to_id.get(slice) {
+                heap.push(SpmBigram {
+                    left: l,
+                    right: r,
+                    score: self.scores[id as usize],
+                    size: merged_len,
+                });
+                rev_merge.insert(slice.to_string(), (l, r));
+            }
+        };
+
+        for i in 1..symbols.len() {
+            try_add((i - 1) as isize, i as isize, &symbols, &mut heap, &mut rev_merge);
+        }
+
+        while let Some(bigram) = heap.pop() {
+            let l = bigram.left;
+            let r = bigram.right;
+            if symbols[l].len == 0 || symbols[r].len == 0 || symbols[l].len + symbols[r].len != bigram.size {
+                continue;
+            }
+            symbols[l].len += symbols[r].len;
+            symbols[r].len = 0;
+            let next = symbols[r].next;
+            symbols[l].next = next;
+            if next >= 0 {
+                symbols[next as usize].prev = l as isize;
+            }
+            try_add(symbols[l].prev, l as isize, &symbols, &mut heap, &mut rev_merge);
+            try_add(l as isize, symbols[l].next, &symbols, &mut heap, &mut rev_merge);
+        }
+
+        let mut cur = 0isize;
+        while cur >= 0 {
+            let mut stack = vec![cur as usize];
+            while let Some(sym_idx) = stack.pop() {
+                let sym = symbols[sym_idx];
+                let slice = &text[sym.start..sym.start + sym.len];
+                if let Some(&id) = self.token_to_id.get(slice) {
+                    output.push(id);
+                } else if let Some(&(l, r)) = rev_merge.get(slice) {
+                    stack.push(r);
+                    stack.push(l);
+                } else {
+                    for &b in slice.as_bytes() {
+                        if let Some(bid) = self.byte_tokens[b as usize].or(self.unk_token_id) {
+                            output.push(bid);
+                        }
+                    }
+                }
+            }
+            cur = symbols[cur as usize].next;
+        }
+    }
+
+    fn decode_bytes(&self, token_ids: &[u32], skip_special: bool) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut saw_bos = false;
+        for (idx, &id) in token_ids.iter().enumerate() {
+            let Some(text) = self.tokens.get(id as usize) else {
+                continue;
+            };
+            let ty = self.token_types.get(id as usize).copied().unwrap_or(GGUF_TOKEN_TYPE_NORMAL);
+            if idx == 0 && self.bos_token_id == Some(id) {
+                saw_bos = true;
+            }
+            if skip_special && matches!(ty, GGUF_TOKEN_TYPE_CONTROL | GGUF_TOKEN_TYPE_UNKNOWN | GGUF_TOKEN_TYPE_UNUSED) {
+                continue;
+            }
+            if ty == GGUF_TOKEN_TYPE_BYTE {
+                if let Some(b) = parse_spm_byte_token(text) {
+                    out.push(b);
+                    continue;
+                }
+            } else if ty == GGUF_TOKEN_TYPE_USER_DEFINED || ty == GGUF_TOKEN_TYPE_CONTROL {
+                out.extend_from_slice(text.as_bytes());
+                continue;
+            } else if let Some(b) = parse_spm_byte_token(text) {
+                out.push(b);
+                continue;
+            }
+            for ch in text.chars() {
+                if ch == '\u{2581}' {
+                    out.push(b' ');
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        (out, saw_bos)
+    }
+
+    fn decode(&self, token_ids: &[u32]) -> String {
+        let (bytes, saw_bos) = self.decode_bytes(token_ids, true);
+        let mut s = String::from_utf8_lossy(&bytes).into_owned();
+        if self.add_space_prefix && !saw_bos && s.starts_with(' ') {
+            s.remove(0);
+        }
+        s
+    }
+
+    fn decode_token(&self, token_id: u32) -> String {
+        let (bytes, _) = self.decode_bytes(&[token_id], true);
+        if bytes.is_empty()
+            && self
+                .tokens
+                .get(token_id as usize)
+                .is_none()
+        {
+            return String::new();
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn parse_spm_byte_token(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 6 && bytes.starts_with(b"<0x") && bytes[5] == b'>' {
+        u8::from_str_radix(&text[3..5], 16).ok()
+    } else {
+        None
     }
 }
 
@@ -210,9 +734,23 @@ pub enum PreTokenizerKind {
     Qwen35,
     /// Tekken split (`tekken`, `pixtral`), with `ignore_merges`.
     Tekken,
+    /// GPT-4o (`gpt-4o`) split.
+    Gpt4o,
+    /// SmolLM / StarCoder / Command-R / EXAONE split (`smollm`, `starcoder`, `refact`, `command-r`, ...).
+    SmolLm,
+    /// DeepSeek LLM split (`deepseek-llm`).
+    DeepSeekLlm,
+    /// DeepSeek Coder split (`deepseek-coder`).
+    DeepSeekCoder,
+    /// DeepSeek v3 split (`deepseek-v3`, `hunyuan-dense`, `joyai-llm`).
+    DeepSeek3,
+    /// Original Falcon (`falcon`) split.
+    Falcon,
     /// Falcon-E (`falcon_e`, not known to llama.cpp): the Hugging Face tokenizer of the model, a contiguous
     /// punctuation split, the Tekken expression and a split of every digit.
     FalconE,
+    /// Gemma / Gemma 4 SPM-style BPE split (`gemma`, `gemma4`, `granite-embed-multi-311m`).
+    Gemma4,
 }
 
 const GPT2_REGEX: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
@@ -220,11 +758,41 @@ const LLAMA3_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L
 const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const TEKKEN_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// llama.cpp's `default` type: these expressions split the text one after the other.
 const DEFAULT_REGEXES: [&str; 4] = [
     r"[\p{P}\$\+<=>\^~\|]+",
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)",
     r"\p{N}+",
+    r"[0-9][0-9][0-9]",
+];
+const SMOLLM_REGEXES: [&str; 2] = [
+    r"\p{N}",
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)",
+];
+const DEEPSEEK_LLM_REGEXES: [&str; 6] = [
+    "[\r\n]",
+    r"\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+",
+    r"\s?[!-/:-~！-／：-～‘-‟　-。]+",
+    r"\s+$",
+    "[一-龥ࠀ-一가-퟿]+",
+    r"\p{N}+",
+];
+const DEEPSEEK_CODER_REGEXES: [&str; 5] = [
+    "[\r\n]",
+    r"\s?\p{L}+",
+    r"\s?\p{P}+",
+    "[一-龥ࠀ-一가-퟿]+",
+    r"\p{N}",
+];
+const DEEPSEEK3_REGEXES: [&str; 3] = [
+    r"\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
+];
+const FALCON_REGEXES: [&str; 3] = [
+    r"[\p{P}\$\+<=>\^~\|`]+",
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)",
     r"[0-9][0-9][0-9]",
 ];
 
@@ -237,11 +805,50 @@ impl PreTokenizerKind {
             Some("llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0" | "jina-v5-nano" | "lfm2") => {
                 Self::Llama3
             }
-            Some("qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2") => Self::Qwen2,
+            Some("qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "stablelm2" | "hunyuan" | "solar-open") => {
+                Self::Qwen2
+            }
             Some("qwen35") => Self::Qwen35,
             Some("tekken" | "pixtral") => Self::Tekken,
+            Some("gpt-4o" | "gpt4o") => Self::Gpt4o,
+            Some(
+                "smollm"
+                | "starcoder"
+                | "refact"
+                | "command-r"
+                | "codeshell"
+                | "exaone"
+                | "minerva-7b"
+                | "mellum2",
+            ) => Self::SmolLm,
+            Some("deepseek-llm") => Self::DeepSeekLlm,
+            Some("deepseek-coder") => Self::DeepSeekCoder,
+            Some("deepseek-v3" | "hunyuan-dense" | "joyai-llm") => Self::DeepSeek3,
+            Some("falcon") => Self::Falcon,
             Some("falcon_e") => Self::FalconE,
-            Some("gpt-2" | "phi-2" | "gpt2") => Self::Gpt2,
+            Some("gemma" | "gemma4" | "granite-embed-multi-311m") => Self::Gemma4,
+            Some(
+                "gpt-2"
+                | "phi-2"
+                | "gpt2"
+                | "mpt"
+                | "olmo"
+                | "jais"
+                | "trillion"
+                | "granite-docling"
+                | "jina-es"
+                | "jina-de"
+                | "gigachat"
+                | "jina-v2-es"
+                | "jina-v2-de"
+                | "a.x-4.0"
+                | "mellum"
+                | "exaone4"
+                | "modern-bert"
+                | "jina-v1-en"
+                | "jina-v2-code"
+                | "roberta-bpe",
+            ) => Self::Gpt2,
             Some(other) => return Err(format!("unknown pre-tokenizer type '{other}' (tokenizer.ggml.pre)")),
         })
     }
@@ -251,8 +858,13 @@ impl PreTokenizerKind {
         matches!(self, Self::Llama3 | Self::Tekken)
     }
 
+    fn uses_metaspace(self) -> bool {
+        matches!(self, Self::Gemma4)
+    }
+
     fn build(self) -> Result<tokenizers::PreTokenizerWrapper, String> {
         use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::pre_tokenizers::metaspace::Metaspace;
         use tokenizers::pre_tokenizers::punctuation::Punctuation;
         use tokenizers::pre_tokenizers::sequence::Sequence;
         use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
@@ -274,11 +886,22 @@ impl PreTokenizerKind {
             Self::Qwen2 => seq(vec![split(QWEN2_REGEX)?]),
             Self::Qwen35 => seq(vec![split(QWEN35_REGEX)?]),
             Self::Tekken => seq(vec![split(TEKKEN_REGEX)?]),
+            Self::Gpt4o => seq(vec![split(GPT4O_REGEX)?]),
+            Self::SmolLm => seq(SMOLLM_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
+            Self::DeepSeekLlm => seq(DEEPSEEK_LLM_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
+            Self::DeepSeekCoder => seq(DEEPSEEK_CODER_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
+            Self::DeepSeek3 => seq(DEEPSEEK3_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
+            Self::Falcon => seq(FALCON_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
             Self::FalconE => Sequence::new(vec![
                 Punctuation::new(SplitDelimiterBehavior::Contiguous).into(),
                 split(TEKKEN_REGEX)?,
                 bytes,
                 split("[0-9]")?,
+            ])
+            .into(),
+            Self::Gemma4 => Sequence::new(vec![
+                split(r"[^\n]+|[\n]+")?,
+                Metaspace::default().into(),
             ])
             .into(),
         })

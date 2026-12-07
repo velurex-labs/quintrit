@@ -28,6 +28,7 @@ percent, see [Compiler flags](../kernels.md#compiler-flags).
 
 | Option | Meaning |
 |---|---|
+| `inspect <PATH>` / `--check` | Inspect GGUF metadata and tensor types without loading or transcoding weights; exits `0` if supported for `--device`, else `1`. |
 | `--model <PATH>` | GGUF model file. Without it the tool looks in a `models/` directory. |
 | `--prompt <TEXT>` | Prompt for text generation. |
 | `--max-tokens <N>` | New tokens at most (default 32). |
@@ -43,13 +44,11 @@ percent, see [Compiler flags](../kernels.md#compiler-flags).
 | `--prompt-file <PATH>` | Read the prompt from a text file instead of `--prompt`. |
 | `--chat-template` | Wrap the prompt as one user message in the chat template of the model. |
 | `--warmup <N>`, `--repeat <N>` | With `--bench`: runs that are executed and discarded first (default 0), and measured runs (default 1). |
-| `--json` | With `--bench`: print one more line, `QUINTRIT_BENCH_JSON {...}`, with every run, the median, minimum and maximum, the device, kernel, thread count and context. |
+| `--json` | With `--check`/`inspect`: print the compatibility report as JSON. With `--bench`: print one more line, `QUINTRIT_BENCH_JSON {...}`, with every run, the median, minimum and maximum, the device, kernel, thread count and context. |
 | `-h`, `--help` | Show the help text. |
 
 ## Models
 
-Any GGUF model with ternary weights (`I2_S`, `TQ1_0` or `TQ2_0`; `I2_S` and block-scaled `Q2_0` models also on a GPU) of the BitNet b1.58, Falcon3 or LLaMA families. The weights are
-transcoded into RAM at start-up, which takes from seconds to minutes depending on the size of the model. Models are not part
-of this repository; take them from their publishers and read their licenses.
+Any GGUF model covering the supported architectures, tensor formats (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`, `Q8_0`/`Q4_0`/`Q6_K`/`BF16`/`F16`), and BPE/SentencePiece tokenizers listed in the [GGUF compatibility matrix](../gguf-compatibility.md). The weights are transcoded into RAM at start-up, which takes from seconds to minutes depending on the size of the model. Models are not part of this repository; take them from their publishers and read their licenses.
 
 Determinism: with `--temp 0.0` the text is the same for every kernel and every run on the same operating system.

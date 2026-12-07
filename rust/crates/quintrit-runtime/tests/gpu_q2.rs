@@ -525,3 +525,416 @@ fn batched_block_scaled_layer_kernels_equal_the_single_token_kernels() {
         assert_eq!(bits(&got[t * n..(t + 1) * n]), bits(&one_out.to_vec().unwrap()), "swiglu of token {t}");
     }
 }
+
+#[test]
+fn q4_0_q6_k_and_q8_k_quant_match_the_cpu() {
+    use quintrit_cuda::{Q4_0Matrix, Q6KMatrix, QuantKernels};
+    use quintrit_runtime::quant::{dot_q4_0_q8_0, dot_q6_k_q8_k, quantize_q8_k};
+
+    let Some(g) = gpu() else { return };
+    let qk = QuantKernels::new(&g.device).unwrap();
+    let mut rng = Rng(41);
+
+    let rows = 67usize;
+    let cols = 768usize; // divisible by 32 and 256
+    let x: Vec<f32> = activations_f32(cols, &mut rng);
+
+    // 1. Q4_0 GEMV bit-identical to CPU dot_q4_0_q8_0
+    let nb32 = cols / 32;
+    let mut w4_qs = Vec::with_capacity(rows * (cols / 2));
+    let mut w4_sc_f16 = Vec::with_capacity(rows * nb32);
+    let mut w4_sc_f32 = Vec::with_capacity(rows * nb32);
+    for r in 0..rows {
+        for b in 0..nb32 {
+            let s = f32_to_f16(0.01 * ((b % 7 + r % 3 + 1) as f32) * if r % 2 == 0 { 1.0 } else { -1.0 });
+            w4_sc_f16.push(s);
+            w4_sc_f32.push(f16_to_f32(s));
+            for k in 0..16 {
+                w4_qs.push((((rng.next() + k as u64) & 0xFF) as u8));
+            }
+        }
+    }
+    let mat4 = Q4_0Matrix::new(&g.device, &w4_qs, &w4_sc_f16, rows, cols).unwrap();
+    let xb = g.device.upload(&x).unwrap();
+    let d_qs = g.device.alloc_zeroed::<i8>(cols).unwrap();
+    let d_ad = g.device.alloc_zeroed::<f32>(nb32).unwrap();
+    let d_out4 = g.device.alloc_zeroed::<f32>(rows).unwrap();
+    g.q2.quantize(&g.stream, &xb, &d_qs, &d_ad, cols).unwrap();
+    qk.gemv_q4_0(&g.stream, &mat4, &d_qs, &d_ad, &d_out4).unwrap();
+    g.stream.synchronize().unwrap();
+    let got4 = d_out4.to_vec().unwrap();
+
+    let (mut cq8, mut cad) = (vec![0i8; cols], vec![0.0f32; nb32]);
+    quantize_q8_0_scalar(&x, &mut cq8, &mut cad);
+    let want4: Vec<f32> = (0..rows)
+        .map(|r| dot_q4_0_q8_0(&w4_qs[r * (cols / 2)..(r + 1) * (cols / 2)], &w4_sc_f32[r * nb32..(r + 1) * nb32], &cq8, &cad))
+        .collect();
+    assert_eq!(bits(&got4), bits(&want4), "GPU gemv_q4_0 vs CPU dot_q4_0_q8_0");
+
+    // 2. Q8_K quantization + Q6_K GEMV bit-identical to CPU quantize_q8_k + dot_q6_k_q8_k
+    let nbk = cols / 256;
+    let d_qk_qs = g.device.alloc_zeroed::<i8>(cols).unwrap();
+    let d_qk_bs = g.device.alloc_zeroed::<i16>(nbk * 16).unwrap();
+    let d_qk_d = g.device.alloc_zeroed::<f32>(nbk).unwrap();
+    qk.q8_k_quant(&g.stream, &xb, &d_qk_qs, &d_qk_bs, &d_qk_d, cols).unwrap();
+
+    let mut w6_ql = Vec::with_capacity(rows * nbk * 128);
+    let mut w6_qh = Vec::with_capacity(rows * nbk * 64);
+    let mut w6_sc = Vec::with_capacity(rows * nbk * 16);
+    let mut w6_d_f16 = Vec::with_capacity(rows * nbk);
+    let mut w6_d_f32 = Vec::with_capacity(rows * nbk);
+    for r in 0..rows {
+        for b in 0..nbk {
+            for k in 0..128 {
+                w6_ql.push(((rng.next() + k as u64) & 0xFF) as u8);
+            }
+            for k in 0..64 {
+                w6_qh.push(((rng.next() + k as u64) & 0xFF) as u8);
+            }
+            for k in 0..16 {
+                w6_sc.push((((r + k * 7 + b * 3) as i32 % 60) - 30) as i8);
+            }
+            let h = f32_to_f16(0.015 * ((b + 1) as f32));
+            w6_d_f16.push(h);
+            w6_d_f32.push(f16_to_f32(h));
+        }
+    }
+    let mat6 = Q6KMatrix::new(&g.device, &w6_ql, &w6_qh, &w6_sc, &w6_d_f16, rows, cols).unwrap();
+    let d_out6 = g.device.alloc_zeroed::<f32>(rows).unwrap();
+    qk.gemv_q6_k(&g.stream, &mat6, &d_qk_qs, &d_qk_bs, &d_qk_d, &d_out6).unwrap();
+    g.stream.synchronize().unwrap();
+
+    let mut c_qk_qs = vec![0i8; cols];
+    let mut c_qk_bs = vec![0i16; nbk * 16];
+    let mut c_qk_d = vec![0.0f32; nbk];
+    quantize_q8_k(&x, &mut c_qk_qs, &mut c_qk_bs, &mut c_qk_d);
+    assert_eq!(d_qk_qs.to_vec().unwrap(), c_qk_qs, "Q8_K codes");
+    assert_eq!(d_qk_bs.to_vec().unwrap(), c_qk_bs, "Q8_K bsums");
+    assert_eq!(bits(&d_qk_d.to_vec().unwrap()), bits(&c_qk_d), "Q8_K d");
+
+    let got6 = d_out6.to_vec().unwrap();
+    let want6: Vec<f32> = (0..rows)
+        .map(|r| {
+            let b0 = r * nbk;
+            dot_q6_k_q8_k(
+                &w6_ql[b0 * 128..(b0 + nbk) * 128],
+                &w6_qh[b0 * 64..(b0 + nbk) * 64],
+                &w6_sc[b0 * 16..(b0 + nbk) * 16],
+                &w6_d_f32[b0..b0 + nbk],
+                &c_qk_qs,
+                &c_qk_bs,
+                &c_qk_d,
+            )
+        })
+        .collect();
+    assert_eq!(bits(&got6), bits(&want6), "GPU gemv_q6_k vs CPU dot_q6_k_q8_k");
+}
+
+#[test]
+fn quant_bias_and_relu2_helpers_match_the_cpu() {
+    use quintrit_cuda::QuantKernels;
+    let Some(g) = gpu() else { return };
+    let qk = QuantKernels::new(&g.device).unwrap();
+    let mut rng = Rng(55);
+
+    let (tokens, q_dim, kv_dim) = (4usize, 64usize, 32usize);
+    let total = q_dim + 2 * kv_dim;
+    let qkv_i32: Vec<i32> = (0..tokens * total).map(|_| (rng.next() % 5000) as i32 - 2500).collect();
+    let act_scales: Vec<f32> = (0..tokens).map(|i| 1.5 + i as f32 * 0.25).collect();
+    let bias: Vec<f32> = (0..total).map(|_| rng.unit() * 0.5).collect();
+    let (ws_q, ws_k, ws_v) = (0.25f32, 0.5f32, 0.125f32);
+
+    let d_qkv = g.device.upload(&qkv_i32).unwrap();
+    let d_sc = g.device.upload(&act_scales).unwrap();
+    let d_bias = g.device.upload(&bias).unwrap();
+    let d_out = g.device.alloc_zeroed::<f32>(tokens * total).unwrap();
+    qk.post_scale_bias_qkv(&g.stream, &d_qkv, &d_sc, (ws_q, ws_k, ws_v), Some(&d_bias), &d_out, q_dim, kv_dim, tokens).unwrap();
+    g.stream.synchronize().unwrap();
+    let got_qkv = d_out.to_vec().unwrap();
+    let mut want_qkv = vec![0.0f32; tokens * total];
+    for t in 0..tokens {
+        let s = act_scales[t];
+        for i in 0..total {
+            let ws = if i < q_dim { ws_q } else if i < q_dim + kv_dim { ws_k } else { ws_v };
+            want_qkv[t * total + i] = qkv_i32[t * total + i] as f32 * (ws / s) + bias[i];
+        }
+    }
+    assert_eq!(bits(&got_qkv), bits(&want_qkv), "post_scale_bias_qkv");
+
+    // ReLU^2 batched helper
+    let inter = 128usize;
+    let gu: Vec<f32> = activations_f32(tokens * 2 * inter, &mut rng);
+    let d_gu = g.device.upload(&gu).unwrap();
+    let d_relu_out = g.device.alloc_zeroed::<f32>(tokens * inter).unwrap();
+    qk.relu2_f32(&g.stream, &d_gu, &d_relu_out, inter, tokens).unwrap();
+    g.stream.synchronize().unwrap();
+    let got_r = d_relu_out.to_vec().unwrap();
+    let mut want_r = vec![0.0f32; tokens * inter];
+    for t in 0..tokens {
+        for i in 0..inter {
+            let g_val = gu[t * 2 * inter + i].max(0.0);
+            want_r[t * inter + i] = (g_val * g_val) * gu[t * 2 * inter + inter + i];
+        }
+    }
+    assert_eq!(bits(&got_r), bits(&want_r), "relu2_f32");
+}
+
+#[test]
+fn gpu_new_dense_features_match_cpu_bit_for_bit() {
+    use quintrit_format::{
+        GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K,
+        GGML_TYPE_Q8_0,
+    };
+    use quintrit_runtime::engine::InferenceEngine;
+    use quintrit_runtime::ops::f32_to_bf16;
+    use std::io::Write;
+
+    let Some(_) = gpu() else { return };
+
+    enum SynMeta<'a> {
+        Str(&'a str),
+        U32(u32),
+        F32(f32),
+        StrArr(&'a [&'a str]),
+    }
+    struct SynTensor {
+        name: String,
+        shape: Vec<u64>,
+        ty: u32,
+        data: Vec<u8>,
+    }
+    let write_gguf = |tag: &str, metas: &[(&str, SynMeta<'_>)], tensors: &[SynTensor]| -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("quintrit_gpu_syn");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{tag}_{}.gguf", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let write_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(metas.len() as u64).to_le_bytes());
+        for (k, v) in metas {
+            write_str(&mut hdr, k);
+            match v {
+                SynMeta::Str(s) => {
+                    hdr.extend_from_slice(&8u32.to_le_bytes());
+                    write_str(&mut hdr, s);
+                }
+                SynMeta::U32(x) => {
+                    hdr.extend_from_slice(&4u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                SynMeta::F32(x) => {
+                    hdr.extend_from_slice(&6u32.to_le_bytes());
+                    hdr.extend_from_slice(&x.to_le_bytes());
+                }
+                SynMeta::StrArr(arr) => {
+                    hdr.extend_from_slice(&9u32.to_le_bytes());
+                    hdr.extend_from_slice(&8u32.to_le_bytes());
+                    hdr.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+                    for s in *arr {
+                        write_str(&mut hdr, s);
+                    }
+                }
+            }
+        }
+        let mut off = 0u64;
+        for t in tensors {
+            write_str(&mut hdr, &t.name);
+            hdr.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+            for &d in &t.shape {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&t.ty.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+            off += (t.data.len().div_ceil(32) * 32) as u64;
+        }
+        let pad = (32 - (hdr.len() % 32)) % 32;
+        hdr.resize(hdr.len() + pad, 0);
+        f.write_all(&hdr).unwrap();
+        for t in tensors {
+            f.write_all(&t.data).unwrap();
+            let p = (32 - (t.data.len() % 32)) % 32;
+            if p > 0 {
+                f.write_all(&vec![0u8; p]).unwrap();
+            }
+        }
+        path
+    };
+
+    let make_f32 = |n: usize, seed: f32| -> Vec<u8> {
+        (0..n).flat_map(|i| (seed + ((i as i32 % 11) - 5) as f32 * 0.03).to_le_bytes()).collect()
+    };
+    let make_f16 = |n: usize, seed: f32| -> Vec<u8> {
+        (0..n).flat_map(|i| f32_to_f16(seed + ((i as i32 % 11) - 5) as f32 * 0.02).to_le_bytes()).collect()
+    };
+    let make_bf16 = |n: usize, seed: f32| -> Vec<u8> {
+        (0..n).flat_map(|i| f32_to_bf16(seed + ((i as i32 % 11) - 5) as f32 * 0.02).to_le_bytes()).collect()
+    };
+    let make_i2s = |rows: usize, cols: usize, pat: u8| -> Vec<u8> {
+        let mut out = vec![pat; rows * cols / 4];
+        out.extend_from_slice(&0.5f32.to_le_bytes());
+        out
+    };
+    let make_q2 = |rows: usize, cols: usize| -> Vec<u8> {
+        const TERNARY_BYTES: [u8; 7] = [0x00, 0x55, 0xAA, 0x12, 0x48, 0x84, 0x21];
+        let nb = rows * cols / 64;
+        let mut out = Vec::with_capacity(nb * 18);
+        for b in 0..nb {
+            out.extend_from_slice(&f32_to_f16(0.25).to_le_bytes());
+            out.resize(out.len() + 16, TERNARY_BYTES[b % TERNARY_BYTES.len()]);
+        }
+        out
+    };
+    let make_q8 = |rows: usize, cols: usize| -> Vec<u8> {
+        let nb = rows * cols / 32;
+        let mut out = Vec::with_capacity(nb * 34);
+        for b in 0..nb {
+            out.extend_from_slice(&f32_to_f16(0.05).to_le_bytes());
+            for j in 0..32 {
+                out.push((((b + j * 3) % 40) as i32 - 20) as i8 as u8);
+            }
+        }
+        out
+    };
+    let make_q4 = |rows: usize, cols: usize| -> Vec<u8> {
+        let nb = rows * cols / 32;
+        let mut out = Vec::with_capacity(nb * 18);
+        for b in 0..nb {
+            out.extend_from_slice(&f32_to_f16(0.1).to_le_bytes());
+            out.resize(out.len() + 16, ((b % 15) as u8) | (((b + 3) % 15) as u8) << 4);
+        }
+        out
+    };
+    let make_q6k = |rows: usize, cols: usize| -> Vec<u8> {
+        let nb = rows * cols / 256;
+        let mut out = Vec::with_capacity(nb * 210);
+        for b in 0..nb {
+            let mut blk = vec![0x23u8; 210];
+            blk[192..208].fill(7u8);
+            blk[208..210].copy_from_slice(&f32_to_f16(0.02 + (b % 3) as f32 * 0.01).to_le_bytes());
+            out.extend_from_slice(&blk);
+        }
+        out
+    };
+
+    let (vocab, hidden, inter, heads, kv_heads, head_dim) = (32usize, 256usize, 256usize, 4usize, 2usize, 64usize);
+    let (q_dim, kv_dim) = (heads * head_dim, kv_heads * head_dim);
+    let toks = [
+        "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11", "t12", "t13", "t14", "t15",
+        "t16", "t17", "t18", "t19", "t20", "t21", "t22", "t23", "t24", "t25", "t26", "t27", "t28", "t29", "t30", "t31",
+    ];
+    let prompt = [1u32, 3, 5, 7];
+
+    let verify_cpu_vs_gpu = |path: &std::path::Path, label: &str| {
+        let mut cpu = InferenceEngine::load_from_gguf(path, 2, None).unwrap();
+        let mut gpu_eng = InferenceEngine::load_from_gguf_on_gpu(path, 0, Some(64)).unwrap();
+
+        let mut want = vec![0.0f32; vocab];
+        for (p, &t) in prompt.iter().enumerate() {
+            if p + 1 == prompt.len() {
+                cpu.forward_token(t, p, &mut want).unwrap();
+            } else {
+                cpu.prefill_token(t, p).unwrap();
+            }
+        }
+
+        // Token-by-token on GPU
+        let mut got_seq = vec![0.0f32; vocab];
+        for (p, &t) in prompt.iter().enumerate() {
+            if p + 1 == prompt.len() {
+                gpu_eng.forward_token(t, p, &mut got_seq).unwrap();
+            } else {
+                gpu_eng.prefill_token(t, p).unwrap();
+            }
+        }
+        assert_eq!(bits(&got_seq), bits(&want), "{label}: GPU seq vs CPU");
+
+        // Batched prefill on GPU
+        gpu_eng.kv_cache.reset();
+        let mut got_batch = vec![0.0f32; vocab];
+        gpu_eng.prefill_tokens(&prompt[..3], 0).unwrap();
+        gpu_eng.forward_token(prompt[3], 3, &mut got_batch).unwrap();
+        assert_eq!(bits(&got_batch), bits(&want), "{label}: GPU batch vs CPU");
+    };
+
+    // Case 1: I2_S + Qwen2 + QK-Norm + attention biases + Q4_0 embed + Q6_K head + BF16/F16 1D norms/biases
+    let p1 = write_gguf(
+        "gpu_i2s_qwen2",
+        &[
+            ("general.architecture", SynMeta::Str("qwen2")),
+            ("qwen2.vocab_size", SynMeta::U32(vocab as u32)),
+            ("qwen2.embedding_length", SynMeta::U32(hidden as u32)),
+            ("qwen2.feed_forward_length", SynMeta::U32(inter as u32)),
+            ("qwen2.block_count", SynMeta::U32(1)),
+            ("qwen2.attention.head_count", SynMeta::U32(heads as u32)),
+            ("qwen2.attention.head_count_kv", SynMeta::U32(kv_heads as u32)),
+            ("qwen2.context_length", SynMeta::U32(64)),
+            ("qwen2.rope.freq_base", SynMeta::F32(1000000.0)),
+            ("tokenizer.ggml.model", SynMeta::Str("gpt2")),
+            ("tokenizer.ggml.tokens", SynMeta::StrArr(&toks)),
+        ],
+        &[
+            SynTensor { name: "token_embd.weight".into(), shape: vec![hidden as u64, vocab as u64], ty: GGML_TYPE_Q4_0, data: make_q4(vocab, hidden) },
+            SynTensor { name: "output.weight".into(), shape: vec![hidden as u64, vocab as u64], ty: GGML_TYPE_Q6_K, data: make_q6k(vocab, hidden) },
+            SynTensor { name: "output_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_BF16, data: make_bf16(hidden, 1.0) },
+            SynTensor { name: "blk.0.attn_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F16, data: make_f16(hidden, 1.0) },
+            SynTensor { name: "blk.0.ffn_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.attn_q_norm.weight".into(), shape: vec![head_dim as u64], ty: GGML_TYPE_BF16, data: make_bf16(head_dim, 0.9) },
+            SynTensor { name: "blk.0.attn_k_norm.weight".into(), shape: vec![head_dim as u64], ty: GGML_TYPE_F16, data: make_f16(head_dim, 1.1) },
+            SynTensor { name: "blk.0.attn_q.bias".into(), shape: vec![q_dim as u64], ty: GGML_TYPE_BF16, data: make_bf16(q_dim, 0.02) },
+            SynTensor { name: "blk.0.attn_k.bias".into(), shape: vec![kv_dim as u64], ty: GGML_TYPE_F16, data: make_f16(kv_dim, -0.02) },
+            SynTensor { name: "blk.0.attn_v.bias".into(), shape: vec![kv_dim as u64], ty: GGML_TYPE_F32, data: make_f32(kv_dim, 0.03) },
+            SynTensor { name: "blk.0.attn_output.bias".into(), shape: vec![hidden as u64], ty: GGML_TYPE_BF16, data: make_bf16(hidden, 0.01) },
+            SynTensor { name: "blk.0.attn_q.weight".into(), shape: vec![hidden as u64, q_dim as u64], ty: GGML_TYPE_I2_S, data: make_i2s(q_dim, hidden, 0xAA) },
+            SynTensor { name: "blk.0.attn_k.weight".into(), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_I2_S, data: make_i2s(kv_dim, hidden, 0x55) },
+            SynTensor { name: "blk.0.attn_v.weight".into(), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_I2_S, data: make_i2s(kv_dim, hidden, 0xAA) },
+            SynTensor { name: "blk.0.attn_output.weight".into(), shape: vec![q_dim as u64, hidden as u64], ty: GGML_TYPE_I2_S, data: make_i2s(hidden, q_dim, 0xAA) },
+            SynTensor { name: "blk.0.ffn_gate.weight".into(), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_I2_S, data: make_i2s(inter, hidden, 0xAA) },
+            SynTensor { name: "blk.0.ffn_up.weight".into(), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_I2_S, data: make_i2s(inter, hidden, 0x55) },
+            SynTensor { name: "blk.0.ffn_down.weight".into(), shape: vec![inter as u64, hidden as u64], ty: GGML_TYPE_I2_S, data: make_i2s(hidden, inter, 0xAA) },
+        ],
+    );
+    verify_cpu_vs_gpu(&p1, "I2_S_Qwen2_QKNorm_Bias_Q4_Q6K");
+    let _ = std::fs::remove_file(&p1);
+
+    // Case 2: Q2_0 + BitNetB158 (Relu2 + Sub-LN) + attn biases + Q8_0 embed + BF16 head
+    let p2 = write_gguf(
+        "gpu_q2_bitnet_subln",
+        &[
+            ("general.architecture", SynMeta::Str("bitnet-b1.58")),
+            ("bitnet-b1.58.vocab_size", SynMeta::U32(vocab as u32)),
+            ("bitnet-b1.58.embedding_length", SynMeta::U32(hidden as u32)),
+            ("bitnet-b1.58.feed_forward_length", SynMeta::U32(inter as u32)),
+            ("bitnet-b1.58.block_count", SynMeta::U32(1)),
+            ("bitnet-b1.58.attention.head_count", SynMeta::U32(heads as u32)),
+            ("bitnet-b1.58.attention.head_count_kv", SynMeta::U32(kv_heads as u32)),
+            ("bitnet-b1.58.context_length", SynMeta::U32(64)),
+            ("tokenizer.ggml.model", SynMeta::Str("gpt2")),
+            ("tokenizer.ggml.tokens", SynMeta::StrArr(&toks)),
+        ],
+        &[
+            SynTensor { name: "token_embd.weight".into(), shape: vec![hidden as u64, vocab as u64], ty: GGML_TYPE_Q8_0, data: make_q8(vocab, hidden) },
+            SynTensor { name: "output.weight".into(), shape: vec![hidden as u64, vocab as u64], ty: GGML_TYPE_BF16, data: make_bf16(vocab * hidden, 0.2) },
+            SynTensor { name: "output_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.attn_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.ffn_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.attn_sub_norm.weight".into(), shape: vec![q_dim as u64], ty: GGML_TYPE_F32, data: make_f32(q_dim, 0.9) },
+            SynTensor { name: "blk.0.ffn_sub_norm.weight".into(), shape: vec![inter as u64], ty: GGML_TYPE_F32, data: make_f32(inter, 1.1) },
+            SynTensor { name: "blk.0.attn_q.bias".into(), shape: vec![q_dim as u64], ty: GGML_TYPE_F32, data: make_f32(q_dim, 0.02) },
+            SynTensor { name: "blk.0.attn_q.weight".into(), shape: vec![hidden as u64, q_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(q_dim, hidden) },
+            SynTensor { name: "blk.0.attn_k.weight".into(), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(kv_dim, hidden) },
+            SynTensor { name: "blk.0.attn_v.weight".into(), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(kv_dim, hidden) },
+            SynTensor { name: "blk.0.attn_output.weight".into(), shape: vec![q_dim as u64, hidden as u64], ty: GGML_TYPE_Q2_0, data: make_q2(hidden, q_dim) },
+            SynTensor { name: "blk.0.ffn_gate.weight".into(), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_Q2_0, data: make_q2(inter, hidden) },
+            SynTensor { name: "blk.0.ffn_up.weight".into(), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_Q2_0, data: make_q2(inter, hidden) },
+            SynTensor { name: "blk.0.ffn_down.weight".into(), shape: vec![inter as u64, hidden as u64], ty: GGML_TYPE_Q2_0, data: make_q2(hidden, inter) },
+        ],
+    );
+    verify_cpu_vs_gpu(&p2, "Q2_0_BitNet_SubLN_Relu2_Bias_Q8_BF16");
+    let _ = std::fs::remove_file(&p2);
+}

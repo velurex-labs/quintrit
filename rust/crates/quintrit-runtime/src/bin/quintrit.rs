@@ -21,10 +21,13 @@ models directly and dynamically transcodes weights into 1.60 bpw Velurex format 
 
 USAGE:
     {program} [OPTIONS]
+    {program} inspect [OPTIONS] <PATH>
 
 OPTIONS:
     --model <PATH>          Path to GGUF model file (*.gguf)
                             (default auto-detected from models/ directory)
+    --check                 Inspect the GGUF header and validate compatibility without loading
+                            or transcoding weights (exits 0 if compatible for --device, else 1)
     --prompt <TEXT>         Input prompt text for autoregressive generation
                             (default: "Once upon a time in a digital world,")
     --max-tokens <N>        Maximum number of tokens to generate (default: 32)
@@ -46,8 +49,8 @@ OPTIONS:
     --chat-template         Wrap the prompt as one user message in the chat template of the model
     --warmup <N>            Benchmark runs that are executed and discarded first (default 0)
     --repeat <N>            Measured benchmark runs (default 1)
-    --json                  After the benchmark print one line `QUINTRIT_BENCH_JSON {{...}}` with all runs and the
-                            run conditions
+    --json                  Print JSON output (`--check`/`inspect` prints the compatibility report;
+                            `--bench` prints `QUINTRIT_BENCH_JSON {{...}}`)
     --chat                  Enter interactive multi-turn chat session
     --stop <TEXT>           Additional stop sequence to halt generation (can be repeated)
     -h, --help              Print this help information
@@ -98,11 +101,19 @@ fn main() {
     let mut chat_template = false;
     let mut prompt_file: Option<PathBuf> = None;
     let mut run_chat = false;
+    let mut run_check = false;
     let mut custom_stops: Vec<String> = Vec::new();
 
     let mut i = 1;
+    if args.get(1).map(String::as_str) == Some("inspect") {
+        run_check = true;
+        i = 2;
+    }
     while i < args.len() {
         match args[i].as_str() {
+            "--check" => {
+                run_check = true;
+            }
             "--model" => {
                 i += 1;
                 if i < args.len() {
@@ -228,6 +239,9 @@ fn main() {
                 print_usage(program);
                 exit(0);
             }
+            arg if run_check && !arg.starts_with('-') => {
+                model_path = PathBuf::from(arg);
+            }
             arg => {
                 eprintln!("Unknown option: {}", arg);
                 print_usage(program);
@@ -235,6 +249,55 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if model_path.is_dir() {
+        let gguf_cand = model_path.join("ggml-model-i2_s.gguf");
+        if gguf_cand.exists() {
+            model_path = gguf_cand;
+        }
+    }
+
+    if run_check {
+        if !model_path.exists() {
+            eprintln!("ERROR: Model file not found at: {}", model_path.display());
+            exit(1);
+        }
+        let gguf = match quintrit_format::GgufFile::open(&model_path) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("ERROR: Failed to parse GGUF header '{}': {e}", model_path.display());
+                exit(1);
+            }
+        };
+        let report = quintrit_runtime::validate::preflight_check(&gguf);
+        let ok = if gpu_device.is_some() { report.gpu_supported } else { report.cpu_supported };
+        if bench_json {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}")));
+        } else {
+            println!("File:          {}", model_path.display());
+            println!("Architecture:  {}", report.architecture);
+            println!("Dimensions:    {} layers, hidden={}, intermediate={}, vocab={}, ctx={}",
+                report.layers, report.hidden_size, report.intermediate_size, report.vocab_size, report.context_length);
+            println!("Tokenizer:     {} (pre: {})",
+                report.tokenizer_model, report.tokenizer_pre.as_deref().unwrap_or("<default>"));
+            println!("Features:      qk_norm={}, attn_sub_norm={}, ffn_sub_norm={}, attn_biases={}",
+                report.qk_norm, report.attn_sub_norm, report.ffn_sub_norm, report.attn_biases);
+            println!("Tensor types:  {}",
+                report.tensor_types.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "));
+            println!("CPU supported: {}", if report.cpu_supported { "yes" } else { "no" });
+            for e in &report.cpu_errors {
+                println!("  [CPU error] {e}");
+            }
+            println!("GPU supported: {}", if report.gpu_supported { "yes" } else { "no" });
+            for e in &report.gpu_errors {
+                println!("  [GPU error] {e}");
+            }
+            for w in &report.warnings {
+                println!("  [Warning]   {w}");
+            }
+        }
+        exit(if ok { 0 } else { 1 });
     }
 
     println!("===============================================================================");
@@ -253,13 +316,6 @@ fn main() {
         eprintln!("ERROR: Model file not found at: {}", model_path.display());
         eprintln!("Please specify a valid GGUF model path via: --model <PATH>");
         exit(1);
-    }
-
-    if model_path.is_dir() {
-        let gguf_cand = model_path.join("ggml-model-i2_s.gguf");
-        if gguf_cand.exists() {
-            model_path = gguf_cand;
-        }
     }
 
     // Load inference engine and transcode into RAM

@@ -62,12 +62,13 @@ with quintrit.open("ggml-model-i2_s.gguf") as gguf:
     packed = gguf.transcode(ternary[0])                   # PackedMatrix, ready for quintrit.gemv
 ```
 
-`GgufFile` lists the tensors and the metadata (`get_metadata`), reads ternary tensors (`I2_S`, `TQ1_0`, `TQ2_0`) and
-converts them into packed matrices.
+`GgufFile` lists the tensors (including `Q2_0` tensors with `dtype == "Q2_0"` and `nbytes`) and the metadata
+(`get_metadata`), exposes raw tensor bytes via `read_raw`, and decodes or transcodes per-tensor-scaled ternary tensors
+(`I2_S`, `TQ1_0`, `TQ2_0`).
 
-It does not read the block-scaled `Q2_0` tensors of the Ternary Bonsai and Ternary Nemotron models, which include the
-model that the "Try it" section of the project README downloads. In such a file `is_ternary` is `False` for every tensor
-(`dtype` reads `UNKNOWN(42)`), so the example above finds nothing to read. The runtime level runs these models.
+For block-scaled `Q2_0` tensors (used by the Ternary Bonsai and Ternary Nemotron models, including the model that the
+"Try it" section of the project README downloads), `is_ternary` is `False` and `read_trits` / `transcode` do not decode
+them, so the example above finds no `is_ternary` tensors to read. The runtime level runs these models.
 
 ## Runtime level
 

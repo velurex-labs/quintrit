@@ -19,7 +19,11 @@ use crate::ops::{
     add_residual, apply_rope, f16_to_f32, f32_to_bf16, f32_to_f16_slice, fwht_blocks, ggml_vec_dot_bf16,
     ggml_vec_dot_f32, quantize_q8_0, rms_norm, sigmoid_f32, silu, softplus_f32, swiglu,
 };
-use quintrit_format::{GgufFile, GgufMetadataValue, GGML_TYPE_BF16, GGML_TYPE_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0};
+pub use crate::quant::{dot_q8_0, dot_q8_0_scalar};
+use quintrit_format::{
+    GgufFile, GgufMetadataValue, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0,
+    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -194,99 +198,12 @@ pub enum Weights {
     Bf16(Vec<u16>),
     /// `Q8_0` rows (int8 codes and one scale per 32 values), `ggml_vec_dot_q8_0_q8_0` with `Q8_0` inputs.
     Q8 { qs: Vec<i8>, d: Vec<f32>, threads: usize },
-}
-
-/// Dot product of a `Q8_0` weight row (codes `w`, block scales `wd`) with `Q8_0` activations (`a`, `ad`), bit-identical
-/// to ggml's `ggml_vec_dot_q8_0_q8_0` (AVX2 code path): eight integer lane sums of four products per block of 32, one
-/// accumulator `acc = fma(wd * ad, lane, acc)`, and the horizontal sum of `hsum_float_8`.
-pub fn dot_q8_0(w: &[i8], wd: &[f32], a: &[i8], ad: &[f32]) -> f32 {
-    assert!(w.len() == a.len() && w.len().is_multiple_of(32) && wd.len() >= w.len() / 32 && ad.len() >= a.len() / 32);
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx512f")
-            && is_x86_feature_detected!("avx512vl")
-            && is_x86_feature_detected!("avx512vnni")
-            && is_x86_feature_detected!("fma")
-        {
-            // SAFETY: the features are available; the lengths are checked above.
-            return unsafe { dot_q8_0_avx512(w, wd, a, ad) };
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            // SAFETY: the dot-product extension is available; the lengths are checked above.
-            return unsafe { dot_q8_0_neon(w, wd, a, ad) };
-        }
-    }
-    dot_q8_0_scalar(w, wd, a, ad)
-}
-
-/// NEON [`dot_q8_0`]: `vdotq_s32` yields the eight lane sums of four products of a block (lanes 0..3 from its first
-/// 16 values, 4..7 from the second), then one fused multiply-add per lane, as in the definition.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon,dotprod")]
-unsafe fn dot_q8_0_neon(w: &[i8], wd: &[f32], a: &[i8], ad: &[f32]) -> f32 {
-    use core::arch::aarch64::*;
-    unsafe {
-        let zero = vdupq_n_s32(0);
-        let (mut lo, mut hi) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
-        for b in 0..w.len() / 32 {
-            let (pw, pa) = (w.as_ptr().add(32 * b), a.as_ptr().add(32 * b));
-            let d = vdupq_n_f32(*wd.get_unchecked(b) * *ad.get_unchecked(b));
-            let p_lo = vcvtq_f32_s32(vdotq_s32(zero, vld1q_s8(pw), vld1q_s8(pa)));
-            let p_hi = vcvtq_f32_s32(vdotq_s32(zero, vld1q_s8(pw.add(16)), vld1q_s8(pa.add(16))));
-            lo = vfmaq_f32(lo, p_lo, d);
-            hi = vfmaq_f32(hi, p_hi, d);
-        }
-        let mut acc = [0.0f32; 8];
-        vst1q_f32(acc.as_mut_ptr(), lo);
-        vst1q_f32(acc.as_mut_ptr().add(4), hi);
-        let r = [acc[4] + acc[0], acc[5] + acc[1], acc[6] + acc[2], acc[7] + acc[3]];
-        (r[0] + r[2]) + (r[1] + r[3])
-    }
-}
-
-/// AVX-512 [`dot_q8_0`]: `vpdpbusd` (VNNI) multiplies unsigned by signed bytes, so the weights are shifted to
-/// `w + 128` and `128 * (a0 + a1 + a2 + a3)` is subtracted again; this gives the eight exact lane sums of four signed
-/// products for every input. Then one fused multiply-add per lane, as in the definition.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
-unsafe fn dot_q8_0_avx512(w: &[i8], wd: &[f32], a: &[i8], ad: &[f32]) -> f32 {
-    use core::arch::x86_64::*;
-    unsafe {
-        let mut acc = _mm256_setzero_ps();
-        for b in 0..w.len() / 32 {
-            let wv = _mm256_loadu_si256(w.as_ptr().add(32 * b) as *const __m256i);
-            let av = _mm256_loadu_si256(a.as_ptr().add(32 * b) as *const __m256i);
-            let zero = _mm256_setzero_si256();
-            let biased = _mm256_dpbusd_epi32(zero, _mm256_xor_si256(wv, _mm256_set1_epi8(-128)), av);
-            let lane = _mm256_sub_epi32(biased, _mm256_dpbusd_epi32(zero, _mm256_set1_epi8(-128), av));
-            let d = _mm256_set1_ps(*wd.get_unchecked(b) * *ad.get_unchecked(b));
-            acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(lane), acc);
-        }
-        let mut l = [0.0f32; 8];
-        _mm256_storeu_ps(l.as_mut_ptr(), acc);
-        let r = [l[4] + l[0], l[5] + l[1], l[6] + l[2], l[7] + l[3]];
-        (r[0] + r[2]) + (r[1] + r[3])
-    }
-}
-
-multiversion! {
-    /// The definition of [`dot_q8_0`] (portable code). On x86-64 it runs with fused multiply-adds when the CPU has
-    /// them (same bits, module `dispatch`).
-    pub fn dot_q8_0_scalar(w: &[i8], wd: &[f32], a: &[i8], ad: &[f32]) -> f32 {
-        let mut acc = [0.0f32; 8];
-        for (b, (wb, ab)) in w.chunks_exact(32).zip(a.chunks_exact(32)).enumerate() {
-            let d = wd[b] * ad[b];
-            for (j, lane) in acc.iter_mut().enumerate() {
-                let p: i32 = (4 * j..4 * j + 4).map(|k| wb[k] as i32 * ab[k] as i32).sum();
-                *lane = d.mul_add(p as f32, *lane);
-            }
-        }
-        let r = [acc[4] + acc[0], acc[5] + acc[1], acc[6] + acc[2], acc[7] + acc[3]];
-        (r[0] + r[2]) + (r[1] + r[3])
-    }
+    /// `Q4_0` rows (4-bit nibbles and one scale per 32 values).
+    Q4_0(crate::quant::Q4_0Layer),
+    /// `Q6_K` rows (256-weight super-blocks).
+    Q6K(crate::quant::Q6KLayer),
+    /// `F16` rows (`ggml_vec_dot_f16`).
+    F16(crate::quant::F16Layer),
 }
 
 multiversion! {
@@ -401,6 +318,9 @@ impl Proj {
                     }
                 }
             }
+            Weights::Q4_0(l) => l.forward_f32(x, out),
+            Weights::Q6K(l) => l.forward_f32(x, out),
+            Weights::F16(l) => l.forward_f32(x, out),
         }
     }
 
@@ -421,6 +341,9 @@ impl Proj {
                     *o = qs[r * c + i] as f32 * d[(r * c + i) / 32];
                 }
             }
+            Weights::Q4_0(l) => l.dequantize_row(r, out),
+            Weights::Q6K(l) => l.dequantize_row(r, out),
+            Weights::F16(l) => l.dequantize_row(r, out),
         }
     }
 
@@ -429,6 +352,9 @@ impl Proj {
         match &self.weights {
             Weights::Ternary(l) => l.num_threads(),
             Weights::Q8 { threads, .. } => *threads,
+            Weights::Q4_0(l) => l.num_threads(),
+            Weights::Q6K(l) => l.num_threads(),
+            Weights::F16(l) => l.num_threads(),
             _ => 1,
         }
     }
@@ -437,6 +363,9 @@ impl Proj {
         match &mut self.weights {
             Weights::Ternary(l) => l.set_num_threads(threads),
             Weights::Q8 { threads: t, .. } => *t = threads.max(1),
+            Weights::Q4_0(l) => l.set_num_threads(threads),
+            Weights::Q6K(l) => l.set_num_threads(threads),
+            Weights::F16(l) => l.set_num_threads(threads),
             _ => {}
         }
     }
@@ -448,6 +377,9 @@ impl Proj {
             Weights::F32(w) => w.len() * 4,
             Weights::Bf16(w) => w.len() * 2,
             Weights::Q8 { qs, d, .. } => qs.len() + d.len() * 4,
+            Weights::Q4_0(l) => l.memory_bytes(),
+            Weights::Q6K(l) => l.memory_bytes(),
+            Weights::F16(l) => l.memory_bytes(),
         }
     }
 }
@@ -1096,27 +1028,36 @@ impl Loader<'_> {
         Ok(Proj { weights, rows, cols, hadamard })
     }
 
-    /// An embedding table or output head: `Q2_0` or `Q8_0`.
+    /// An embedding table or output head: `Q2_0`, `Q8_0`, `Q4_0`, `Q6_K`, `F16`, `BF16`, or `F32`.
     fn table(&self, name: &str, rows: usize, cols: usize) -> Result<Proj, String> {
         let info = self.g.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
-        if info.tensor_type != GGML_TYPE_Q8_0 {
-            return self.proj(name, rows, cols);
-        }
-        if info.shape.len() != 2 || info.shape[0] != cols || info.shape[1] != rows || !cols.is_multiple_of(32) {
+        if info.shape.len() != 2 || info.shape[0] != cols || info.shape[1] != rows {
             return Err(format!("tensor '{name}' has shape {:?}, expected [{cols}, {rows}]", info.shape));
         }
         let data = self.g.get_tensor_data(name).ok_or_else(|| format!("Failed to read tensor '{name}'"))?;
-        let mut qs = Vec::with_capacity(rows * cols);
-        let mut d = Vec::with_capacity(rows * cols / 32);
-        for b in data.chunks_exact(34) {
-            d.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
-            qs.extend(b[2..].iter().map(|&v| v as i8));
-        }
         let hadamard = match &self.hadamard {
             Some(spec) if spec.weights.contains_key(name) => Some(spec.transform_for(cols)?),
             _ => None,
         };
-        Ok(Proj { weights: Weights::Q8 { qs, d, threads: self.threads }, rows, cols, hadamard })
+        let weights = match info.tensor_type {
+            GGML_TYPE_Q8_0 => {
+                if !cols.is_multiple_of(32) {
+                    return Err(format!("tensor '{name}' has cols = {cols}, expected multiple of 32 for Q8_0"));
+                }
+                let mut qs = Vec::with_capacity(rows * cols);
+                let mut d = Vec::with_capacity(rows * cols / 32);
+                for b in data.chunks_exact(34) {
+                    d.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+                    qs.extend(b[2..].iter().map(|&v| v as i8));
+                }
+                Weights::Q8 { qs, d, threads: self.threads }
+            }
+            GGML_TYPE_Q4_0 => Weights::Q4_0(crate::quant::Q4_0Layer::from_q4_0(data, rows, cols, self.threads)?),
+            GGML_TYPE_Q6_K => Weights::Q6K(crate::quant::Q6KLayer::from_q6_k(data, rows, cols, self.threads)?),
+            GGML_TYPE_F16 => Weights::F16(crate::quant::F16Layer::from_f16_bytes(data, rows, cols, self.threads)?),
+            _ => return self.proj(name, rows, cols),
+        };
+        Ok(Proj { weights, rows, cols, hadamard })
     }
 
     /// The `n` experts of a 3-D expert tensor `[cols, rows, n]`, one projection each.

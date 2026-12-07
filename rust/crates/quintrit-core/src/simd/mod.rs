@@ -11,4 +11,7 @@ pub mod avx512;
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 
+#[cfg(target_arch = "riscv64")]
+pub mod rvv;
+
 pub mod scalar;

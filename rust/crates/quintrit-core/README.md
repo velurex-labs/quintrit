@@ -10,7 +10,7 @@ High-performance 1.60 bpw ternary quantization microkernel using **velurex encod
 
 - **Canonical 1.60 bpw Density**: Packs 5 ternary weights `{-1, 0, +1}` into a single byte (`0..=250`) via velurex encoding (`1, 3, 9, 28, 84`), achieving an **exact 20.0% reduction in DRAM bandwidth** compared to 2.00 bpw formats (such as the GGUF `I2_S` tensor type).
 - **Zero-Modulo SIMD Decompression**: The radix separation at 28 isolates ternary digits algebraically, eliminating integer modulo and division instructions entirely.
-- **Hardware-Accelerated GEMV**: activation lookup table (QLUT) execution on 32-row tiles with AVX2 on x86_64 and NEON on AArch64 (including native ARMv8.2-A `FEAT_DotProd` direct 32-bit `vdotq_s32` acceleration with runtime CPU detection), 64-row tiles with AVX-512 (BW + VBMI) on x86_64, and a portable scalar fallback.
+- **Hardware-Accelerated GEMV**: activation lookup table (QLUT) execution on 32-row tiles with AVX2 on x86_64, NEON on AArch64 (including ARMv8.2-A `FEAT_DotProd` `vdotq_s32` and SVE2 weight decoding with runtime CPU detection), and RVV 1.0 on RISC-V 64 (verified in QEMU, not yet tested on hardware), 64-row tiles with AVX-512 (BW + VBMI) on x86_64, and a portable scalar fallback.
 - **One Dependency**: Pure mathematical core; the only third-party crate is `rayon`, which provides the persistent worker pools.
 - **Thread-Safe & Embeddable**: Multi-threaded GEMV on persistent, optionally core-pinned Rayon thread pools. The library prints nothing.
 
@@ -20,7 +20,7 @@ High-performance 1.60 bpw ternary quantization microkernel using **velurex encod
 
 | Module | Contents |
 |---|---|
-| `simd` | Quintrit kernels for AVX2, ARM NEON, AVX-512 and a scalar fallback |
+| `simd` | Quintrit kernels for AVX2, ARM NEON (with DotProd/SVE2), AVX-512, RISC-V Vector (RVV 1.0, verified in QEMU) and a scalar fallback |
 | `lut`, `pack`, `threading` | Velurex encoding, activation tables, tiled layouts, dispatchers and threading |
 
 ---
@@ -47,7 +47,7 @@ Add `quintrit-core` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-quintrit-core = "0.3"
+quintrit-core = "0.4"
 ```
 
 ### Example Usage

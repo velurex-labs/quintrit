@@ -27,7 +27,8 @@ pub use decoders::{
 
 pub use gguf::{
     GgufFile, GgufMetadataValue, GgufTensorInfo, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32,
-    GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 
 pub use transcoder::{

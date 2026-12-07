@@ -32,6 +32,7 @@ The crate is outside the default workspace members. The runtime, the C library a
 | `pack` | host-side helpers for the weight layout the kernels read (the planar layout of `quintrit_core::pack::pack_matrix`), stacking and row interleaving, the permuted activation layout |
 | `gemv` | exact int32 projection kernels with the fused epilogues: gated activation (SwiGLU or squared ReLU) with the block maximum, rotary embedding with the KV append |
 | `layer` | normalization with quantization (and the fused residual add), standalone rotary embedding (interleaved or half-split pairing), attention (with the `AttentionWorkspace` that holds the partial results of its chunks), final norm, output head |
+| `quant` | quantized embedding and output-head kernels (`Q4_0`, `Q6_K`, `Q8_0`, `BF16`, `F16`) matching CPU arithmetic |
 | `profile` | kernel configurations by device resources |
 
 The results of the layer kernels are bit-identical to the CPU runtime. The attention follows the CPU runtime's flash attention exactly, including the split of the padded key-value axis into four chunks from a context of 257 tokens on. It supports head dimensions 32, 64, 128 and 256 and contexts up to 7936 positions.

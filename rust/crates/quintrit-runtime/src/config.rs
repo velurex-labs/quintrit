@@ -23,6 +23,8 @@ pub enum ModelArchitecture {
     Falcon3,
     /// Standard LLaMA / LLaMA-3 architecture.
     Llama,
+    /// Qwen2 / Qwen2.5 transformer (`qwen2`): NEOX RoPE, ChatML without `<think>`, optional Q/K/V biases.
+    Qwen2,
     /// Qwen3 transformer (`qwen3`): RMS-normalized query and key heads, NEOX RoPE.
     Qwen3,
     /// Qwen3.5 hybrid (`qwen35`): Gated DeltaNet linear-attention layers with a gated full-attention layer at a fixed
@@ -275,6 +277,8 @@ impl ModelConfig {
 
         let architecture = if arch_str == "bitnet-b1.58" || arch_str == "bitnet" {
             ModelArchitecture::BitNet
+        } else if arch_str == "qwen2" {
+            ModelArchitecture::Qwen2
         } else if arch_str == "qwen3" {
             ModelArchitecture::Qwen3
         } else if arch_str == "qwen35" {
@@ -391,19 +395,26 @@ impl ModelConfig {
             .get("tokenizer.ggml.add_bos_token")
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| {
-                matches!(
-                    tokenizer_pre,
-                    Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") | Some("falcon-h1")
-                        | Some("pixtral") | Some("midm-2.0") | Some("lfm2") | Some("tekken")
-                        | Some("jina-v5-nano")
-                )
+                tokenizer_model == Some("llama")
+                    || matches!(
+                        tokenizer_pre,
+                        Some("llama3") | Some("llama-v3") | Some("llama-bpe") | Some("falcon3") | Some("falcon-h1")
+                            | Some("pixtral") | Some("midm-2.0") | Some("lfm2") | Some("tekken")
+                            | Some("jina-v5-nano")
+                    )
             });
         let bos_token_id = if add_bos {
             gguf.metadata
                 .get("tokenizer.ggml.bos_token_id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .or(if tokenizer_model == Some("gpt2") { Some(11) } else { None })
+                .or(if tokenizer_model == Some("gpt2") {
+                    Some(11)
+                } else if tokenizer_model == Some("llama") {
+                    Some(1)
+                } else {
+                    None
+                })
         } else {
             None
         };
@@ -419,9 +430,19 @@ impl ModelConfig {
             _ => ActivationType::Silu,
         };
 
-        let has_sub_norm = architecture == ModelArchitecture::BitNet;
+        let has_sub_norm = if gguf.tensors.is_empty() {
+            architecture == ModelArchitecture::BitNet
+        } else {
+            gguf.tensors.contains_key("blk.0.attn_sub_norm.weight")
+                || gguf.tensors.contains_key("blk.0.ffn_sub_norm.weight")
+        };
         let tie_word_embeddings = !gguf.tensors.contains_key("output.weight");
-        let qk_norm = architecture == ModelArchitecture::Qwen3;
+        let qk_norm = if gguf.tensors.is_empty() {
+            architecture == ModelArchitecture::Qwen3
+        } else {
+            gguf.tensors.contains_key("blk.0.attn_q_norm.weight")
+                || gguf.tensors.contains_key("blk.0.attn_k_norm.weight")
+        };
         let numerics = if gguf.tensors.values().any(|t| t.tensor_type == quintrit_format::GGML_TYPE_I2_S) {
             Numerics::BitnetCpp
         } else {

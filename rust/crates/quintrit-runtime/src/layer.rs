@@ -543,6 +543,16 @@ pub enum LinearLayer {
     BitnetMad(BitnetMadLayer),
     /// Ternary weights with one scale per 64 weights (`Q2_0`), fed with `Q8_0` activations.
     BlockScaled(BlockScaledLayer),
+    /// Dense `Q8_0` weights (one F16 scale per 32 weights, fed with `Q8_0` activations).
+    Q8_0(crate::quant::Q8Layer),
+    /// Dense `Q4_0` weights (4-bit nibbles, one F16 scale per 32 weights, fed with `Q8_0` activations).
+    Q4_0(crate::quant::Q4_0Layer),
+    /// Dense `Q6_K` weights (6-bit super-blocks of 256 weights, fed with `Q8_K` activations).
+    Q6K(crate::quant::Q6KLayer),
+    /// Dense `BF16` weights (`ggml_vec_dot_bf16`).
+    Bf16(crate::quant::Bf16Layer),
+    /// Dense `F16` weights (`ggml_vec_dot_f16`).
+    F16(crate::quant::F16Layer),
 }
 
 impl LinearLayer {
@@ -550,6 +560,84 @@ impl LinearLayer {
     #[inline]
     pub fn is_block_scaled(&self) -> bool {
         matches!(self, Self::BlockScaled(_))
+    }
+
+    /// Whether the layer is a per-tensor-scaled ternary layer (`Quintrit`, `QuintritAVX512`, or `BitnetMad`).
+    #[inline]
+    pub fn is_per_tensor_ternary(&self) -> bool {
+        match self {
+            Self::Quintrit(_) | Self::QuintritAVX512(_) => true,
+            #[cfg(feature = "bitnet-baseline")]
+            Self::BitnetMad(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the layer is a non-ternary dense/quantized layer (`Q8_0`, `Q4_0`, `Q6_K`, `Bf16`, `F16`).
+    #[inline]
+    pub fn is_dense_quant(&self) -> bool {
+        matches!(
+            self,
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_)
+        )
+    }
+
+    /// Human-readable kernel/format name for benchmark reporting.
+    pub fn kernel_name(&self) -> &'static str {
+        match self {
+            Self::Quintrit(_) => "QuintritLut",
+            Self::QuintritAVX512(_) => "QuintritLutAVX512",
+            #[cfg(feature = "bitnet-baseline")]
+            Self::BitnetMad(l) => l.kernel_type().as_str(),
+            Self::BlockScaled(_) => "QuintritBlockScaled",
+            Self::Q8_0(_) => "Q8_0",
+            Self::Q4_0(_) => "Q4_0",
+            Self::Q6K(_) => "Q6_K",
+            Self::Bf16(_) => "BF16",
+            Self::F16(_) => "F16",
+        }
+    }
+
+    /// Dequantizes row `row` of this layer into `out` (`cols` floats). Supported for `BlockScaled`, `Q8_0`, `Q4_0`,
+    /// `Q6_K`, `Bf16`, and `F16`.
+    pub fn dequantize_row(&self, row: usize, out: &mut [f32]) {
+        match self {
+            Self::BlockScaled(l) => l.dequantize_row(row, out),
+            Self::Q8_0(l) => l.dequantize_row(row, out),
+            Self::Q4_0(l) => l.dequantize_row(row, out),
+            Self::Q6K(l) => l.dequantize_row(row, out),
+            Self::Bf16(l) => l.dequantize_row(row, out),
+            Self::F16(l) => l.dequantize_row(row, out),
+            _ => panic!("dequantize_row is not supported for per-tensor tiled ternary layers"),
+        }
+    }
+
+    /// Computes `out = W * x` from `f32` activations for any layer variant.
+    pub fn forward_f32(&self, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Q8_0(l) => l.forward_f32(x, out),
+            Self::Q4_0(l) => l.forward_f32(x, out),
+            Self::Q6K(l) => l.forward_f32(x, out),
+            Self::Bf16(l) => l.forward_f32(x, out),
+            Self::F16(l) => l.forward_f32(x, out),
+            Self::BlockScaled(l) => {
+                let cols = l.shape().1;
+                let mut qs = vec![0i8; cols];
+                let mut d = vec![0.0f32; cols / 32];
+                crate::ops::quantize_q8_0(x, &mut qs, &mut d);
+                l.forward_q8(&qs, &d, out);
+            }
+            _ => {
+                let cols = self.shape().1;
+                let mut acts = vec![0i8; cols];
+                let scale = crate::ops::quantize_activations_int8_with_range(
+                    x,
+                    &mut acts,
+                    self.kernel_type().activation_quant_levels(),
+                );
+                self.forward(&acts, scale, out);
+            }
+        }
     }
 
     /// `out = W x` for an input quantized by [`crate::ops::quantize_q8_0`]. Only for block-scaled layers.
@@ -570,6 +658,7 @@ impl LinearLayer {
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.forward(activations, act_scale, out),
             Self::BlockScaled(_) => panic!("a block-scaled layer takes Q8_0 activations (forward_q8)"),
+            _ => panic!("dense quantized layers take f32 activations (forward_f32)"),
         }
     }
 
@@ -581,7 +670,9 @@ impl LinearLayer {
             Self::QuintritAVX512(layer) => layer.kernel_type(),
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.kernel_type(),
-            Self::BlockScaled(_) => TernaryKernelType::QuintritBlockScaled,
+            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => {
+                TernaryKernelType::QuintritBlockScaled
+            }
         }
     }
 
@@ -594,6 +685,11 @@ impl LinearLayer {
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.memory_bytes(),
             Self::BlockScaled(layer) => layer.memory_bytes(),
+            Self::Q8_0(layer) => layer.memory_bytes(),
+            Self::Q4_0(layer) => layer.memory_bytes(),
+            Self::Q6K(layer) => layer.memory_bytes(),
+            Self::Bf16(layer) => layer.memory_bytes(),
+            Self::F16(layer) => layer.memory_bytes(),
         }
     }
 
@@ -606,6 +702,11 @@ impl LinearLayer {
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.shape(),
             Self::BlockScaled(layer) => layer.shape(),
+            Self::Q8_0(layer) => layer.shape(),
+            Self::Q4_0(layer) => layer.shape(),
+            Self::Q6K(layer) => layer.shape(),
+            Self::Bf16(layer) => layer.shape(),
+            Self::F16(layer) => layer.shape(),
         }
     }
 
@@ -617,7 +718,7 @@ impl LinearLayer {
             Self::QuintritAVX512(layer) => layer.weight_scale(),
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.weight_scale(),
-            Self::BlockScaled(_) => 1.0,
+            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => 1.0,
         }
     }
 
@@ -630,6 +731,11 @@ impl LinearLayer {
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(l) => l.num_threads,
             Self::BlockScaled(l) => l.num_threads,
+            Self::Q8_0(l) => l.num_threads(),
+            Self::Q4_0(l) => l.num_threads(),
+            Self::Q6K(l) => l.num_threads(),
+            Self::Bf16(l) => l.num_threads(),
+            Self::F16(l) => l.num_threads(),
         }
     }
 
@@ -655,6 +761,7 @@ impl LinearLayer {
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(l) => l.forward(activations, act_scale, out),
             Self::BlockScaled(_) => panic!("a block-scaled layer takes Q8_0 activations (forward_q8)"),
+            _ => panic!("dense quantized layers take f32 activations (forward_f32)"),
         }
     }
 
@@ -668,6 +775,11 @@ impl LinearLayer {
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(l) => l.set_num_threads(t),
             Self::BlockScaled(l) => l.set_num_threads(t),
+            Self::Q8_0(l) => l.set_num_threads(t),
+            Self::Q4_0(l) => l.set_num_threads(t),
+            Self::Q6K(l) => l.set_num_threads(t),
+            Self::Bf16(l) => l.set_num_threads(t),
+            Self::F16(l) => l.set_num_threads(t),
         }
     }
 }
@@ -683,6 +795,7 @@ impl LinearLayer {
             Self::Quintrit(_) | Self::QuintritAVX512(_) | Self::BlockScaled(_) => true,
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(_) => false,
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => false,
         }
     }
 

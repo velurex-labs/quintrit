@@ -58,6 +58,9 @@ enum Path {
     /// NEON with the dot-product extension.
     #[cfg(target_arch = "aarch64")]
     Neon,
+    /// RISC-V Vector extension (RVV 1.0).
+    #[cfg(target_arch = "riscv64")]
+    Rvv,
     /// The definition.
     Portable,
 }
@@ -85,13 +88,20 @@ fn path() -> Path {
             return Path::Neon;
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if crate::simd::rvv::rvv_supported() {
+            return Path::Rvv;
+        }
+    }
     Path::Portable
 }
 
 /// Per-call data of the SIMD kernels, computed once per activation vector.
 struct Lanes {
     /// One value per four activations: the activation lane sums (AVX2), minus them (AVX-512), the start value of the
-    /// dot products (NEON); empty for the portable code.
+    /// dot products (NEON); empty for the portable code and RVV.
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(dead_code))]
     ints: Vec<i32>,
     /// AVX-512: every activation scale repeated eight times; empty otherwise.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -108,7 +118,9 @@ struct Lanes {
 fn lane_data(acts: &[i8], a_scales: &[f32], path: Path) -> Lanes {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = a_scales;
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
     let n = lane_sums_len(acts.len());
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_mut))]
     let mut lanes = Lanes {
         ints: Vec::new(),
         scales: Vec::new(),
@@ -132,6 +144,8 @@ fn lane_data(acts: &[i8], a_scales: &[f32], path: Path) -> Lanes {
         }
         #[cfg(target_arch = "aarch64")]
         Path::Neon => lanes.ints = vec![neon::MAGIC; n],
+        #[cfg(target_arch = "riscv64")]
+        Path::Rvv => {}
         Path::Portable => {}
     }
     lanes
@@ -447,6 +461,7 @@ fn gemv_rows(
     packed: &[u8],
     w_scales: &[f32],
     acts: &[i8],
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
     lanes: &Lanes,
     a_scales: &[f32],
     first: usize,
@@ -502,6 +517,14 @@ fn gemv_rows(
                 // SAFETY: the dot-product extension is available (`path`); the slices have the lengths checked by
                 // `check`.
                 *o = unsafe { neon::dot_row(row(r), scales(r), acts, &lanes.ints, a_scales, cols) };
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        Path::Rvv => {
+            for (i, o) in out.iter_mut().enumerate() {
+                let r = first + i;
+                // SAFETY: RVV 1.0 is available (`path`); the slices have the lengths checked by `check`.
+                *o = unsafe { rvv::dot_row(row(r), scales(r), acts, a_scales, cols) };
             }
         }
         Path::Portable => {
@@ -1530,6 +1553,155 @@ mod neon {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+mod rvv {
+    use super::{ACT_BLOCK, BLOCK_BYTES_5, hsum8};
+    use crate::lut::{MAP_012, MAP_34};
+
+    const fn make_012_lut(plane: usize) -> [i8; 32] {
+        let mut t = [0i8; 32];
+        let mut s = 0;
+        while s < 32 {
+            t[s] = match plane {
+                0 => MAP_012[s].0,
+                1 => MAP_012[s].1,
+                _ => MAP_012[s].2,
+            };
+            s += 1;
+        }
+        t
+    }
+
+    const fn make_34_lut(plane: usize) -> [i8; 32] {
+        let mut t = [0i8; 32];
+        let mut s = 0;
+        while s < 16 {
+            t[s] = if plane == 3 { MAP_34[s].0 } else { MAP_34[s].1 };
+            s += 1;
+        }
+        t
+    }
+
+    static T0_LUT: [i8; 32] = make_012_lut(0);
+    static T1_LUT: [i8; 32] = make_012_lut(1);
+    static T2_LUT: [i8; 32] = make_012_lut(2);
+    static T3_LUT: [i8; 32] = make_34_lut(3);
+    static T4_LUT: [i8; 32] = make_34_lut(4);
+
+    /// Decodes a 32-byte velurex block into 5 planes of 32 trits using RVV 1.0 (`VLEN >= 128`).
+    ///
+    /// # Safety
+    /// - The CPU must support RVV 1.0 (`VLEN >= 128`).
+    /// - `src` must be valid for 32 bytes; `dst` must be valid for 5 `[i8; 32]` planes.
+    #[inline(never)]
+    unsafe fn decode_block_5planes_rvv(src: *const u8, dst: *mut [i8; 32]) {
+        let avl32: usize = 32;
+        let c28: usize = 28;
+
+        unsafe {
+            let d0 = dst;
+            let d1 = dst.add(1);
+            let d2 = dst.add(2);
+            let d3 = dst.add(3);
+            let d4 = dst.add(4);
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +v",
+                "vsetvli zero, {avl32}, e8, m2, ta, ma",
+                "vle8.v v0, ({src})",
+                "vsrl.vi v2, v0, 2",
+                "vsrl.vi v6, v0, 5",
+                "vadd.vv v2, v2, v6",
+                "vadd.vi v2, v2, 1",
+                "vsrl.vi v2, v2, 3",
+                "vmv.v.v v4, v0",
+                "vnmsac.vx v4, {c28}, v2",
+                "vle8.v v8, ({t0})",
+                "vrgather.vv v10, v8, v4",
+                "vse8.v v10, ({d0})",
+                "vle8.v v8, ({t1})",
+                "vrgather.vv v10, v8, v4",
+                "vse8.v v10, ({d1})",
+                "vle8.v v8, ({t2})",
+                "vrgather.vv v10, v8, v4",
+                "vse8.v v10, ({d2})",
+                "vle8.v v8, ({t3})",
+                "vrgather.vv v10, v8, v2",
+                "vse8.v v10, ({d3})",
+                "vle8.v v8, ({t4})",
+                "vrgather.vv v10, v8, v2",
+                "vse8.v v10, ({d4})",
+                ".option pop",
+                avl32 = in(reg) avl32,
+                c28 = in(reg) c28,
+                src = in(reg) src,
+                t0 = in(reg) T0_LUT.as_ptr(),
+                t1 = in(reg) T1_LUT.as_ptr(),
+                t2 = in(reg) T2_LUT.as_ptr(),
+                t3 = in(reg) T3_LUT.as_ptr(),
+                t4 = in(reg) T4_LUT.as_ptr(),
+                d0 = in(reg) d0,
+                d1 = in(reg) d1,
+                d2 = in(reg) d2,
+                d3 = in(reg) d3,
+                d4 = in(reg) d4,
+                options(nostack)
+            );
+        }
+    }
+
+    pub unsafe fn dot_row(
+        row: &[u8],
+        w_scales: &[f32],
+        acts: &[i8],
+        a_scales: &[f32],
+        cols: usize,
+    ) -> f32 {
+        let mut acc = [[0.0f32; 8]; 2];
+        let n_blocks = cols / ACT_BLOCK;
+        let mut planes = [[0i8; 32]; 5];
+        let mut b = 0usize;
+        let mut s = 0usize;
+        while s < n_blocks {
+            unsafe {
+                decode_block_5planes_rvv(
+                    row.as_ptr().add(b * BLOCK_BYTES_5),
+                    planes.as_mut_ptr(),
+                );
+            }
+            let end_s = (s + 5).min(n_blocks);
+            for (p, t) in planes.iter().take(end_s - s).enumerate() {
+                let idx = s + p;
+                let a = &acts[idx * ACT_BLOCK..(idx + 1) * ACT_BLOCK];
+                let d = w_scales[idx / 2] * a_scales[idx];
+                let chain = &mut acc[(idx / 2) & 1];
+                for (j, lane) in chain.iter_mut().enumerate() {
+                    let base = 4 * j;
+                    let sum = t[base] as i32 * a[base] as i32
+                        + t[base + 1] as i32 * a[base + 1] as i32
+                        + t[base + 2] as i32 * a[base + 2] as i32
+                        + t[base + 3] as i32 * a[base + 3] as i32;
+                    *lane = d.mul_add(sum as f32, *lane);
+                }
+            }
+            s += 5;
+            b += 1;
+        }
+        let mut l = [0.0f32; 8];
+        for j in 0..8 {
+            l[j] = acc[0][j] + acc[1][j];
+        }
+        hsum8(&l)
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn decode_for_test(bytes: &[u8; 32]) -> [[i8; 32]; 5] {
+        let mut out = [[0i8; 32]; 5];
+        unsafe { decode_block_5planes_rvv(bytes.as_ptr(), out.as_mut_ptr()) };
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,6 +1721,32 @@ mod tests {
                 *b = valid[(start + j) % valid.len()];
             }
             let planes = unsafe { neon::decode_for_test(&bytes) };
+            for (j, &b) in bytes.iter().enumerate() {
+                for (p, plane) in planes.iter().enumerate() {
+                    assert_eq!(plane[j], BYTE_TO_TRITS[b as usize][p], "byte {b} plane {p}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn rvv_decode_is_exact_for_every_byte() {
+        if !crate::simd::rvv::rvv_supported() {
+            eprintln!("skipping rvv_decode_is_exact_for_every_byte: CPU lacks RVV");
+            return;
+        }
+        let valid: Vec<u8> = (0..243u32)
+            .map(|s| {
+                crate::pack::pack_5trits([0, 1, 2, 3, 4].map(|k| ((s / 3u32.pow(k)) % 3) as i8 - 1))
+            })
+            .collect();
+        for start in (0..valid.len()).step_by(32) {
+            let mut bytes = [0u8; 32];
+            for (j, b) in bytes.iter_mut().enumerate() {
+                *b = valid[(start + j) % valid.len()];
+            }
+            let planes = unsafe { rvv::decode_for_test(&bytes) };
             for (j, &b) in bytes.iter().enumerate() {
                 for (p, plane) in planes.iter().enumerate() {
                     assert_eq!(plane[j], BYTE_TO_TRITS[b as usize][p], "byte {b} plane {p}");

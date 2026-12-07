@@ -8,7 +8,7 @@ Ultra-lean, high-performance local transformer inference engine and CLI in pure 
 
 ### 1. Pure Rust Inference
 - **Zero C++ / Python Dependencies**: Compiles with standard `cargo build --release` on Linux, macOS, and Windows.
-- **Hardware SIMD Acceleration**: Dispatches matrix-vector multiplication directly to [`quintrit-core`](../quintrit-core) (AVX2 on x86_64, NEON on AArch64 / Raspberry Pi 5, with portable scalar fallback).
+- **Hardware SIMD Acceleration**: Dispatches matrix-vector multiplication directly to [`quintrit-core`](../quintrit-core) (AVX2 and AVX-512 on x86_64, NEON with DotProd/SVE2 on AArch64, RVV 1.0 on RISC-V 64 verified in QEMU, with portable scalar fallback).
 - **Grouped-Query Attention (GQA)**: Full multi-head and grouped-query attention forward pass with rotary embeddings (RoPE), preallocated contiguous Key-Value cache, and sub-layer normalization.
 
 ### 2. Standard GGUF Ingress & In-Memory Transcoding
@@ -127,7 +127,7 @@ encoding; the C library and the Python package do not include them. Build with
 
 ## Modules
 
-- **`config`**: Architecture and hyperparameter detection from GGUF metadata (BitNet b1.58, Falcon3, LLaMA, Qwen3,
+- **`config`**: Architecture and hyperparameter detection from GGUF metadata (BitNet b1.58, Falcon3, LLaMA, Qwen2, Qwen3,
   Qwen3.5, Nemotron-H MoE), including RoPE pairing, partial rotation and YaRN scaling.
 - **`hybrid`**: The layers that are not plain attention blocks: Qwen3.5 (Gated DeltaNet linear attention, gated
   attention, Hadamard-folded weights) and Nemotron-H (Mamba-2, attention without RoPE, mixture of experts). The
@@ -137,8 +137,10 @@ encoding; the C library and the Python package do not include them. Build with
 - **`attention`**: Grouped-Query Attention with causal masking and sub-layer normalization.
 - **`layer`**: Unified ternary linear layer container dispatching to the 1.60 bpw Velurex tiled GEMV kernels.
 - **`model`**: Full transformer forward execution graph.
+- **`quant`**: Quantized embedding, output head, and mixed-precision CPU block support (`Q4_0`, `Q6_K`, `Q8_0`, `BF16`, `F16`) and 1D norm/bias promotion to `F32`.
+- **`validate`**: Fast preflight compatibility checks (`preflight_check`) validating GGUF architectures, tensor types, tokenizers, and metadata before loading weights.
 - **`sampler`**: Autoregressive sampling strategies (greedy argmax, temperature, top-k, nucleus top-p).
-- **`tokenizer`**: HuggingFace BPE tokenizer loaded directly from GGUF embedded metadata (control tokens such as `<|endoftext|>` keep their ids) or external `tokenizer.json`, and `StreamDecoder`, which decodes generated tokens one at a time without splitting multi-byte UTF-8 characters.
+- **`tokenizer`**: Byte-level BPE (`gpt2`) and SentencePiece (`llama`) tokenizers loaded directly from GGUF embedded metadata (control tokens such as `<|endoftext|>` keep their ids) or external `tokenizer.json`, and `StreamDecoder`, which decodes generated tokens one at a time without splitting multi-byte UTF-8 characters.
 - **`engine`**: High-level engine coordinating model loading, prompt ingestion, autoregressive token streaming, and empirical benchmarking. A generation call reuses the KV cache of the previous call for the tokens the two prompts share, so a chat that re-sends its history computes only the new turn. A generation can be cancelled from its callback.
 - **`verbosity`**: The process-wide switch for load-time progress output (`set_verbose`, `is_verbose`, `VerboseScope`); off by default.
 
@@ -149,6 +151,10 @@ encoding; the C library and the Python package do not include them. Build with
 The command-line tool prints loading progress and the generated text to the console. Run text generation from the command line:
 
 ```bash
+# Inspect GGUF compatibility without loading weights
+cargo run --release -p quintrit-runtime --bin quintrit -- \
+  inspect models/BitNet-b1.58-2B-4T.gguf
+
 # Autoregressive text generation
 cargo run --release -p quintrit-runtime --bin quintrit -- \
   --model models/BitNet-b1.58-2B-4T.gguf \

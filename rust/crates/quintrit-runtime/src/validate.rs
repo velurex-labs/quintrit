@@ -5,8 +5,29 @@
 //! is loaded, with an error and never with a panic, an abort on a failed allocation or a division by zero. Every
 //! front end (the Rust engine, the C library and the Python package) loads models through [`validate_gguf_model`].
 
-use crate::config::ModelConfig;
-use quintrit_format::{GgufFile, GgufMetadataValue, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0};
+use crate::config::{ModelArchitecture, ModelConfig};
+use crate::tokenizer::PreTokenizerKind;
+use quintrit_format::{
+    GgufFile, GgufMetadataValue, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0,
+    GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+};
+use std::collections::BTreeMap;
+
+fn ggml_type_name(ty: u32) -> &'static str {
+    match ty {
+        GGML_TYPE_F32 => "F32",
+        GGML_TYPE_F16 => "F16",
+        GGML_TYPE_Q4_0 => "Q4_0",
+        GGML_TYPE_Q8_0 => "Q8_0",
+        GGML_TYPE_Q2_0 => "Q2_0",
+        GGML_TYPE_Q6_K => "Q6_K",
+        GGML_TYPE_TQ1_0 => "TQ1_0",
+        GGML_TYPE_TQ2_0 => "TQ2_0",
+        GGML_TYPE_BF16 => "BF16",
+        GGML_TYPE_I2_S => "I2_S",
+        _ => "UNKNOWN",
+    }
+}
 
 /// Largest accepted size of the KV cache (keys and values, F16) for the full context of a model: 4 TiB. The cache is
 /// allocated lazily (zeroed pages), so only the part that is used occupies memory; the bound rejects hyper-parameters
@@ -106,15 +127,19 @@ const PRISM_KEYS: [&str; 11] = [
 ];
 
 /// Rejects a file with metadata the runtime would silently ignore: every key under the architecture prefix, `tokenizer.`
-/// and `prism.` must be one the loaders implement, and the values the runtime does not implement (another tokenizer
-/// model, an added end-of-sequence token, a space prefix, grouped expert routing, value heads of another width) are
-/// errors. Keys under `general.` are descriptive (names, licence, sampling suggestions) and allowed.
+/// and `prism.` must be one the loaders implement (informational `quantize.*`, `tokenizer.chat_template.*`, `general.*`
+/// and single-file `split.*` keys are allowed), and multi-shard GGUF files (`split.count > 1`) or grouped expert routing
+/// are rejected.
 pub fn check_metadata_keys(g: &GgufFile) -> Result<(), String> {
     let arch = g.metadata.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("bitnet-b1.58");
     let arch_prefix = format!("{arch}.");
     let mut unknown = Vec::new();
     for key in g.metadata.keys() {
-        let known = if key.starts_with("general.") {
+        let known = if key.starts_with("general.")
+            || key.starts_with("quantize.")
+            || key.starts_with("tokenizer.chat_template.")
+            || key.starts_with("split.")
+        {
             true
         } else if let Some(rest) = key.strip_prefix(&arch_prefix) {
             ARCH_KEYS.contains(&rest)
@@ -134,15 +159,23 @@ pub fn check_metadata_keys(g: &GgufFile) -> Result<(), String> {
         return Err(format!("the file has metadata this runtime does not implement: {}", unknown.join(", ")));
     }
     let get = |k: &str| g.metadata.get(k);
-    if let Some(model) = get("tokenizer.ggml.model").and_then(|v| v.as_str()) {
-        if model != "gpt2" {
-            return Err(format!("tokenizer model '{model}' is not supported (only byte-level BPE, 'gpt2')"));
-        }
+    if let Some(count) = get("split.count").and_then(|v| v.as_u64())
+        && count > 1
+    {
+        return Err(format!(
+            "multi-shard GGUF files (split.count = {count} > 1) are not supported; merge shards with llama-gguf-split first"
+        ));
     }
-    for flag in ["tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_space_prefix"] {
-        if get(flag).and_then(|v| v.as_bool()) == Some(true) {
-            return Err(format!("metadata '{flag}' = true is not supported"));
-        }
+    let tok_model = get("tokenizer.ggml.model").and_then(|v| v.as_str()).unwrap_or("gpt2");
+    if tok_model != "gpt2" && tok_model != "llama" {
+        return Err(format!(
+            "tokenizer model '{tok_model}' is not supported (expected 'gpt2' or 'llama')"
+        ));
+    }
+    if tok_model == "gpt2"
+        && let Some(pre) = get("tokenizer.ggml.pre").and_then(|v| v.as_str())
+    {
+        PreTokenizerKind::from_gguf(Some(pre))?;
     }
     for k in ["expert_group_count", "expert_group_used_count"] {
         if get(&format!("{arch_prefix}{k}")).and_then(|v| v.as_u64()).is_some_and(|n| n > 1) {
@@ -212,54 +245,357 @@ pub fn validate_gguf_model(g: &GgufFile) -> Result<ModelConfig, String> {
         _ => return Err("metadata 'tokenizer.ggml.tokens' is missing or not an array".to_string()),
     }
 
-    let expect = |name: &str, ty: u32, elements: usize, at_least: bool| -> Result<(), String> {
+    let expect_1d = |name: &str, elements: usize, at_least: bool, required: bool| -> Result<(), String> {
         let Some(t) = g.tensors.get(name) else {
-            return Err(format!("tensor '{name}' is missing"));
+            if required {
+                return Err(format!("tensor '{name}' is missing"));
+            }
+            return Ok(());
         };
-        let n = t.num_elements();
-        if t.tensor_type != ty || (if at_least { n < elements } else { n != elements }) {
+        if !matches!(t.tensor_type, GGML_TYPE_F32 | GGML_TYPE_F16 | GGML_TYPE_BF16) {
             return Err(format!(
-                "tensor '{name}' has type {} and {n} elements, expected type {ty} and {}{elements}",
-                t.tensor_type,
+                "tensor '{name}' has type {} ({}), expected F32, F16, or BF16",
+                ggml_type_name(t.tensor_type),
+                t.tensor_type
+            ));
+        }
+        let n = t.num_elements();
+        if if at_least { n < elements } else { n != elements } {
+            return Err(format!(
+                "tensor '{name}' has {n} elements, expected {}{elements}",
                 if at_least { "at least " } else { "" }
             ));
         }
         Ok(())
     };
-    // `vocab * hidden` cannot overflow: both are bounded by `check_hyperparameters`.
-    // The embedding table and the output head are F16, or Q2_0 in the ternary-embedding models (Ternary Bonsai).
-    let table_type = |name: &str| match g.tensors.get(name).map(|t| t.tensor_type) {
-        Some(GGML_TYPE_Q2_0) => GGML_TYPE_Q2_0,
-        Some(quintrit_format::GGML_TYPE_Q8_0) => quintrit_format::GGML_TYPE_Q8_0,
-        _ => GGML_TYPE_F16,
+    let check_table = |name: &str, allow_ternary: bool| -> Result<(), String> {
+        let t = g
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor '{name}' is missing"))?;
+        let supported = match t.tensor_type {
+            GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_Q2_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q6_K => true,
+            GGML_TYPE_I2_S | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0 => allow_ternary,
+            _ => false,
+        };
+        if !supported {
+            return Err(format!(
+                "tensor '{name}' has unsupported type {} ({})",
+                ggml_type_name(t.tensor_type),
+                t.tensor_type
+            ));
+        }
+        let need = vocab * hidden;
+        if t.num_elements() != need {
+            return Err(format!("tensor '{name}' has {} elements, expected {need}", t.num_elements()));
+        }
+        match t.tensor_type {
+            GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 if !hidden.is_multiple_of(32) => {
+                return Err(format!(
+                    "{} tensor '{name}' needs hidden_size ({hidden}) divisible by 32",
+                    ggml_type_name(t.tensor_type)
+                ));
+            }
+            GGML_TYPE_Q6_K if !hidden.is_multiple_of(256) => {
+                return Err(format!("Q6_K tensor '{name}' needs hidden_size ({hidden}) divisible by 256"));
+            }
+            GGML_TYPE_Q2_0 if !hidden.is_multiple_of(t.block_size.unwrap_or(64)) => {
+                return Err(format!(
+                    "Q2_0 tensor '{name}' needs hidden_size ({hidden}) divisible by {}",
+                    t.block_size.unwrap_or(64)
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
     };
-    expect("token_embd.weight", table_type("token_embd.weight"), vocab * hidden, false)?;
-    expect("output_norm.weight", GGML_TYPE_F32, hidden, false)?;
+
+    check_table("token_embd.weight", false)?;
+    expect_1d("output_norm.weight", hidden, false, true)?;
     if g.tensors.contains_key("output.weight") {
-        expect("output.weight", table_type("output.weight"), vocab * hidden, false)?;
+        check_table("output.weight", true)?;
     }
+
     // The hybrid architectures check their own layers while they are loaded.
-    let dense = !matches!(
-        config.architecture,
-        crate::config::ModelArchitecture::Qwen35 | crate::config::ModelArchitecture::NemotronHMoe
-    );
+    let kv_dim = config.num_key_value_heads * config.head_dim;
+    let dense = !matches!(config.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe);
     for l in (0..config.num_hidden_layers).filter(|_| dense) {
-        expect(&format!("blk.{l}.attn_norm.weight"), GGML_TYPE_F32, hidden, false)?;
-        expect(&format!("blk.{l}.ffn_norm.weight"), GGML_TYPE_F32, hidden, false)?;
+        expect_1d(&format!("blk.{l}.attn_norm.weight"), hidden, false, true)?;
+        expect_1d(&format!("blk.{l}.ffn_norm.weight"), hidden, false, true)?;
         if config.qk_norm {
-            expect(&format!("blk.{l}.attn_q_norm.weight"), GGML_TYPE_F32, config.head_dim, false)?;
-            expect(&format!("blk.{l}.attn_k_norm.weight"), GGML_TYPE_F32, config.head_dim, false)?;
+            expect_1d(&format!("blk.{l}.attn_q_norm.weight"), config.head_dim, false, true)?;
+            expect_1d(&format!("blk.{l}.attn_k_norm.weight"), config.head_dim, false, true)?;
         }
-        if config.has_sub_norm {
-            expect(&format!("blk.{l}.attn_sub_norm.weight"), GGML_TYPE_F32, q_dim, true)?;
-            expect(&format!("blk.{l}.ffn_sub_norm.weight"), GGML_TYPE_F32, inter, true)?;
-        }
+        expect_1d(&format!("blk.{l}.attn_sub_norm.weight"), q_dim, true, false)?;
+        expect_1d(&format!("blk.{l}.ffn_sub_norm.weight"), inter, true, false)?;
+        expect_1d(&format!("blk.{l}.attn_q.bias"), q_dim, false, false)?;
+        expect_1d(&format!("blk.{l}.attn_k.bias"), kv_dim, false, false)?;
+        expect_1d(&format!("blk.{l}.attn_v.bias"), kv_dim, false, false)?;
+        expect_1d(&format!("blk.{l}.attn_output.bias"), hidden, false, false)?;
     }
-    // The I2_S decoders need whole 128-trit blocks per row.
+
+    // Check 2D block alignment on quantized matrix tensors.
     for t in g.tensors.values() {
-        if t.tensor_type == GGML_TYPE_I2_S && (t.shape.len() != 2 || !t.shape[0].is_multiple_of(128)) {
-            return Err(format!("I2_S tensor '{}' needs two dimensions with the first a multiple of 128", t.name));
+        match t.tensor_type {
+            GGML_TYPE_I2_S if t.shape.len() != 2 || !t.shape[0].is_multiple_of(128) => {
+                return Err(format!("I2_S tensor '{}' needs two dimensions with the first a multiple of 128", t.name));
+            }
+            GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 if t.shape.len() < 2 || !t.shape[0].is_multiple_of(32) => {
+                return Err(format!(
+                    "{} tensor '{}' needs at least two dimensions with cols a multiple of 32",
+                    ggml_type_name(t.tensor_type),
+                    t.name
+                ));
+            }
+            GGML_TYPE_Q6_K if t.shape.len() < 2 || !t.shape[0].is_multiple_of(256) => {
+                return Err(format!("Q6_K tensor '{}' needs at least two dimensions with cols a multiple of 256", t.name));
+            }
+            GGML_TYPE_Q2_0 if t.shape.len() < 2 || !t.shape[0].is_multiple_of(t.block_size.unwrap_or(64)) => {
+                return Err(format!(
+                    "Q2_0 tensor '{}' needs at least two dimensions with cols a multiple of {}",
+                    t.name,
+                    t.block_size.unwrap_or(64)
+                ));
+            }
+            _ => {}
         }
     }
     Ok(config)
+}
+
+/// Result of inspecting a GGUF file before allocating weights or transcoding.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PreflightReport {
+    pub architecture: String,
+    pub layers: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub vocab_size: usize,
+    pub context_length: usize,
+    pub tokenizer_model: String,
+    pub tokenizer_pre: Option<String>,
+    pub qk_norm: bool,
+    pub attn_sub_norm: bool,
+    pub ffn_sub_norm: bool,
+    pub attn_biases: bool,
+    pub tensor_types: BTreeMap<String, usize>,
+    pub cpu_supported: bool,
+    pub cpu_errors: Vec<String>,
+    pub gpu_supported: bool,
+    pub gpu_errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+const DENSE_BLOCK_PROJECTIONS: [&str; 7] = [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+];
+
+fn is_dense_quant_type(ty: u32) -> bool {
+    matches!(ty, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q6_K | GGML_TYPE_BF16 | GGML_TYPE_F16)
+}
+
+fn is_ternary_block_type(ty: u32) -> bool {
+    matches!(ty, GGML_TYPE_I2_S | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0)
+}
+
+/// Validates a GGUF file without allocating or transcoding weight buffers and reports CPU and GPU compatibility.
+pub fn preflight_check(g: &GgufFile) -> PreflightReport {
+    let arch_str = g
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bitnet-b1.58")
+        .to_string();
+    let tokenizer_model = g
+        .metadata
+        .get("tokenizer.ggml.model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gpt2")
+        .to_string();
+    let tokenizer_pre = g
+        .metadata
+        .get("tokenizer.ggml.pre")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let mut tensor_types: BTreeMap<String, usize> = BTreeMap::new();
+    for t in g.tensors.values() {
+        let key = if t.tensor_type == GGML_TYPE_Q2_0 {
+            format!("Q2_0(b{})", t.block_size.unwrap_or(64))
+        } else {
+            ggml_type_name(t.tensor_type).to_string()
+        };
+        *tensor_types.entry(key).or_insert(0) += 1;
+    }
+
+    let attn_sub_norm = g.tensors.contains_key("blk.0.attn_sub_norm.weight");
+    let ffn_sub_norm = g.tensors.contains_key("blk.0.ffn_sub_norm.weight");
+    let attn_biases = ["attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias"]
+        .iter()
+        .any(|s| g.tensors.contains_key(&format!("blk.0.{s}")));
+
+    let mut cpu_errors = Vec::new();
+    let mut gpu_errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    let cfg = match validate_gguf_model(g) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            cpu_errors.push(e.clone());
+            gpu_errors.push(e);
+            ModelConfig::from_gguf(g).ok()
+        }
+    };
+
+    if let Err(e) = crate::tokenizer::QuintritTokenizer::from_gguf(
+        g,
+        cfg.as_ref().and_then(|c| c.bos_token_id),
+        cfg.as_ref().and_then(|c| c.eos_token_id),
+    ) {
+        cpu_errors.push(format!("tokenizer: {e}"));
+        gpu_errors.push(format!("tokenizer: {e}"));
+    }
+
+    if let Some(c) = cfg.as_ref() {
+        let dense = !matches!(c.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe);
+        if dense {
+            let mut saw_q2 = false;
+            let mut saw_ternary = false;
+            let mut saw_dense_quant = false;
+            let mut block_sizes = std::collections::BTreeSet::new();
+
+            for l in 0..c.num_hidden_layers {
+                for proj in DENSE_BLOCK_PROJECTIONS {
+                    let name = format!("blk.{l}.{proj}");
+                    let Some(t) = g.tensors.get(&name) else {
+                        let msg = format!("missing tensor '{name}'");
+                        cpu_errors.push(msg.clone());
+                        gpu_errors.push(msg);
+                        continue;
+                    };
+                    if t.tensor_type == GGML_TYPE_Q2_0 {
+                        saw_q2 = true;
+                        block_sizes.insert(t.block_size.unwrap_or(64));
+                    } else if is_ternary_block_type(t.tensor_type) {
+                        saw_ternary = true;
+                    } else if is_dense_quant_type(t.tensor_type) {
+                        saw_dense_quant = true;
+                    } else {
+                        let msg = format!(
+                            "projection '{name}' has unsupported tensor type {} ({})",
+                            ggml_type_name(t.tensor_type),
+                            t.tensor_type
+                        );
+                        cpu_errors.push(msg.clone());
+                        gpu_errors.push(msg);
+                    }
+                }
+            }
+
+            if block_sizes.len() > 1 {
+                warnings.push(format!(
+                    "mixed Q2_0 block sizes in the same file ({block_sizes:?}); handled per tensor"
+                ));
+            }
+            if saw_dense_quant {
+                gpu_errors.push(
+                    "GPU dense decoders require ternary (I2_S/TQ1_0/TQ2_0) or uniform Q2_0 transformer block projections; non-ternary block projections run on CPU only".to_string(),
+                );
+                warnings.push("mixed-precision dense projections detected; CPU batched prefill is disabled and GPU is unsupported".to_string());
+            } else if saw_q2 && saw_ternary {
+                gpu_errors.push(
+                    "mixing Q2_0 and I2_S/TQ1_0/TQ2_0 across transformer block projections runs on CPU only".to_string(),
+                );
+                warnings.push("mixed Q2_0 + I2_S blocks detected; runs token-by-token on CPU".to_string());
+            }
+
+            for name in g.tensors.keys() {
+                if name == "token_embd.weight" || name == "output_norm.weight" || name == "output.weight" {
+                    continue;
+                }
+                let known_blk = name
+                    .strip_prefix("blk.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .is_some_and(|(idx, suffix)| {
+                        idx.parse::<usize>().ok().is_some_and(|l| l < c.num_hidden_layers)
+                            && matches!(
+                                suffix,
+                                "attn_norm.weight"
+                                    | "ffn_norm.weight"
+                                    | "attn_q_norm.weight"
+                                    | "attn_k_norm.weight"
+                                    | "attn_sub_norm.weight"
+                                    | "ffn_sub_norm.weight"
+                                    | "attn_q.bias"
+                                    | "attn_k.bias"
+                                    | "attn_v.bias"
+                                    | "attn_output.bias"
+                                    | "attn_q.weight"
+                                    | "attn_k.weight"
+                                    | "attn_v.weight"
+                                    | "attn_output.weight"
+                                    | "ffn_gate.weight"
+                                    | "ffn_up.weight"
+                                    | "ffn_down.weight"
+                            )
+                    });
+                if !known_blk {
+                    let msg = format!("unrecognized or unsupported tensor '{name}'");
+                    cpu_errors.push(msg.clone());
+                    gpu_errors.push(msg);
+                }
+            }
+        } else if c.architecture == ModelArchitecture::NemotronHMoe {
+            for role in ["token_embd.weight", "output.weight"] {
+                if let Some(t) = g.tensors.get(role)
+                    && !matches!(t.tensor_type, GGML_TYPE_Q8_0 | GGML_TYPE_Q2_0)
+                {
+                    gpu_errors.push(format!(
+                        "Nemotron-H GPU decoder supports only Q8_0 or Q2_0 for '{role}', got {}",
+                        ggml_type_name(t.tensor_type)
+                    ));
+                }
+            }
+        }
+    }
+
+    let (layers, hidden_size, intermediate_size, vocab_size, context_length, qk_norm) = cfg
+        .map(|c| {
+            (
+                c.num_hidden_layers,
+                c.hidden_size,
+                c.intermediate_size,
+                c.vocab_size,
+                c.max_position_embeddings,
+                c.qk_norm,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0, false));
+
+    PreflightReport {
+        architecture: arch_str,
+        layers,
+        hidden_size,
+        intermediate_size,
+        vocab_size,
+        context_length,
+        tokenizer_model,
+        tokenizer_pre,
+        qk_norm,
+        attn_sub_norm,
+        ffn_sub_norm,
+        attn_biases,
+        tensor_types,
+        cpu_supported: cpu_errors.is_empty(),
+        cpu_errors,
+        gpu_supported: gpu_errors.is_empty(),
+        gpu_errors,
+        warnings,
+    }
 }

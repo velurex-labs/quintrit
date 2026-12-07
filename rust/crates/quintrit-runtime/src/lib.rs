@@ -32,6 +32,7 @@ pub mod layer;
 pub mod model;
 pub mod refsort;
 pub mod ops;
+pub mod quant;
 pub mod sampler;
 pub mod scratchpad;
 pub mod tokenizer;

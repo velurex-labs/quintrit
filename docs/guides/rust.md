@@ -12,8 +12,8 @@ Three crates, three levels. Use the one you need; each depends only on the ones 
 
 ```toml
 [dependencies]
-quintrit-core = "0.3"        # kernels
-quintrit-runtime = "0.3"     # engine and tokenizer (also pulls in quintrit-format)
+quintrit-core = "0.4"        # kernels
+quintrit-runtime = "0.4"     # engine and tokenizer (also pulls in quintrit-format)
 ```
 
 ## Kernel level: a matrix-vector product

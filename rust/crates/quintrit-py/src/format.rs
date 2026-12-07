@@ -9,7 +9,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use quintrit_format::decoders::get_ternary_decoder;
 use quintrit_format::{
     GgufFile, GgufMetadataValue, GgufTensorInfo, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S,
-    GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,30 +19,20 @@ fn type_name(t: u32) -> String {
     match t {
         GGML_TYPE_F32 => "F32".to_string(),
         GGML_TYPE_F16 => "F16".to_string(),
+        GGML_TYPE_Q4_0 => "Q4_0".to_string(),
         GGML_TYPE_Q8_0 => "Q8_0".to_string(),
+        GGML_TYPE_Q6_K => "Q6_K".to_string(),
         GGML_TYPE_BF16 => "BF16".to_string(),
         GGML_TYPE_TQ1_0 => "TQ1_0".to_string(),
         GGML_TYPE_TQ2_0 => "TQ2_0".to_string(),
         GGML_TYPE_I2_S => "I2_S".to_string(),
+        GGML_TYPE_Q2_0 => "Q2_0".to_string(),
         other => format!("UNKNOWN({other})"),
     }
 }
 
 fn is_ternary(t: u32) -> bool {
     quintrit_format::is_supported_ternary_type(t)
-}
-
-/// Byte length of a tensor's data as `GgufFile::get_tensor_data` computes it (`None` for types it cannot read).
-fn tensor_nbytes(t: &GgufTensorInfo) -> Option<usize> {
-    let n = t.num_elements();
-    match t.tensor_type {
-        GGML_TYPE_F32 => Some(n * 4),
-        GGML_TYPE_F16 => Some(n * 2),
-        GGML_TYPE_I2_S => Some(n.div_ceil(4)),
-        GGML_TYPE_TQ1_0 if n % 256 == 0 => Some(n / 256 * 54),
-        GGML_TYPE_TQ2_0 if n % 256 == 0 => Some(n / 256 * 66),
-        _ => None,
-    }
 }
 
 /// Description of one tensor of a GGUF file.
@@ -62,7 +52,7 @@ impl TensorInfo {
             ggml_shape: t.shape.clone(),
             ggml_type: t.tensor_type,
             offset: t.offset,
-            nbytes: tensor_nbytes(t),
+            nbytes: t.byte_len(),
         }
     }
 }
@@ -338,7 +328,7 @@ impl PyGguf {
         })?)
     }
 
-    /// The raw bytes of a tensor as stored in the file (F32, F16, I2_S, TQ1_0 and TQ2_0 only).
+    /// The raw bytes of a tensor as stored in the file (F32, F16, BF16, Q8_0, I2_S, TQ1_0, TQ2_0 and Q2_0).
     fn read_raw<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyBytes>> {
         let guard = self.inner.read().unwrap_or_else(|p| p.into_inner());
         let file = guard.as_ref().ok_or_else(|| QError::new(Kind::Io, "the GgufFile is closed"))?;

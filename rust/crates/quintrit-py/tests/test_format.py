@@ -10,7 +10,7 @@ import pytest
 
 import quintrit
 from conftest import KERNELS, random_acts, random_trits, reference_gemv
-from gguf_builder import F16, F32, I2_S, TQ2_0, pack_i2_s, pack_tq2_0, write_gguf
+from gguf_builder import BF16, F16, F32, I2_S, Q2_0, Q8_0, TQ2_0, pack_i2_s, pack_tq2_0, write_gguf
 
 
 @pytest.fixture
@@ -203,6 +203,52 @@ def test_unknown_tensor_type_name(tmp_path):
     path = write_gguf(tmp_path / "odd.gguf", {"general.architecture": "llama"}, [("w", [32], 12, bytes(32))])
     with quintrit.GgufFile(path) as f:
         assert f.tensor("w").dtype == "UNKNOWN(12)"
+
+
+def test_q2_0_q8_0_and_bf16_metadata_and_raw(tmp_path):
+    q2_payload = bytes(i % 256 for i in range(8 * 18))
+    q8_payload = bytes((i * 3) % 256 for i in range(4 * 34))
+    bf16_payload = bytes((i * 7) % 256 for i in range(16 * 2))
+    path = write_gguf(
+        tmp_path / "block_scaled.gguf",
+        {"general.architecture": "llama"},
+        [
+            ("w.q2", [128, 4], Q2_0, q2_payload),
+            ("emb.q8", [64, 2], Q8_0, q8_payload),
+            ("norm.bf16", [16], BF16, bf16_payload),
+        ],
+    )
+    with quintrit.GgufFile(path) as f:
+        q2 = f.tensor("w.q2")
+        assert q2.dtype == "Q2_0" and q2.dtype_id == 42 and not q2.is_ternary and q2.nbytes == 144
+        assert f.read_raw("w.q2") == q2_payload
+        assert f.tensor_scale("w.q2") is None
+        with pytest.raises(quintrit.FormatError, match="Q2_0"):
+            f.read_trits("w.q2")
+        with pytest.raises(quintrit.FormatError, match="Q2_0"):
+            f.transcode("w.q2")
+        with pytest.raises(quintrit.FormatError, match="Q2_0"):
+            quintrit.read_tensor(f, "w.q2")
+
+        q8 = f.tensor("emb.q8")
+        assert q8.dtype == "Q8_0" and q8.dtype_id == 8 and not q8.is_ternary and q8.nbytes == 136
+        assert f.read_raw("emb.q8") == q8_payload
+
+        bf16 = f.tensor("norm.bf16")
+        assert bf16.dtype == "BF16" and bf16.dtype_id == 30 and not bf16.is_ternary and bf16.nbytes == 32
+        assert f.read_raw("norm.bf16") == bf16_payload
+
+    # 128-weight-block Q2_0: 2048 elements = 16 * 34 = 544 bytes (64-weight blocks would require 576 bytes).
+    q2_128_payload = bytes(i % 256 for i in range(16 * 34))
+    path_128 = write_gguf(
+        tmp_path / "q2_128.gguf",
+        {"general.architecture": "llama"},
+        [("w.q2_128", [256, 8], Q2_0, q2_128_payload)],
+    )
+    with quintrit.GgufFile(path_128) as f:
+        info = f.tensor("w.q2_128")
+        assert info.dtype == "Q2_0" and info.dtype_id == 42 and info.nbytes == 544
+        assert len(f.read_raw("w.q2_128")) == 544
 
 
 # ---- file level errors ------------------------------------------------------------------------------------------------

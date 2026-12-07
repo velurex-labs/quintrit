@@ -47,9 +47,9 @@ extern "C" {
 /* ----------------------------------------------------------------------------------------------------------------- */
 
 #define QUINTRIT_VERSION_MAJOR 0
-#define QUINTRIT_VERSION_MINOR 3
+#define QUINTRIT_VERSION_MINOR 4
 #define QUINTRIT_VERSION_PATCH 0
-#define QUINTRIT_VERSION_STRING "0.3.0"
+#define QUINTRIT_VERSION_STRING "0.4.0"
 
 /* ABI version of this header. Compare it with quintrit_abi_version() at start-up. */
 #define QUINTRIT_ABI_VERSION 1
@@ -103,7 +103,7 @@ QUINTRIT_API const char* quintrit_last_error_message(void);
 /* Library, CPU and kernel queries                                                                                    */
 /* ----------------------------------------------------------------------------------------------------------------- */
 
-/* Library version as a static string, for example "0.3.0". */
+/* Library version as a static string, for example "0.4.0". */
 QUINTRIT_API const char* quintrit_version(void);
 
 /* ABI version of the loaded library; it must equal QUINTRIT_ABI_VERSION. */
@@ -230,11 +230,14 @@ typedef struct quintrit_gguf quintrit_gguf_t;
 /* GGML type ids this library knows by name (others are listed as "UNKNOWN"). */
 #define QUINTRIT_GGML_F32    0
 #define QUINTRIT_GGML_F16    1
+#define QUINTRIT_GGML_Q4_0   2
 #define QUINTRIT_GGML_Q8_0   8
+#define QUINTRIT_GGML_Q6_K   14
 #define QUINTRIT_GGML_BF16   30
 #define QUINTRIT_GGML_TQ1_0  34
 #define QUINTRIT_GGML_TQ2_0  35
 #define QUINTRIT_GGML_I2_S   36
+#define QUINTRIT_GGML_Q2_0   42
 
 typedef struct quintrit_gguf_info {
     uint32_t struct_size;     /* set to sizeof(quintrit_gguf_info_t) before the call */
@@ -254,7 +257,7 @@ typedef struct quintrit_tensor_info {
     uint64_t    offset;       /* offset inside the data section */
     uint64_t    data_bytes;   /* raw payload size in bytes; 0 for types that cannot be read */
     const char* name;         /* NUL-terminated, valid until quintrit_gguf_close */
-    const char* type_name;    /* "F32", "F16", "Q8_0", "BF16", "TQ1_0", "TQ2_0", "I2_S" or "UNKNOWN"; static */
+    const char* type_name;    /* "F32", "F16", "Q4_0", "Q8_0", "Q6_K", "BF16", "TQ1_0", "TQ2_0", "I2_S", "Q2_0" or "UNKNOWN"; static */
 } quintrit_tensor_info_t;
 
 /*

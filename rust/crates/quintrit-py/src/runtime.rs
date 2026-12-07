@@ -39,6 +39,7 @@ fn architecture_name(a: ModelArchitecture) -> &'static str {
         ModelArchitecture::BitNet => "bitnet",
         ModelArchitecture::Falcon3 => "falcon3",
         ModelArchitecture::Llama => "llama",
+        ModelArchitecture::Qwen2 => "qwen2",
         ModelArchitecture::Qwen3 => "qwen3",
         ModelArchitecture::Qwen35 => "qwen35",
         ModelArchitecture::NemotronHMoe => "nemotron_h_moe",
@@ -162,6 +163,13 @@ impl GenState {
         if let Some(bos) = eng.tokenizer.bos_token_id() {
             if tokens.first() != Some(&bos) {
                 tokens.insert(0, bos);
+            }
+        }
+        if eng.tokenizer.add_eos_token() {
+            if let Some(eos) = eng.tokenizer.eos_token_id() {
+                if tokens.last() != Some(&eos) {
+                    tokens.push(eos);
+                }
             }
         }
         let cfg = &eng.model.config;
@@ -462,7 +470,7 @@ impl PyTokenizer {
 
     /// Vocabulary entry of a token id (`None` if the id is out of range).
     fn id_to_token(&self, id: u32) -> Option<String> {
-        self.shared.lock().tokenizer.inner().id_to_token(id)
+        self.shared.lock().tokenizer.id_to_token(id)
     }
 
     #[getter]
@@ -489,7 +497,7 @@ impl PyTokenizer {
 // Model
 // ----------------------------------------------------------------------------------------------------------------
 
-/// A loaded ternary language model (GGUF with `I2_S`, `TQ1_0` or `TQ2_0` weights).
+/// A loaded ternary language model (GGUF with `I2_S`, `TQ1_0`, `TQ2_0` or `Q2_0` weights).
 #[pyclass(frozen, name = "Model", module = "quintrit")]
 pub struct PyModel {
     shared: Arc<Shared>,
@@ -802,6 +810,13 @@ impl PyModel {
                         if let Some(bos) = eng.tokenizer.bos_token_id() {
                             if ids.first() != Some(&bos) {
                                 ids.insert(0, bos);
+                            }
+                        }
+                        if eng.tokenizer.add_eos_token() {
+                            if let Some(eos) = eng.tokenizer.eos_token_id() {
+                                if ids.last() != Some(&eos) {
+                                    ids.push(eos);
+                                }
                             }
                         }
                         ids

@@ -17,9 +17,9 @@
 //! - metadata arrays nest at most four levels deep and their element count must fit into the remaining bytes;
 //! - `general.alignment` must be an unsigned integer and a power of two;
 //! - a tensor has 1 to 8 dimensions, at most 2^40 elements, an offset that is a multiple of the alignment and that
-//!   lies inside the data section; for the types whose size is known (`F32`, `F16`, `BF16`, `Q8_0`, `I2_S`, `TQ1_0`,
-//!   `TQ2_0`, `Q2_0`) the whole payload must lie inside the file, and the payloads of different tensors must not
-//!   overlap. The block size of `Q2_0` tensors (64 or 128 weights) is read from the layout.
+//!   lies inside the data section; for the types whose size is known (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q6_K`,
+//!   `I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`) the whole payload must lie inside the file, and the payloads of different
+//!   tensors must not overlap. The block size of each `Q2_0` tensor (64 or 128 weights) is read from the layout.
 //!
 //! The parser is still not a substitute for trusting the source of a model: a valid file can describe a model that is
 //! larger than your memory.
@@ -48,7 +48,9 @@ const MIN_TENSOR_ENTRY_BYTES: usize = 32;
 /// Supported GGML tensor datatypes in GGUF.
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
+pub const GGML_TYPE_Q4_0: u32 = 2;
 pub const GGML_TYPE_Q8_0: u32 = 8;
+pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_BF16: u32 = 30;
 /// llama.cpp TQ1_0 ternary quantization format (1.6875 bpw, 256 weights in 54 bytes).
 pub const GGML_TYPE_TQ1_0: u32 = 34;
@@ -163,7 +165,9 @@ impl GgufTensorInfo {
         match self.tensor_type {
             GGML_TYPE_F32 => n.checked_mul(size_of::<f32>()),
             GGML_TYPE_F16 | GGML_TYPE_BF16 => n.checked_mul(size_of::<u16>()),
+            GGML_TYPE_Q4_0 if n.is_multiple_of(32) => (n / 32).checked_mul(18),
             GGML_TYPE_Q8_0 if n.is_multiple_of(32) => (n / 32).checked_mul(34),
+            GGML_TYPE_Q6_K if n.is_multiple_of(256) => (n / 256).checked_mul(210),
             GGML_TYPE_I2_S => Some(n.div_ceil(4)),
             GGML_TYPE_TQ1_0 if n.is_multiple_of(256) => (n / 256).checked_mul(54),
             GGML_TYPE_TQ2_0 if n.is_multiple_of(256) => (n / 256).checked_mul(66),
@@ -325,7 +329,9 @@ impl GgufFile {
             GGML_TYPE_F32
                 | GGML_TYPE_F16
                 | GGML_TYPE_BF16
+                | GGML_TYPE_Q4_0
                 | GGML_TYPE_Q8_0
+                | GGML_TYPE_Q6_K
                 | GGML_TYPE_I2_S
                 | GGML_TYPE_TQ1_0
                 | GGML_TYPE_TQ2_0
@@ -381,6 +387,47 @@ impl GgufFile {
         // SAFETY: every bit pattern is a valid u16; `align_to` only yields the correctly aligned middle part.
         let (head, mid, tail) = unsafe { bytes.align_to::<u16>() };
         (head.is_empty() && tail.is_empty()).then_some(mid)
+    }
+
+    /// Returns a BF16 tensor as a slice of 16-bit bfloat16 values (raw bits). Returns `None` if the tensor is
+    /// missing, not BF16, outside the file or not 2-byte aligned inside the mapping.
+    pub fn get_tensor_bf16(&self, name: &str) -> Option<&[u16]> {
+        if self.tensors.get(name)?.tensor_type != GGML_TYPE_BF16 {
+            return None;
+        }
+        let bytes = self.get_tensor_data(name)?;
+        // SAFETY: every bit pattern is a valid u16; `align_to` only yields the correctly aligned middle part.
+        let (head, mid, tail) = unsafe { bytes.align_to::<u16>() };
+        (head.is_empty() && tail.is_empty()).then_some(mid)
+    }
+
+    /// Loads an F32, F16, or BF16 tensor as `Vec<f32>`, converting half-precision values cleanly.
+    ///
+    /// Returns `None` if the tensor is missing, has another type, or lies outside the file.
+    pub fn get_tensor_f32_cast(&self, name: &str) -> Option<Vec<f32>> {
+        let ty = self.tensors.get(name)?.tensor_type;
+        let bytes = self.get_tensor_data(name)?;
+        match ty {
+            GGML_TYPE_F32 => Some(
+                bytes
+                    .chunks_exact(size_of::<f32>())
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            ),
+            GGML_TYPE_F16 => Some(
+                bytes
+                    .chunks_exact(size_of::<u16>())
+                    .map(|c| crate::decoders::half_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect(),
+            ),
+            GGML_TYPE_BF16 => Some(
+                bytes
+                    .chunks_exact(size_of::<u16>())
+                    .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+                    .collect(),
+            ),
+            _ => None,
+        }
     }
 
     /// Names of the tensors whose data has never been requested through [`GgufFile::get_tensor_data`] (or the typed
@@ -460,9 +507,9 @@ impl GgufFile {
 
 /// Sets [`GgufTensorInfo::block_size`] of every `Q2_0` tensor. GGUF has no field for it, so it is read from the
 /// layout: the payload of a tensor ends at most `alignment - 1` bytes before the next tensor (or the end of the data
-/// section), which singles out one of the candidate block sizes 64 and 128 for any tensor of realistic size. A small
-/// tensor that fits both takes the size of the others; if no tensor decides, llama.cpp's 64 is used. All `Q2_0`
-/// tensors must agree.
+/// section), which singles out one of the candidate block sizes 64 and 128 for any tensor of realistic size. Each
+/// unambiguous tensor keeps its own detected block size; an ambiguous tensor takes the first decided size, or
+/// llama.cpp's 64 if none decides.
 fn detect_q2_0_block_size(infos: &mut [GgufTensorInfo], data_len: usize, alignment: usize) -> IoResult<()> {
     if !infos.iter().any(|t| t.tensor_type == GGML_TYPE_Q2_0) {
         return Ok(());
@@ -494,18 +541,9 @@ fn detect_q2_0_block_size(infos: &mut [GgufTensorInfo], data_len: usize, alignme
         };
         candidates.push((i, c));
     }
-    let mut decided: Option<usize> = None;
-    for &(i, c) in &candidates {
-        if let Some(bs) = c {
-            if decided.is_some_and(|d| d != bs) {
-                return Err(invalid(format!("Q2_0 tensors with different block sizes ('{}' uses {bs})", infos[i].name)));
-            }
-            decided = Some(bs);
-        }
-    }
-    let bs = decided.unwrap_or(64);
-    for (i, _) in candidates {
-        infos[i].block_size = Some(bs);
+    let fallback = candidates.iter().find_map(|&(_, c)| c).unwrap_or(64);
+    for (i, c) in candidates {
+        infos[i].block_size = Some(c.unwrap_or(fallback));
     }
     Ok(())
 }
