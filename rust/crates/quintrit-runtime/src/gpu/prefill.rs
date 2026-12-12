@@ -20,14 +20,14 @@ use quintrit_cuda::{AttentionBatchWorkspace, PrefillLayer};
 pub const PREFILL_CHUNK: usize = 256;
 
 /// Tokens that go through the layers together, largest first: the first whose buffers fit into the free device memory is used.
-const PIECE_SIZES: [usize; 8] = [PREFILL_CHUNK, 192, 128, 96, 64, 48, 32, 16];
+pub(super) const PIECE_SIZES: [usize; 8] = [PREFILL_CHUNK, 192, 128, 96, 64, 48, 32, 16];
 /// Device memory left free next to the buffers of a piece, in bytes.
 const MARGIN: u64 = 8 << 20;
 
 /// What `new` makes for the largest piece size whose allocations succeed and leave [`MARGIN`] bytes of the device free; `None` when not even the smallest
 /// one does. An error other than running out of memory is returned.
-fn largest_piece<B>(device: &Device, new: impl Fn(usize) -> quintrit_cuda::Result<B>) -> Result<Option<B>, String> {
-    for tokens in PIECE_SIZES {
+fn largest_piece<B>(device: &Device, sizes: &[usize], new: impl Fn(usize) -> quintrit_cuda::Result<B>) -> Result<Option<B>, String> {
+    for &tokens in sizes {
         match new(tokens) {
             Ok(buffers) => {
                 if device.memory_info().map_err(err)?.0 >= MARGIN {
@@ -64,13 +64,13 @@ pub(super) struct BatchBuffers {
     sum_ff: DeviceBuffer<i32>,
     down_out: DeviceBuffer<i32>,
     pos: DeviceBuffer<i32>,
-    ws: AttentionBatchWorkspace,
+    ws: Option<AttentionBatchWorkspace>,
     emb_pin: PinnedBuffer<f32>,
     pos_pin: PinnedBuffer<i32>,
 }
 
 impl BatchBuffers {
-    fn new(device: &Device, c: &ModelConfig, need_qkv_f32: bool, n: usize) -> quintrit_cuda::Result<BatchBuffers> {
+    fn new(device: &Device, c: &ModelConfig, need_qkv_f32: bool, exact: bool, n: usize) -> quintrit_cuda::Result<BatchBuffers> {
         let (hidden, inter) = (c.hidden_size, c.intermediate_size);
         let (hd, qh, kvh) = (c.head_dim, c.num_attention_heads, c.num_key_value_heads);
         let (q_dim, kv_dim) = (qh * hd, kvh * hd);
@@ -92,7 +92,7 @@ impl BatchBuffers {
             sum_ff: device.alloc_zeroed(n)?,
             down_out: device.alloc_zeroed(n * hidden)?,
             pos: device.alloc_zeroed(n)?,
-            ws: AttentionBatchWorkspace::new(device, n, qh, hd)?,
+            ws: if exact { Some(AttentionBatchWorkspace::new(device, n, qh, hd)?) } else { None },
             emb_pin: device.alloc_pinned(n * hidden)?,
             pos_pin: device.alloc_pinned(n)?,
         })
@@ -118,6 +118,10 @@ impl GpuModel {
 }
 
 impl GpuSession {
+    /// Maximum number of prompt tokens accepted in one chunk for this session.
+    pub fn prefill_chunk_len(&self) -> usize {
+        if self.model.nemotron.is_some() && !self.model.is_exact() { super::nemotron::batch::FAST_PIECE_SIZES[0] } else { PREFILL_CHUNK }
+    }
     /// True when [`GpuSession::prefill_chunk`] can be used.
     pub fn batched_prefill_supported(&self) -> bool {
         self.model.batched_prefill_supported()
@@ -129,15 +133,21 @@ impl GpuSession {
     /// ([`GpuSession::prefill_piece_tokens`]).
     pub fn prefill_chunk(&mut self, embeddings: &[u16], pos0: usize) -> Result<(), String> {
         let model = self.model.clone();
-        if !model.batched_prefill_supported() || model.q2.is_some() || model.hybrid.is_some() || model.nemotron.is_some() {
-            return Err("the batched prompt pass of a model with per-tensor scales does not support this model".into());
+        if !model.batched_prefill_supported() {
+            return Err("the batched prompt pass does not support this model".into());
+        }
+        self.check_chunk(embeddings.len(), pos0)?;
+        if model.q2.is_some() || model.hybrid.is_some() || model.nemotron.is_some() {
+            let mut rows = vec![0.0f32; embeddings.len()];
+            f16_to_f32_slice(embeddings, &mut rows);
+            return self.prefill_chunk_f32(&rows, pos0);
         }
         let c = &model.cfg;
         let hidden = c.hidden_size;
-        self.check_chunk(embeddings.len(), pos0)?;
         let need_qkv_f32 = model.layers.iter().any(|l| l.q_norm.is_some() || l.qkv_bias.is_some());
         if self.batch.is_none() {
-            self.batch = self.allocate_piece(|device, tokens| BatchBuffers::new(device, c, need_qkv_f32, tokens))?;
+            let exact = model.is_exact();
+            self.batch = self.allocate_piece(&PIECE_SIZES, |device, tokens| BatchBuffers::new(device, c, need_qkv_f32, exact, tokens))?;
         }
         let Some(piece) = self.batch.as_ref().map(|b| b.tokens) else {
             for (t, row) in embeddings.chunks_exact(hidden).enumerate() {
@@ -148,9 +158,7 @@ impl GpuSession {
         for (i, rows) in embeddings.chunks(piece * hidden).enumerate() {
             let (tokens, first) = (rows.len() / hidden, pos0 + i * piece);
             let b = self.batch.as_mut().expect("allocated above");
-            for (o, &e) in b.emb_pin.as_mut_slice().iter_mut().zip(rows) {
-                *o = f16_to_f32(e);
-            }
+            f16_to_f32_slice(rows, &mut b.emb_pin.as_mut_slice()[..rows.len()]);
             for (t, p) in b.pos_pin.as_mut_slice()[..tokens].iter_mut().enumerate() {
                 *p = (first + t) as i32;
             }
@@ -163,8 +171,8 @@ impl GpuSession {
         Ok(())
     }
 
-    /// The tokens that go through the layers together in this session: the size of the buffers the batched pass has allocated, [`PREFILL_CHUNK`] unless the
-    /// device was short of memory. `None` before the first chunk and while the free memory holds no buffers at all (the tokens are then fed one by one).
+    /// The tokens that go through the layers together in this session: the allocated piece size, which may be smaller than the chunk limit when device memory
+    /// is short. `None` before the first chunk and while the free memory holds no buffers at all (the tokens are then fed one by one).
     pub fn prefill_piece_tokens(&self) -> Option<usize> {
         let dense = self.batch.as_ref().map(|b| b.tokens).or_else(|| self.batch_q2.as_ref().map(|b| b.tokens));
         dense.or_else(|| self.batch_hy.as_ref().map(|b| b.tokens)).or_else(|| self.batch_nm.as_ref().map(|b| b.tokens))
@@ -172,7 +180,7 @@ impl GpuSession {
 
     /// The buffers of the batched pass for the largest piece of a chunk that fits into the free device memory, made by `new`; `None` when not even the
     /// smallest one does.
-    pub(super) fn allocate_piece<B>(&mut self, new: impl Fn(&Device, usize) -> quintrit_cuda::Result<B>) -> Result<Option<B>, String> {
+    pub(super) fn allocate_piece<B>(&mut self, sizes: &[usize], new: impl Fn(&Device, usize) -> quintrit_cuda::Result<B>) -> Result<Option<B>, String> {
         // The graphs of a decoded token are created first, so that the buffers only take memory that decoding does not need: the graphs of a large model
         // take more than the margin. Without room for them the tokens are fed one by one, which creates the graph it needs or reports that it cannot.
         if self.model.use_graph {
@@ -185,11 +193,11 @@ impl GpuSession {
             }
         }
         let device = &self.model.device;
-        largest_piece(device, |tokens| new(device, tokens))
+        largest_piece(device, sizes, |tokens| new(device, tokens))
     }
 
     /// The batched pass of a dense block-scaled, hybrid or mixture-of-experts model, whose embedding rows are F32 values (dequantized or computed on the
-    /// host): at most [`PREFILL_CHUNK`] rows at the positions `pos0..` through all layers together, without the head. The cache (and the recurrent states of a
+    /// host): at most [`GpuSession::prefill_chunk_len`] rows at the positions `pos0..` through all layers together, without the head. The cache (and the recurrent states of a
     /// hybrid or mixture-of-experts model) it writes are those the same tokens fed one by one write; the positions before `pos0` must be in the cache.
     /// When the free device memory does not hold the buffers of the whole chunk, the rows are taken in smaller pieces, or one by one
     /// ([`GpuSession::prefill_piece_tokens`]).
@@ -217,7 +225,8 @@ impl GpuSession {
         self.check_chunk(embeddings.len(), pos0)?;
         let need_qkv_f32 = model.layers.iter().any(|l| l.q_norm.is_some() || l.qkv_bias.is_some());
         if self.batch.is_none() {
-            self.batch = self.allocate_piece(|device, tokens| BatchBuffers::new(device, c, need_qkv_f32, tokens))?;
+            let exact = model.is_exact();
+            self.batch = self.allocate_piece(&PIECE_SIZES, |device, tokens| BatchBuffers::new(device, c, need_qkv_f32, exact, tokens))?;
         }
         let Some(piece) = self.batch.as_ref().map(|b| b.tokens) else {
             for (t, row) in embeddings.chunks_exact(hidden).enumerate() {
@@ -247,8 +256,9 @@ impl GpuSession {
             return Err(format!("the embeddings of a chunk are whole rows of {hidden} values"));
         }
         let tokens = len / hidden;
-        if tokens > PREFILL_CHUNK {
-            return Err(format!("a chunk holds at most {PREFILL_CHUNK} tokens"));
+        let chunk_len = self.prefill_chunk_len();
+        if tokens > chunk_len {
+            return Err(format!("a chunk holds at most {chunk_len} tokens"));
         }
         if pos0 + tokens > self.context {
             return Err(format!("positions {pos0}..{} are outside the GPU context window of {} positions", pos0 + tokens, self.context));
@@ -283,7 +293,14 @@ impl GpuSession {
         };
         let rope_layout = RopeKvLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, rope_dims: model.rope_dims, mode: rope_mode, cache_len: self.context };
 
-        pl.rms_quant(st, tokens, &b.h, Some(&model.layers[0].attn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, None)?;
+        let rq = |x: &DeviceBuffer<f32>, gamma: Option<&DeviceBuffer<f32>>, act: &DeviceBuffer<i8>, sum: &DeviceBuffer<i32>, cols: usize, res: Option<(&DeviceBuffer<i32>, f32)>| -> quintrit_cuda::Result<()> {
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_quant_nat(st, tokens, x, gamma, act, sum, &b.act_scale, cols, eps, res)
+            } else {
+                pl.rms_quant(st, tokens, x, gamma, act, sum, &b.act_scale, cols, eps, res)
+            }
+        };
+        rq(&b.h, Some(&model.layers[0].attn_norm), &b.act, &b.act_sum, hidden, None)?;
         for (l, w) in model.layers.iter().enumerate() {
             pf.gemm(st, rows, hidden, tokens, &w.qkv, &b.act, &b.act_sum, &b.qkv)?;
             if w.q_norm.is_some() || w.qkv_bias.is_some() {
@@ -297,25 +314,21 @@ impl GpuSession {
             } else {
                 pl.rope_kv(st, tokens, rope_layout, &b.qkv, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), &model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
             }
-            if c.numerics == Numerics::LlamaCpp {
-                pl.attention_f32(st, tokens, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.ws)?;
-            } else {
-                pl.attention(st, tokens, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.ws)?;
-            }
-            pl.rms_quant(st, tokens, &b.attn, w.attn_sub_norm.as_ref(), &b.act, &b.act_sum, &b.act_scale, q_dim, eps, None)?;
+            self.enqueue_attention_batch(tokens, attn_layout, c.numerics == Numerics::LlamaCpp, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, b.ws.as_ref())?;
+            rq(&b.attn, w.attn_sub_norm.as_ref(), &b.act, &b.act_sum, q_dim, None)?;
             pf.gemm(st, hidden, q_dim, tokens, &w.o, &b.act, &b.act_sum, &b.o_out)?;
             if let Some(ob) = &w.o_bias {
                 model.quant_k.residual_add_bias(st, &b.h, &b.o_out, &b.act_scale, w.ws.o, ob, hidden, tokens)?;
-                pl.rms_quant(st, tokens, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, None)?;
+                rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, None)?;
             } else {
-                pl.rms_quant(st, tokens, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, Some((&b.o_out, w.ws.o)))?;
+                rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, Some((&b.o_out, w.ws.o)))?;
             }
             pf.gemm(st, 2 * inter, hidden, tokens, &w.gate_up, &b.act, &b.act_sum, &b.gu)?;
             pl.gated(st, tokens, inter, &b.gu, &b.act_scale, &b.v, (w.ws.gate, w.ws.up), activation)?;
-            pl.rms_quant(st, tokens, &b.v, w.ffn_sub_norm.as_ref(), &b.act_ff, &b.sum_ff, &b.act_scale, inter, eps, None)?;
+            rq(&b.v, w.ffn_sub_norm.as_ref(), &b.act_ff, &b.sum_ff, inter, None)?;
             pf.gemm(st, hidden, inter, tokens, &w.down, &b.act_ff, &b.sum_ff, &b.down_out)?;
             if l + 1 < n {
-                pl.rms_quant(st, tokens, &b.h, Some(&model.layers[l + 1].attn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, Some((&b.down_out, w.ws.down)))?;
+                rq(&b.h, Some(&model.layers[l + 1].attn_norm), &b.act, &b.act_sum, hidden, Some((&b.down_out, w.ws.down)))?;
             }
         }
         // The hidden state after the last layer is not needed: the chunk has no head.
@@ -339,11 +352,11 @@ mod tests {
             return;
         };
         let up_to = |limit: usize| move |tokens: usize| if tokens > limit { Err(failing(2)) } else { Ok(tokens) };
-        assert_eq!(largest_piece(&device, up_to(PREFILL_CHUNK)), Ok(Some(PREFILL_CHUNK)));
-        assert_eq!(largest_piece(&device, up_to(100)), Ok(Some(96)));
-        assert_eq!(largest_piece(&device, up_to(16)), Ok(Some(16)));
-        assert_eq!(largest_piece(&device, up_to(15)), Ok(None));
+        assert_eq!(largest_piece(&device, &PIECE_SIZES, up_to(PREFILL_CHUNK)), Ok(Some(PREFILL_CHUNK)));
+        assert_eq!(largest_piece(&device, &PIECE_SIZES, up_to(100)), Ok(Some(96)));
+        assert_eq!(largest_piece(&device, &PIECE_SIZES, up_to(16)), Ok(Some(16)));
+        assert_eq!(largest_piece(&device, &PIECE_SIZES, up_to(15)), Ok(None));
         // Any other error of the driver is not a shortage of memory.
-        assert!(largest_piece(&device, |_| Err::<usize, _>(failing(1))).is_err());
+        assert!(largest_piece(&device, &PIECE_SIZES, |_| Err::<usize, _>(failing(1))).is_err());
     }
 }

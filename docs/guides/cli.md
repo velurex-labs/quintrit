@@ -37,7 +37,8 @@ percent, see [Compiler flags](../kernels.md#compiler-flags).
 | `--stop <TEXT>` | Stop generating at this text. |
 | `--threads <N>` | Worker threads (default: the number of CPU cores). |
 | `--kernel <NAME>` | `quintrit` (default; AVX2 and NEON) or `quintrit_512` (AVX-512). See [`../kernels.md`](../kernels.md). |
-| `--device <DEVICE>` | `cpu` (default), `cuda` or `cuda:<index>`: run the model on an NVIDIA GPU (build with `--features cuda`, see [`gpu.md`](gpu.md)). The text is the same as on the CPU. |
+| `--device <DEVICE>` | `cpu` (default), `cuda` or `cuda:<index>`: run the model on an NVIDIA GPU (build with `--features cuda`, see [`gpu.md`](gpu.md)). Defaults to `Fast` GPU mode; add `--exact` for bit-identical CPU parity. |
+| `--exact` | With `--device cuda`: select bit-identical `Exact` GPU mode instead of default `Fast` mode. |
 | `--context <N>` | Context window in tokens on a GPU (default 4096, at most 7936). |
 | `--chat` | Interactive multi-turn chat. Each turn re-sends the conversation in the chat template of the model; the KV cache of the previous turn is kept, so only the new part is computed. `/reset` forgets the conversation. |
 | `--bench` | Greedy benchmark pass: time to first token and tokens per second; on the CPU, for dense models, also the weight traffic and memory bandwidth. Generates exactly `--max-tokens` tokens (it does not stop at the end-of-sequence token). |
@@ -51,4 +52,4 @@ percent, see [Compiler flags](../kernels.md#compiler-flags).
 
 Any GGUF model covering the supported architectures, tensor formats (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`, `Q8_0`/`Q4_0`/`Q6_K`/`BF16`/`F16`), and BPE/SentencePiece tokenizers listed in the [GGUF compatibility matrix](../gguf-compatibility.md). The weights are transcoded into RAM at start-up, which takes from seconds to minutes depending on the size of the model. Models are not part of this repository; take them from their publishers and read their licenses.
 
-Determinism: with `--temp 0.0` the text is the same for every kernel and every run on the same operating system.
+Determinism: with `--temp 0.0` the text is the same for every CPU kernel and for `--device cuda --exact` on the same operating system.

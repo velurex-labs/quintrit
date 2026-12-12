@@ -407,13 +407,13 @@ public:
     }
 
     /// Loads a GGUF model onto an NVIDIA GPU (needs a library built with GPU support, else Error with QUINTRIT_ERR_UNSUPPORTED).
-    /// `context` bounds the context window of its sessions (0 = default).
-    static Model open_gpu(const std::string& path, std::uint32_t device = 0, std::uint32_t context = 0, bool verbose = false) {
+    /// `context` bounds the context window of its sessions (0 = default). Set `exact = true` for bit-identical CPU parity.
+    static Model open_gpu(const std::string& path, std::uint32_t device = 0, std::uint32_t context = 0, bool verbose = false, bool exact = false) {
         quintrit_gpu_options_t o;
         o.struct_size = sizeof(o);
         o.device_index = device;
         o.context_length = context;
-        o.flags = verbose ? QUINTRIT_MODEL_OPEN_VERBOSE : 0;
+        o.flags = (verbose ? QUINTRIT_MODEL_OPEN_VERBOSE : 0) | (exact ? QUINTRIT_GPU_EXACT : 0);
         quintrit_model_t* h = nullptr;
         detail::check(quintrit_model_open_gpu(path.c_str(), &o, &h));
         return Model(Adopt{}, h);

@@ -53,7 +53,7 @@ GGUF file ──► quintrit-format ──► tiles in RAM ──► quintrit-co
 4. **Run.** For every token, the activations of a layer are quantized to `int8` and tabulated once; the kernels then
    stream the weight tiles from memory and produce the exact integer products (see [`kernels.md`](kernels.md)). The
    tokens of a prompt can instead go through the layers in chunks, with kernels that read and decode every weight once
-   for the whole chunk (on AVX-512 VNNI, NEON with the dot product and NVIDIA GPUs); the results are the same bits.
+   for the whole chunk (on AVX-512 VNNI, NEON with the dot product and NVIDIA GPUs); on the CPU and in GPU `--exact` mode the results are the same bits, while default GPU `Fast` mode accelerates long-context attention and `Q2_0` prefill while preserving output quality.
 
 ### Why weights are transcoded in memory (and the path to direct memory-mapping)
 
@@ -84,7 +84,7 @@ With `--device cuda` (or `load_from_gguf_on_gpu`, `quintrit_model_open_gpu`, `Mo
 read and the ternary tensors are decoded as on the CPU, but they are transcoded into the planar layout the GPU kernels read
 (`quintrit_format::transcode_to_planar`) and uploaded; the stacked query, key and value matrices and the interleaved gate and up
 matrices are built on the host. The KV cache, the buffers of a token and a CUDA graph of the whole token live in a session on
-the device. The tokenizer, the sampler, the stop handling and the prefix reuse are the CPU runtime's.
+the device, running in `Fast` mode by default or bit-identical `Exact` mode with `--exact`. The tokenizer, the sampler, the stop handling and the prefix reuse are the CPU runtime's.
 
 ## The tile layout
 

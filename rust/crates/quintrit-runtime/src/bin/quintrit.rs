@@ -41,7 +41,8 @@ OPTIONS:
     --device <DEVICE>       Where the model runs (default: cpu):
                             - cpu:       the CPU kernels above
                             - cuda[:N]:  NVIDIA GPU N (default 0; compute capability 8.0 or newer; build with
-                                         `--features cuda`). Results are bit-identical to the CPU path.
+                                         `--features cuda`). Defaults to fast mode; pass `--exact` for bit-identical CPU parity.
+    --exact                 On the GPU, use bit-identical reference kernels matching the CPU path instead of fast mode
     --context <N>           Context window in tokens on the GPU (default 4096, at most 7936)
     --bench                 Run benchmark pass (greedy; measures TTFT and tokens/sec, on the CPU also the
                             weight traffic of dense models)
@@ -90,6 +91,7 @@ fn main() {
     let mut top_p: f32 = 0.9;
     let mut target_kernel = TernaryKernelType::QuintritLut;
     let mut gpu_device: Option<usize> = None;
+    let mut gpu_exact = false;
     let mut gpu_context: Option<usize> = None;
     let mut num_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -198,6 +200,9 @@ fn main() {
                 if i < args.len() {
                     gpu_context = args[i].parse().ok();
                 }
+            }
+            "--exact" => {
+                gpu_exact = true;
             }
             "--bench" => {
                 run_bench = true;
@@ -322,17 +327,24 @@ fn main() {
     let loaded = match gpu_device {
         None => InferenceEngine::load_from_gguf(&model_path, num_threads, Some(target_kernel)),
         #[cfg(feature = "cuda")]
-        Some(ordinal) => InferenceEngine::load_from_gguf_on_gpu(&model_path, ordinal, gpu_context),
+        Some(ordinal) => {
+            let mode = if gpu_exact { quintrit_runtime::GpuMode::Exact } else { quintrit_runtime::GpuMode::Fast };
+            InferenceEngine::load_from_gguf_on_gpu_with_mode(&model_path, ordinal, gpu_context, mode)
+        }
         #[cfg(not(feature = "cuda"))]
         Some(_) => {
-            let _ = gpu_context;
+            let _ = (gpu_context, gpu_exact);
             Err("this build of `quintrit` has no GPU support; rebuild with `--features cuda`".to_string())
         }
     };
     let mut engine = match loaded {
         Ok(eng) => {
             if let Some(name) = eng.gpu_device_name() {
-                println!("  Device:          {} (CUDA)", name);
+                let mode_str = match eng.gpu_mode() {
+                    Some(quintrit_runtime::GpuMode::Exact) => "exact",
+                    _ => "fast",
+                };
+                println!("  Device:          {} (CUDA, {})", name, mode_str);
             }
             eng
         }
@@ -426,11 +438,16 @@ fn main() {
                 })
                 .collect();
             let gpu_name = engine.gpu_device_name();
+            let gpu_mode_val = engine.gpu_mode().map(|m| match m {
+                quintrit_runtime::GpuMode::Fast => "fast",
+                quintrit_runtime::GpuMode::Exact => "exact",
+            });
             let json = serde_json::json!({
                 "model_file": model_path.file_name().map(|n| n.to_string_lossy().to_string()),
                 "model_bytes": std::fs::metadata(&model_path).map(|m| m.len()).ok(),
                 "architecture": format!("{:?}", engine.model.config.architecture),
                 "device": gpu_name.clone().unwrap_or_else(|| "cpu".to_string()),
+                "gpu_mode": gpu_mode_val,
                 "kernel": if gpu_name.is_some() { "gpu".to_string() } else { format!("{:?}", report.kernel_type) },
                 "threads": if gpu_name.is_some() { serde_json::Value::Null } else { serde_json::json!(num_threads) },
                 "context": engine.kv_cache.max_seq_len(),

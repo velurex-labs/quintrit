@@ -28,6 +28,10 @@
 pub mod device;
 pub mod driver;
 pub mod error;
+pub mod fast_attn;
+pub mod fast_hybrid;
+pub mod fast_prefill_q2;
+pub mod fast_q2;
 pub mod gemv;
 pub mod hybrid;
 pub mod kernels;
@@ -48,6 +52,10 @@ pub use device::{
     ARENA_ALIGN, MIN_COMPUTE_CAPABILITY, MIN_SHARED_MEMORY_OPTIN,
 };
 pub use error::{Error, Result};
+pub use fast_attn::{FastAttentionKernels, FastAttentionWorkspace, FAST_ATTN_SPLITS};
+pub use fast_hybrid::FastHybridKernels;
+pub use fast_prefill_q2::FastPrefillQ2;
+pub use fast_q2::FastBlockScaledKernels;
 pub use gemv::{Activation, Gemv, RopeLayout};
 pub use nemotron::{BlockScaledExperts, MambaLayout, NemotronKernels, Q8Matrix};
 pub use hybrid::{DeltaNetLayout, HybridKernels, ValueHeadPermutation, MAX_HADAMARD_BLOCK};

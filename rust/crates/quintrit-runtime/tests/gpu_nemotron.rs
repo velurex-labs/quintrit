@@ -276,6 +276,29 @@ fn mamba_gate_and_group_norm_match_the_cpu() {
 }
 
 #[test]
+fn fast_router_selects_top_scores_and_normalizes_weights() {
+    let Some(g) = gpu() else { return };
+    for &ne in &[1usize, 17, 128, 256] {
+        let used = ne.min(6);
+        for tied in [false, true] {
+            let logits: Vec<f32> = (0..ne).map(|i| if tied { 0.25 } else { (i as f32 - ne as f32 / 2.0) * 0.01 }).collect();
+            let bias = vec![0.0f32; ne];
+            let (lb, bb) = (g.device.upload(&logits).unwrap(), g.device.upload(&bias).unwrap());
+            let (chosen, weights) = (g.device.alloc_zeroed::<i32>(used).unwrap(), g.device.alloc_zeroed::<f32>(used).unwrap());
+            g.nem.route_fast(&g.stream, &lb, &bb, &chosen, &weights, ne, used, true, 2.5).unwrap();
+            g.stream.synchronize().unwrap();
+            let expected: Vec<i32> = (0..used).map(|i| if tied { i as i32 } else { (ne - i - 1) as i32 }).collect();
+            assert_eq!(chosen.to_vec().unwrap(), expected, "ne={ne}, tied={tied}");
+            let probs: Vec<f32> = expected.iter().map(|&i| sigmoid_f32(logits[i as usize])).collect();
+            let sum: f32 = probs.iter().sum();
+            for (actual, p) in weights.to_vec().unwrap().iter().zip(probs) {
+                assert!((actual - p / sum * 2.5).abs() < 1e-5, "ne={ne}, tied={tied}");
+            }
+        }
+    }
+}
+
+#[test]
 fn router_matches_the_cpu_including_ties() {
     let Some(g) = gpu() else { return };
     let mut rng = Rng(31);

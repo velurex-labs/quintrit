@@ -103,13 +103,14 @@ and for extreme activations including `-128`.
   the nearest of the measured profiles (one for a GPU with 24 multiprocessors and 24 MiB of L2, one for 46 multiprocessors and
   4 MiB). A row count that a configuration cannot tile falls back to a smaller one that is correct on every device. All
   configurations return the same integers.
-- **Layer kernels.** Norm with quantization, residual add, attention, the final norm and the F16 output head reproduce the
-  CPU runtime's arithmetic, so the whole forward pass is bit-identical to the CPU path. The attention follows the CPU
-  runtime's flash attention, including the split of the padded key-value axis into four chunks beyond 256 positions.
-  The four chunks of a split axis run in blocks of their own (one block per query head and chunk), so a long context
-  keeps several multiprocessors busy; within a block four lanes compute the score of one position and the chain of the
-  half-precision accumulator, which is sequential per element by definition, runs two elements per thread. The last block
-  that finishes for a head combines the chunk results in the CPU's order.
+- **Layer kernels & GPU modes.** By default (`Fast` mode), attention uses 16-way split-KV Flash-Decoding in F32 with
+  hardware `__expf` (`fast_attn`), RMSNorm uses `f32` accumulation with `rsqrtf` (`fast_q2`), and batched `Q2_0`
+  prompt prefill uses INT8 Tensor Cores (`mma.sync.aligned.m16n8k32` on signed trits in `fast_prefill_q2`) with fused
+  RMSNorm + `Q8_0` quantization. In opt-in `Exact` mode (`--exact` / `GpuMode::Exact` / `QUINTRIT_GPU_EXACT` /
+  `exact=True`), norm with quantization, residual add, attention, final norm, and the output head reproduce the CPU
+  runtime's arithmetic, so the whole forward pass is bit-identical to the CPU path. Exact attention splits the padded
+  key-value axis into four chunks beyond 256 positions (one block per query head and chunk), running the sequential
+  accumulator chain per chunk and combining results in CPU order.
 - **Layout.** The weights are converted into this layout while a model is loaded; the layout is a run-time representation
   and not a file format.
 

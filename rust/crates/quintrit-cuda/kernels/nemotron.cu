@@ -373,6 +373,50 @@ extern "C" __global__ void moe_route(const float* __restrict__ logits, const flo
     moe_route_body(logits, bias, chosen, weights, ne, n_used, norm_weights, weights_scale, probs, sel, order);
 }
 
+// Fast-mode parallel top-k, with deterministic index order for ties.
+extern "C" __global__ void moe_route_fast(const float* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ chosen,
+                                          float* __restrict__ weights, int ne, int n_used, int norm_weights, float weights_scale) {
+    __shared__ float scores[256], probs[256];
+    __shared__ int indices[256];
+    const int tid = threadIdx.x;
+    const float p = tid < ne ? 1.0f / (1.0f + __expf(-logits[tid])) : 0.0f;
+    probs[tid] = p;
+    float score = tid < ne ? p + bias[tid] : -__int_as_float(0x7f800000);
+    for (int k = 0; k < n_used; ++k) {
+        scores[tid] = score;
+        indices[tid] = tid;
+        __syncthreads();
+        for (int stride = 128; stride; stride >>= 1) {
+            if (tid < stride) {
+                const float a = scores[tid], b = scores[tid + stride];
+                const int ia = indices[tid], ib = indices[tid + stride];
+                if (b > a || (b == a && ib < ia)) {
+                    scores[tid] = b;
+                    indices[tid] = ib;
+                }
+            }
+            __syncthreads();
+        }
+        const int selected = indices[0];
+        if (tid == 0) {
+            chosen[k] = selected;
+            weights[k] = probs[selected];
+        }
+        if (tid == selected) score = -__int_as_float(0x7f800000);
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sum = 0.f;
+        for (int k = 0; k < n_used; ++k) sum += weights[k];
+        if (norm_weights) sum = fmaxf(sum, 6.103515625e-5f);
+        for (int k = 0; k < n_used; ++k) {
+            float w = norm_weights ? weights[k] / sum : weights[k];
+            if (weights_scale != 0.f && weights_scale != 1.f) w *= weights_scale;
+            weights[k] = w;
+        }
+    }
+}
+
 // Block-scaled projection of the selected experts, one grid row per slot: the expert of slot y is chosen[y]; its matrix starts chosen[y] * (rows * row_words) words /
 // chosen[y] * (rows * cols / 64) scales after the start of the stacked experts. The input of slot y starts at qs + y * qs_stride (codes) and ad + y * ad_stride
 // (scales), the output at out + y * out_stride. Otherwise exactly gemv_q2 (q2.cu).

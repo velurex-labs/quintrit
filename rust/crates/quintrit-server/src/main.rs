@@ -32,7 +32,8 @@ OPTIONS:
     --device <DEVICE>         Where the model runs (default: cpu):
                               - cpu:       the CPU kernels above
                               - cuda[:N]:  NVIDIA GPU N (default 0; compute capability 8.0 or newer; build with
-                                           `--features cuda`). Results are bit-identical to the CPU path.
+                                           `--features cuda`). Defaults to fast mode; pass `--exact` for bit-identical CPU parity.
+    --exact                   On the GPU, use bit-identical reference kernels matching the CPU path instead of fast mode
     --context <N>             Context window in tokens on the GPU (default 4096, at most 7936)
     -h, --help                Print this help information
 "#;
@@ -53,6 +54,7 @@ struct Options {
     threads: usize,
     kernel: TernaryKernelType,
     gpu: Option<usize>,
+    exact: bool,
     context: Option<usize>,
 }
 
@@ -72,6 +74,7 @@ fn parse(args: impl IntoIterator<Item = String>, environment_key: Option<String>
         threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
         kernel: TernaryKernelType::QuintritLut,
         gpu: None,
+        exact: false,
         context: None,
     };
     let mut args = args.into_iter();
@@ -98,6 +101,7 @@ fn parse(args: impl IntoIterator<Item = String>, environment_key: Option<String>
             "--default-max-tokens" => options.default_max_tokens = positive(&option, &value()?)?,
             "--threads" => options.threads = positive(&option, &value()?)?,
             "--context" => options.context = Some(positive(&option, &value()?)?),
+            "--exact" => options.exact = true,
             "--kernel" => {
                 options.kernel = match value()?.to_ascii_lowercase().as_str() {
                     "quintrit" | "velurex" => TernaryKernelType::QuintritLut,
@@ -169,20 +173,24 @@ fn load(
     threads: usize,
     kernel: TernaryKernelType,
     gpu: Option<usize>,
+    exact: bool,
     context: Option<usize>,
 ) -> Result<InferenceEngine, String> {
     let engine = match gpu {
         None => InferenceEngine::load_from_gguf(file, threads, Some(kernel)),
         #[cfg(feature = "cuda")]
-        Some(ordinal) => InferenceEngine::load_from_gguf_on_gpu(file, ordinal, context),
+        Some(ordinal) => {
+            let mode = if exact { quintrit_runtime::GpuMode::Exact } else { quintrit_runtime::GpuMode::Fast };
+            InferenceEngine::load_from_gguf_on_gpu_with_mode(file, ordinal, context, mode)
+        }
         #[cfg(not(feature = "cuda"))]
         Some(_) => {
-            let _ = context;
+            let _ = (context, exact);
             Err("this build of `quintrit-server` has no GPU support; rebuild with `--features cuda`".to_string())
         }
     }?;
     match engine.gpu_device_name() {
-        Some(name) => println!("  Device:          {name} (CUDA)"),
+        Some(name) => println!("  Device:          {name} (CUDA, {})", if exact { "exact" } else { "fast" }),
         None => println!("  Device:          CPU, {threads} threads, kernel {kernel:?}"),
     }
     println!("  Context window:  {} tokens", engine.context_length());
@@ -246,9 +254,9 @@ fn run(options: Options) -> Result<(), String> {
         max_queue: options.max_queue,
         default_max_tokens: options.default_max_tokens,
     };
-    let Options { threads, kernel, gpu, context, .. } = options;
+    let Options { threads, kernel, gpu, exact, context, .. } = options;
     let server = Server::start(config, move || {
-        load(&file, threads, kernel, gpu, context).map_err(|e| format!("failed to load the model: {e}"))
+        load(&file, threads, kernel, gpu, exact, context).map_err(|e| format!("failed to load the model: {e}"))
     })?;
 
     println!("  API key:         {}", if options.api_key.is_some() { "required" } else { "not required" });
@@ -314,7 +322,7 @@ mod tests {
         assert_eq!((o.host.as_str(), o.port), ("127.0.0.1", 8080));
         assert_eq!((o.max_queue, o.default_max_tokens), (32, 512));
         assert!(o.api_key.is_none() && o.cors_origins.is_empty() && o.model_id.is_none());
-        assert!(o.gpu.is_none() && o.context.is_none() && o.threads >= 1);
+        assert!(o.gpu.is_none() && !o.exact && o.context.is_none() && o.threads >= 1);
         assert_eq!(o.kernel, TernaryKernelType::QuintritLut);
     }
 
@@ -324,7 +332,7 @@ mod tests {
             &[
                 "--model", "m", "--host", "0.0.0.0", "--port", "0", "--api-key", "k", "--cors-origin", "a",
                 "--cors-origin", "b", "--model-id", "id", "--max-queue", "0", "--default-max-tokens", "7",
-                "--threads", "3", "--kernel", "avx512", "--device", "cuda:2", "--context", "100",
+                "--threads", "3", "--kernel", "avx512", "--device", "cuda:2", "--exact", "--context", "100",
             ],
             Some("from-environment"),
         )
@@ -333,7 +341,7 @@ mod tests {
         assert_eq!((o.host.as_str(), o.port, o.api_key.as_deref()), ("0.0.0.0", 0, Some("k")));
         assert_eq!(o.cors_origins, ["a", "b"]);
         assert_eq!((o.model_id.as_deref(), o.max_queue, o.default_max_tokens), (Some("id"), 0, 7));
-        assert_eq!((o.threads, o.kernel, o.gpu, o.context), (3, TernaryKernelType::QuintritLutAVX512, Some(2), Some(100)));
+        assert_eq!((o.threads, o.kernel, o.gpu, o.exact, o.context), (3, TernaryKernelType::QuintritLutAVX512, Some(2), true, Some(100)));
         assert_eq!(options(&["--model", "m", "--device", "cuda"], None).unwrap().unwrap().gpu, Some(0));
     }
 

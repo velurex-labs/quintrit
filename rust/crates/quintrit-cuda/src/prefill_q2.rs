@@ -48,6 +48,7 @@ pub struct PrefillQ2 {
     gemm_experts: Function,
     quant: Function,
     rms_norm_heads: Function,
+    rms_norm_heads_fast: Function,
     rope_kv: Function,
     swiglu: Function,
 }
@@ -70,6 +71,7 @@ impl PrefillQ2 {
             gemm_experts: load("gemm_q2_experts", EXPERT_SHAPE)?,
             quant: module.function("q8_quant_pairs")?,
             rms_norm_heads: module.function("rms_norm_heads_batch")?,
+            rms_norm_heads_fast: module.function("rms_norm_heads_fast_batch")?,
             rope_kv: module.function("rope_kv_f32_batch")?,
             swiglu: module.function("swiglu_f32_batch")?,
         })
@@ -219,6 +221,26 @@ impl PrefillQ2 {
         a.buf(x).buf(w).buf(x).push(cols as i32).push(eps).push(x_off as i32).push(cols as i32).push(token_stride as i32);
         // SAFETY: the arguments match `rms_norm_heads_batch` and the ranges were checked above.
         unsafe { self.rms_norm_heads.launch(stream, (heads as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Fast-mode RMSNorm of the heads in a batch, in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_heads_fast(
+        &self, stream: &Stream, tokens: usize, x: &DeviceBuffer<f32>, x_off: usize, token_stride: usize, w: &DeviceBuffer<f32>, heads: usize,
+        cols: usize, eps: f32,
+    ) -> Result<()> {
+        if tokens == 0 || heads == 0 || cols == 0 {
+            return Ok(());
+        }
+        if token_stride < heads * cols {
+            return Err(Error::InvalidArgument("norm rows overlap".into()));
+        }
+        check_len(x, x_off + (tokens - 1) * token_stride + heads * cols, "norm values")?;
+        check_len(w, cols, "norm weights")?;
+        let mut a = Args::new();
+        a.buf(x).buf(w).buf(x).push(cols as i32).push(eps).push(x_off as i32).push(cols as i32).push(token_stride as i32);
+        // SAFETY: the arguments match `rms_norm_heads_fast_batch` and the ranges were checked above.
+        unsafe { self.rms_norm_heads_fast.launch(stream, (heads as u32, tokens as u32, 1), (128, 1, 1), 0, &a) }
     }
 
     /// Rotary embedding and KV append of `tokens` tokens at the positions `pos_dev[0..tokens]` (see [`crate::BlockScaledKernels::rope_kv`]).

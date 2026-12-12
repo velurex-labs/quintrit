@@ -37,12 +37,14 @@ Generated tokens per second for the standard prompt (`What is ternary computing?
 
 ## Decode speed on GPUs
 
+The GPU results on this page, including the long-prompt figures, were measured in the default `Fast` mode.
+
 Generated tokens per second for the same prompt (greedy sampling and the copy of the logits to the host included, the prompt pass not included), 256 greedy tokens, context of 4096 tokens. The RTX 4060 Ti is a rented card in a container on a shared host; the RTX 3070 is in the desktop machine that also holds the i7-7700.
 
 | GPU | Tokens/s (median) | Spread | Runs | Device memory at peak |
 |---|---|---|---|---|
-| NVIDIA GeForce RTX 3070 (8 GiB) | 117.53 | 117.19 to 117.87 | 5 | 3.63 GiB |
-| NVIDIA GeForce RTX 4060 Ti (16 GiB) | 87.85 | 87.84 to 87.88 | 5 | 3.60 GiB |
+| NVIDIA GeForce RTX 3070 (8 GiB) | 128.57 | 128.36 to 128.79 | 5 | 3.45 GiB |
+| NVIDIA GeForce RTX 4060 Ti (16 GiB) | 92.80 | 92.78 to 92.83 | 5 | 3.41 GiB |
 
 ## Long prompt
 
@@ -54,8 +56,8 @@ The long prompt has 529 tokens. The runtime takes a prompt through the layers in
 | Neoverse-N2 | 8 | 12.17 | 10.94 | 8.94 s |
 | i7-7700 | 8 | 8.99 | 8.67 | 44.8 s |
 | Raspberry Pi 5 | 4 | 3.56 | 3.23 | 28.5 s |
-| RTX 3070 | GPU | 117.53 | 110.75 | 252 ms |
-| RTX 4060 Ti | GPU | 87.85 | 83.76 | 245 ms |
+| RTX 3070 | GPU | 128.57 | 124.88 | 194 ms |
+| RTX 4060 Ti | GPU | 92.80 | 89.86 | 193 ms |
 
 ## Measurement conditions
 
@@ -70,7 +72,7 @@ The long prompt has 529 tokens. The runtime takes a prompt through the layers in
 | Intel Core i7-7700 (4 cores, 8 threads) | Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz | Linux 6.12.115+deb13.1-amd64 | 2.41 | rustc 1.99.1 | `-C target-cpu=x86-64-v3` |
 | Raspberry Pi 5 (4 Cortex-A76 cores) | Cortex-A76 | Linux 6.18.50+rpt-rpi-2712 | 2.41 | rustc 1.99.1 | `-C target-cpu=cortex-a76` |
 
-All results of this page come from binaries built from the same sources. The CPU binaries were built with the `RUSTFLAGS` of the table above; in an earlier comparison a build without them reached 90 % to 104 % of the decode speed on the machines where both were measured.
+The CPU results were measured with an earlier version; both GPU results were measured with the same later version in `Fast` mode. The RTX 4060 Ti was measured on a Ryzen 7 3700X host (Linux 5.15.0-204, glibc 2.39, CUDA 13.4, driver 595.99.02); the RTX 3070 used CUDA 13.4 and driver 620.70.06. The CPU binaries were built with the `RUSTFLAGS` of the table above; in an earlier comparison a build without them reached 90 % to 104 % of the decode speed on the machines where both were measured.
 
 The prompts are in [`prompts/`](./prompts/standard.txt) next to this page.
 

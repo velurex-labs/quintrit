@@ -456,6 +456,34 @@ fn batched_block_scaled_projection_matches_the_cpu() {
     }
 }
 
+#[test]
+fn fast_batched_head_norm_matches_exact_within_tolerance() {
+    let Some(g) = gpu() else { return };
+    let batched = PrefillQ2::new(&g.device).unwrap();
+    let mut rng = Rng(419);
+    let (tokens, heads, cols, offset) = (7usize, 8usize, 128usize, 128usize);
+    let stride = offset + heads * cols + cols;
+    let values = activations_f32(tokens * stride, &mut rng);
+    let weights: Vec<f32> = (0..cols).map(|_| 1.0 + rng.unit() * 0.5).collect();
+    let wb = g.device.upload(&weights).unwrap();
+    let exact = g.device.upload(&values).unwrap();
+    let fast = g.device.upload(&values).unwrap();
+    batched.rms_norm_heads(&g.stream, tokens, &exact, offset, stride, &wb, heads, cols, 1e-6).unwrap();
+    batched.rms_norm_heads_fast(&g.stream, tokens, &fast, offset, stride, &wb, heads, cols, 1e-6).unwrap();
+    g.stream.synchronize().unwrap();
+    let (exact, fast) = (exact.to_vec().unwrap(), fast.to_vec().unwrap());
+    for t in 0..tokens {
+        for i in 0..stride {
+            let at = t * stride + i;
+            if (offset..offset + heads * cols).contains(&i) {
+                assert!((exact[at] - fast[at]).abs() <= 2e-5 * exact[at].abs().max(1.0), "token {t}, index {i}");
+            } else {
+                assert_eq!(fast[at].to_bits(), values[at].to_bits(), "untouched value at {at}");
+            }
+        }
+    }
+}
+
 /// The batched layer kernels (head norms, rotary embedding with the cache append, SwiGLU) against the single-token kernels, which the tests above check
 /// against the CPU.
 #[test]
@@ -832,7 +860,7 @@ fn gpu_new_dense_features_match_cpu_bit_for_bit() {
 
     let verify_cpu_vs_gpu = |path: &std::path::Path, label: &str| {
         let mut cpu = InferenceEngine::load_from_gguf(path, 2, None).unwrap();
-        let mut gpu_eng = InferenceEngine::load_from_gguf_on_gpu(path, 0, Some(64)).unwrap();
+        let mut gpu_eng = InferenceEngine::load_from_gguf_on_gpu_with_mode(path, 0, Some(64), quintrit_runtime::GpuMode::Exact).unwrap();
 
         let mut want = vec![0.0f32; vocab];
         for (p, &t) in prompt.iter().enumerate() {
@@ -937,4 +965,39 @@ fn gpu_new_dense_features_match_cpu_bit_for_bit() {
     );
     verify_cpu_vs_gpu(&p2, "Q2_0_BitNet_SubLN_Relu2_Bias_Q8_BF16");
     let _ = std::fs::remove_file(&p2);
+
+    // Case 3: Q2_0 + Qwen3 + QK-Norm + tied F16 token_embd.weight (F16 embeddings and F16 output head)
+    let p3 = write_gguf(
+        "gpu_q2_qwen3_f16emb",
+        &[
+            ("general.architecture", SynMeta::Str("qwen3")),
+            ("qwen3.vocab_size", SynMeta::U32(vocab as u32)),
+            ("qwen3.embedding_length", SynMeta::U32(hidden as u32)),
+            ("qwen3.feed_forward_length", SynMeta::U32(inter as u32)),
+            ("qwen3.block_count", SynMeta::U32(1)),
+            ("qwen3.attention.head_count", SynMeta::U32(heads as u32)),
+            ("qwen3.attention.head_count_kv", SynMeta::U32(kv_heads as u32)),
+            ("qwen3.context_length", SynMeta::U32(64)),
+            ("qwen3.rope.freq_base", SynMeta::F32(1000000.0)),
+            ("tokenizer.ggml.model", SynMeta::Str("gpt2")),
+            ("tokenizer.ggml.tokens", SynMeta::StrArr(&toks)),
+        ],
+        &[
+            SynTensor { name: "token_embd.weight".into(), shape: vec![hidden as u64, vocab as u64], ty: GGML_TYPE_F16, data: make_f16(vocab * hidden, 0.2) },
+            SynTensor { name: "output_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.attn_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.ffn_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+            SynTensor { name: "blk.0.attn_q_norm.weight".into(), shape: vec![head_dim as u64], ty: GGML_TYPE_F32, data: make_f32(head_dim, 0.9) },
+            SynTensor { name: "blk.0.attn_k_norm.weight".into(), shape: vec![head_dim as u64], ty: GGML_TYPE_F32, data: make_f32(head_dim, 1.1) },
+            SynTensor { name: "blk.0.attn_q.weight".into(), shape: vec![hidden as u64, q_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(q_dim, hidden) },
+            SynTensor { name: "blk.0.attn_k.weight".into(), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(kv_dim, hidden) },
+            SynTensor { name: "blk.0.attn_v.weight".into(), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(kv_dim, hidden) },
+            SynTensor { name: "blk.0.attn_output.weight".into(), shape: vec![q_dim as u64, hidden as u64], ty: GGML_TYPE_Q2_0, data: make_q2(hidden, q_dim) },
+            SynTensor { name: "blk.0.ffn_gate.weight".into(), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_Q2_0, data: make_q2(inter, hidden) },
+            SynTensor { name: "blk.0.ffn_up.weight".into(), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_Q2_0, data: make_q2(inter, hidden) },
+            SynTensor { name: "blk.0.ffn_down.weight".into(), shape: vec![inter as u64, hidden as u64], ty: GGML_TYPE_Q2_0, data: make_q2(hidden, inter) },
+        ],
+    );
+    verify_cpu_vs_gpu(&p3, "Q2_0_Qwen3_TiedF16");
+    let _ = std::fs::remove_file(&p3);
 }

@@ -4,7 +4,8 @@
 //! its own. The head is not computed. The states and the KV cache are those of the decode path, which continues from them.
 
 use super::*;
-use quintrit_cuda::{activation_pair_words, AttentionBatchWorkspace, PinnedBuffer, PrefillHybrid, PrefillQ2};
+use quintrit_cuda::pack::act_stride;
+use quintrit_cuda::{activation_pair_words, AttentionBatchWorkspace, FastPrefillQ2, PinnedBuffer, PrefillHybrid, PrefillQ2};
 
 /// The buffers of a piece of a chunk (allocated on the first use of the batched pass).
 pub(in crate::gpu) struct HybridBatchBuffers {
@@ -14,7 +15,9 @@ pub(in crate::gpu) struct HybridBatchBuffers {
     xn: DeviceBuffer<f32>,
     mix: DeviceBuffer<f32>,
     t: DeviceBuffer<f32>,
-    acts: DeviceBuffer<u32>,
+    acts: Option<DeviceBuffer<u32>>,
+    fast_qs: Option<DeviceBuffer<i8>>,
+    fast_ad: Option<DeviceBuffer<f32>>,
     pa: DeviceBuffer<f32>,
     z: DeviceBuffer<f32>,
     beta_raw: DeviceBuffer<f32>,
@@ -30,13 +33,13 @@ pub(in crate::gpu) struct HybridBatchBuffers {
     q: DeviceBuffer<f32>,
     attn: DeviceBuffer<f32>,
     pos: DeviceBuffer<i32>,
-    ws: AttentionBatchWorkspace,
+    ws: Option<AttentionBatchWorkspace>,
     emb_pin: PinnedBuffer<f32>,
     pos_pin: PinnedBuffer<i32>,
 }
 
 impl HybridBatchBuffers {
-    fn new(device: &Device, config: &ModelConfig, w: &HybridWeights, n: usize) -> quintrit_cuda::Result<HybridBatchBuffers> {
+    fn new(device: &Device, config: &ModelConfig, w: &HybridWeights, exact: bool, n: usize) -> quintrit_cuda::Result<HybridBatchBuffers> {
         let (hidden, inter, hd) = (config.hidden_size, config.intermediate_size, config.head_dim);
         let (nq, nkv) = (config.num_attention_heads, config.num_key_value_heads);
         let (nv, ch, value_dim) = w
@@ -51,7 +54,9 @@ impl HybridBatchBuffers {
             xn: alloc(hidden)?,
             mix: alloc(hidden)?,
             t: alloc(widest)?,
-            acts: device.alloc_zeroed(activation_pair_words(n, widest))?,
+            acts: if exact { Some(device.alloc_zeroed(activation_pair_words(n, widest))?) } else { None },
+            fast_qs: if !exact { Some(device.alloc_zeroed(n * act_stride(widest))?) } else { None },
+            fast_ad: if !exact { Some(device.alloc_zeroed(n * (widest / 32))?) } else { None },
             pa: alloc(ch.max(2 * nq * hd))?,
             z: alloc(value_dim)?,
             beta_raw: alloc(nv)?,
@@ -67,7 +72,7 @@ impl HybridBatchBuffers {
             q: alloc(nq * hd)?,
             attn: alloc(nq * hd)?,
             pos: device.alloc_zeroed(n)?,
-            ws: AttentionBatchWorkspace::new(device, n, nq, hd)?,
+            ws: if exact { Some(AttentionBatchWorkspace::new(device, n, nq, hd)?) } else { None },
             emb_pin: device.alloc_pinned(n * hidden)?,
             pos_pin: device.alloc_pinned(n)?,
         })
@@ -83,7 +88,8 @@ impl GpuSession {
         let hidden = c.hidden_size;
         self.check_chunk(embeddings.len(), pos0)?;
         if self.batch_hy.is_none() {
-            self.batch_hy = self.allocate_piece(|device, tokens| HybridBatchBuffers::new(device, c, w, tokens))?;
+            let exact = model.is_exact();
+            self.batch_hy = self.allocate_piece(&super::super::prefill::PIECE_SIZES, |device, tokens| HybridBatchBuffers::new(device, c, w, exact, tokens))?;
         }
         let Some(piece) = self.batch_hy.as_ref().map(|b| b.tokens) else {
             for (t, row) in embeddings.chunks_exact(hidden).enumerate() {
@@ -124,10 +130,24 @@ impl GpuSession {
         let ph: &PrefillHybrid = &self.model.prefill_hybrid;
         let st = &self.stream;
         let shared = prev.filter(|q| same_input(q, p));
+        if let (Some(fh), Some(fpq), Some(h), GWeights::Ternary(m)) = (&self.model.fast_hybrid, &self.model.fast_prefill_q2, &p.had, &p.w) {
+            if FastPrefillQ2::supports_rows(m.rows()) && h.block >= 32 {
+                let fqs = b.fast_qs.as_ref().expect("fast_qs allocated");
+                let fad = b.fast_ad.as_ref().expect("fast_ad allocated");
+                if !shared.is_some_and(|q| matches!(q.w, GWeights::Ternary(_))) {
+                    fh.hadamard_q8_quant(st, tokens, x, fqs, fad, p.cols, act_stride(p.cols), h.block, h.signs.as_deref(), h.perm)?;
+                }
+                return fpq.gemm_into(st, m, tokens, fqs, fad, out, out_off, out_stride);
+            }
+        }
         let src = match &p.had {
             Some(h) => {
                 if shared.is_none() {
-                    ph.hadamard(st, tokens, x, &b.t, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    if let (Some(fh), true) = (&self.model.fast_hybrid, h.block >= 32) {
+                        fh.hadamard(st, tokens, x, &b.t, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    } else {
+                        ph.hadamard(st, tokens, x, &b.t, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    }
                 }
                 &b.t
             }
@@ -135,13 +155,30 @@ impl GpuSession {
         };
         match &p.w {
             GWeights::Ternary(m) => {
-                if !shared.is_some_and(|q| matches!(q.w, GWeights::Ternary(_))) {
-                    pq.quantize(st, src, &b.acts, tokens, p.cols)?;
+                if let Some(fpq) = &self.model.fast_prefill_q2 {
+                    if FastPrefillQ2::supports_rows(m.rows()) {
+                        let fqs = b.fast_qs.as_ref().expect("fast_qs allocated");
+                        let fad = b.fast_ad.as_ref().expect("fast_ad allocated");
+                        if !shared.is_some_and(|q| matches!(q.w, GWeights::Ternary(_))) {
+                            fpq.quantize(st, src, fqs, fad, tokens, p.cols)?;
+                        }
+                        return fpq.gemm_into(st, m, tokens, fqs, fad, out, out_off, out_stride);
+                    }
                 }
-                pq.gemm_into(st, m, tokens, &b.acts, out, out_off, out_stride)
+                let acts = b.acts.as_ref().expect("exact acts allocated");
+                if !shared.is_some_and(|q| matches!(q.w, GWeights::Ternary(_))) {
+                    pq.quantize(st, src, acts, tokens, p.cols)?;
+                }
+                pq.gemm_into(st, m, tokens, acts, out, out_off, out_stride)
             }
-            GWeights::F32(m) => ph.gemv_f32(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
-            GWeights::Bf16(m) => ph.gemv_bf16(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
+            GWeights::F32(m) => match &self.model.fast_hybrid {
+                Some(fh) => fh.gemv_f32(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
+                None => ph.gemv_f32(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
+            },
+            GWeights::Bf16(m) => match &self.model.fast_hybrid {
+                Some(fh) => fh.gemv_bf16(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
+                None => ph.gemv_bf16(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
+            },
         }
     }
 
@@ -170,7 +207,11 @@ impl GpuSession {
         let n = tokens * hidden;
 
         for layer in &w.layers {
-            k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &b.xn, 0, tokens, hidden, eps)?;
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &b.xn, 0, tokens, hidden, eps)?;
+            } else {
+                k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &b.xn, 0, tokens, hidden, eps)?;
+            }
             match &layer.mixer {
                 GMixer::DeltaNet(m) => {
                     let l = m.layout;
@@ -179,11 +220,19 @@ impl GpuSession {
                     self.q35_proj_batch(&m.z, Some(&m.qkv), tokens, &b.xn, &b.z, 0, value_dim)?;
                     self.q35_proj_batch(&m.beta, Some(&m.z), tokens, &b.xn, &b.beta_raw, 0, l.v_heads)?;
                     self.q35_proj_batch(&m.alpha, Some(&m.beta), tokens, &b.xn, &b.alpha_raw, 0, l.v_heads)?;
-                    ph.gates(st, tokens, &b.beta_raw, &b.alpha_raw, &m.dt_bias, &m.a, &b.beta, &b.gate, l.v_heads)?;
-                    ph.conv(st, tokens, l, &b.pa, &states.conv_states[m.rec_index], &m.conv_w, &b.conv_out, start)?;
-                    ph.l2_norm(st, tokens, l, &b.conv_out, eps)?;
-                    ph.recurrence(st, tokens, l, &states.ssm_states[m.rec_index], &b.conv_out, &b.beta, &b.gate, &b.recur, start)?;
-                    ph.gated_norm(st, tokens, l, &b.recur, &m.norm, &b.z, &b.gated, eps)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.gdn_gates(st, tokens, &b.beta_raw, &b.alpha_raw, &m.dt_bias, &m.a, &b.beta, &b.gate, l.v_heads)?;
+                        fh.gdn_conv_batch(st, tokens, l, &b.pa, &states.conv_states[m.rec_index], &m.conv_w, &b.conv_out, start)?;
+                        fh.gdn_l2_norm(st, tokens, l, &b.conv_out, eps)?;
+                        fh.gdn_recur_batch(st, tokens, l, &states.ssm_states[m.rec_index], &b.conv_out, &b.beta, &b.gate, &b.recur, start)?;
+                        fh.gdn_gated_norm(st, tokens, l, &b.recur, &m.norm, &b.z, &b.gated, eps)?;
+                    } else {
+                        ph.gates(st, tokens, &b.beta_raw, &b.alpha_raw, &m.dt_bias, &m.a, &b.beta, &b.gate, l.v_heads)?;
+                        ph.conv(st, tokens, l, &b.pa, &states.conv_states[m.rec_index], &m.conv_w, &b.conv_out, start)?;
+                        ph.l2_norm(st, tokens, l, &b.conv_out, eps)?;
+                        ph.recurrence(st, tokens, l, &states.ssm_states[m.rec_index], &b.conv_out, &b.beta, &b.gate, &b.recur, start)?;
+                        ph.gated_norm(st, tokens, l, &b.recur, &m.norm, &b.z, &b.gated, eps)?;
+                    }
                     self.q35_proj_batch(&m.out, None, tokens, &b.gated, &b.mix, 0, hidden)?;
                 }
                 GMixer::Attention(m) => {
@@ -191,19 +240,43 @@ impl GpuSession {
                     self.q35_proj_batch(&m.q, None, tokens, &b.xn, &b.pa, 0, 2 * q_dim)?;
                     self.q35_proj_batch(&m.k, Some(&m.q), tokens, &b.xn, &b.qkv, q_dim, qkv_rows)?;
                     self.q35_proj_batch(&m.v, Some(&m.k), tokens, &b.xn, &b.qkv, q_dim + kv_dim, qkv_rows)?;
-                    ph.norm_joint(st, tokens, &b.pa, &m.q_norm, &b.qkv, nq, hd, eps, 2 * q_dim, qkv_rows)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.norm_joint(st, tokens, &b.pa, &m.q_norm, &b.qkv, nq, hd, eps, 2 * q_dim, qkv_rows)?;
+                    } else {
+                        ph.norm_joint(st, tokens, &b.pa, &m.q_norm, &b.qkv, nq, hd, eps, 2 * q_dim, qkv_rows)?;
+                    }
                     pq.rms_norm_heads(st, tokens, &b.qkv, q_dim, qkv_rows, &m.k_norm, nkv, hd, eps)?;
                     pq.rope_kv(st, tokens, rope_layout, &b.qkv, &model.cos_sin, &b.pos, &b.q, &self.k_cache[cache], &self.v_cache[cache])?;
-                    model.prefill_layer.attention_f32(st, tokens, attn_layout, model.attn_scale, &self.k_cache[cache], &self.v_cache[cache], &b.q, &b.attn, &b.pos, &b.ws)?;
-                    ph.attention_gate(st, tokens, &b.attn, &b.pa, nq, hd)?;
+                    self.enqueue_attention_batch(tokens, attn_layout, true, &self.k_cache[cache], &self.v_cache[cache], &b.q, &b.attn, &b.pos, b.ws.as_ref())?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.attn_gate(st, tokens, &b.attn, &b.pa, nq, hd)?;
+                    } else {
+                        ph.attention_gate(st, tokens, &b.attn, &b.pa, nq, hd)?;
+                    }
                     self.q35_proj_batch(&m.o, None, tokens, &b.attn, &b.mix, 0, hidden)?;
                 }
             }
             k.add(st, &b.h, &b.mix, n)?;
-            k.rms_norm_rows(st, &b.h, 0, &layer.post_norm, &b.xn, 0, tokens, hidden, eps)?;
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, &b.h, 0, &layer.post_norm, &b.xn, 0, tokens, hidden, eps)?;
+            } else {
+                k.rms_norm_rows(st, &b.h, 0, &layer.post_norm, &b.xn, 0, tokens, hidden, eps)?;
+            }
             self.q35_proj_batch(&layer.gate_up, None, tokens, &b.xn, &b.gu, 0, 2 * inter)?;
-            pq.swiglu(st, tokens, &b.gu, &b.inter, inter)?;
-            self.q35_proj_batch(&layer.down, None, tokens, &b.inter, &b.mix, 0, hidden)?;
+            if let (Some(fk), Some(fpq), None, GWeights::Ternary(m)) = (&model.fast_q2, &model.fast_prefill_q2, &layer.down.had, &layer.down.w) {
+                if FastPrefillQ2::supports_rows(m.rows()) {
+                    let fqs = b.fast_qs.as_ref().expect("fast_qs allocated");
+                    let fad = b.fast_ad.as_ref().expect("fast_ad allocated");
+                    fk.act_q8_quant(st, &b.gu, fqs, fad, tokens, inter, act_stride(inter), 1)?;
+                    fpq.gemm_into(st, m, tokens, fqs, fad, &b.mix, 0, hidden)?;
+                } else {
+                    pq.swiglu(st, tokens, &b.gu, &b.inter, inter)?;
+                    self.q35_proj_batch(&layer.down, None, tokens, &b.inter, &b.mix, 0, hidden)?;
+                }
+            } else {
+                pq.swiglu(st, tokens, &b.gu, &b.inter, inter)?;
+                self.q35_proj_batch(&layer.down, None, tokens, &b.inter, &b.mix, 0, hidden)?;
+            }
             k.add(st, &b.h, &b.mix, n)?;
         }
         // The hidden state after the last layer is not needed: the chunk has no head.

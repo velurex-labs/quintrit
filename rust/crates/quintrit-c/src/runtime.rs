@@ -34,6 +34,8 @@ pub const QUINTRIT_TOKENIZE_ADD_BOS: u32 = 1;
 
 /// `quintrit_model_options_t::flags`: print loading progress to the standard output (silent by default).
 pub const QUINTRIT_MODEL_OPEN_VERBOSE: u32 = 1;
+/// `quintrit_gpu_options_t::flags`: run the bit-identical reference GPU kernels instead of fast mode.
+pub const QUINTRIT_GPU_EXACT: u32 = 2;
 
 /// Why a generation stopped (`quintrit_generate_result_t::finish_reason`).
 pub const QUINTRIT_FINISH_LENGTH: i32 = 0;
@@ -307,7 +309,7 @@ pub struct GpuOptions {
     pub device_index: u32,
     /// Largest context window a session of the model can have, in tokens; 0 = the default (4096 or the model's maximum, whichever is smaller).
     pub context_length: u32,
-    /// `QUINTRIT_MODEL_OPEN_VERBOSE` or 0.
+    /// Combination of `QUINTRIT_MODEL_OPEN_VERBOSE` and `QUINTRIT_GPU_EXACT`, or 0.
     pub flags: u32,
 }
 
@@ -315,14 +317,19 @@ pub struct GpuOptions {
 #[cfg(feature = "cuda")]
 fn open_gpu_model(path: &str, opts: Option<GpuOptions>) -> Res<ModelHandle> {
     let (device, context, flags) = opts.map_or((0, 0, 0), |o| (o.device_index, o.context_length, o.flags));
-    if flags & !QUINTRIT_MODEL_OPEN_VERBOSE != 0 {
+    if flags & !(QUINTRIT_MODEL_OPEN_VERBOSE | QUINTRIT_GPU_EXACT) != 0 {
         fail!(QUINTRIT_ERR_INVALID_ARGUMENT, "options.flags has unknown bits set: {flags:#x}");
     }
+    let mode = if flags & QUINTRIT_GPU_EXACT != 0 {
+        quintrit_runtime::GpuMode::Exact
+    } else {
+        quintrit_runtime::GpuMode::Fast
+    };
     let gguf = crate::gguf_check::open_checked(Path::new(path))?;
     validate_model(&gguf)?;
     let engine = {
         let _verbose = VerboseScope::new(flags & QUINTRIT_MODEL_OPEN_VERBOSE != 0);
-        InferenceEngine::load_gpu_model_from_parsed_gguf(&gguf, device as usize, (context != 0).then_some(context as usize), Some(path)).map_err(|m| {
+        InferenceEngine::load_gpu_model_from_parsed_gguf_with_mode(&gguf, device as usize, (context != 0).then_some(context as usize), Some(path), mode).map_err(|m| {
             // The decoder reports unsupported models and GPU problems in plain text; sort them into the two classes a caller can act on.
             let code = if m.contains("run on the CPU only") || m.contains("not supported") || m.contains("not F16") || m.contains("numerics") { QUINTRIT_ERR_UNSUPPORTED }
                 else if m.contains("CUDA") || m.contains("GPU") || m.contains("device") { QUINTRIT_ERR_DEVICE }

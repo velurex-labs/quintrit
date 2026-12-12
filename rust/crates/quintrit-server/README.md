@@ -59,6 +59,7 @@ cargo build --release -p quintrit-server --features cuda
 | `--threads <N>` | CPU cores | worker threads |
 | `--kernel <NAME>` | `quintrit` | `quintrit` (AVX2, NEON) or `quintrit_512` (AVX-512) |
 | `--device <DEVICE>` | `cpu` | `cpu`, `cuda` or `cuda:<index>` |
+| `--exact` | `false` | with `--device cuda`, use bit-identical `Exact` GPU mode instead of default `Fast` mode |
 | `--context <N>` | `4096` | context window on a GPU (at most 7936) |
 
 ## API

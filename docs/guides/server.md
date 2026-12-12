@@ -51,7 +51,8 @@ More requests are in [`../../examples/server/`](../../examples/server/README.md)
 | `--default-max-tokens <N>` | Token limit of a request that names none (default 512). |
 | `--threads <N>` | Worker threads (default: the number of CPU cores). |
 | `--kernel <NAME>` | `quintrit` (default; AVX2 and NEON) or `quintrit_512` (AVX-512). See [`../kernels.md`](../kernels.md). |
-| `--device <DEVICE>` | `cpu` (default), `cuda` or `cuda:<index>` (build with `--features cuda`, see [`gpu.md`](gpu.md)). |
+| `--device <DEVICE>` | `cpu` | `cpu`, `cuda` or `cuda:<index>` (build with `--features cuda`, see [`gpu.md`](gpu.md)) |
+| `--exact` | `false` | with `--device cuda`, use bit-identical `Exact` GPU mode instead of default `Fast` mode |
 | `--context <N>` | Context window in tokens on a GPU (default 4096, at most 7936). On the CPU the context window is the one of the model. |
 
 ## Endpoints

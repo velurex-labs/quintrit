@@ -403,14 +403,27 @@ impl GpuSession {
         let (nf, n_used) = (w.n_ff_exp, w.n_used);
         let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: self.context };
 
+        let rms_norm_row = |x: &DeviceBuffer<f32>, weight: &DeviceBuffer<f32>| -> quintrit_cuda::Result<()> {
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, x, 0, weight, &q.xn, 0, 1, hidden, eps)
+            } else {
+                k.rms_norm_rows(st, x, 0, weight, &q.xn, 0, 1, hidden, eps)
+            }
+        };
+
         for layer in &w.layers {
-            k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &q.xn, 0, 1, hidden, eps)?;
+            rms_norm_row(&b.h, &layer.attn_norm)?;
             match &layer.mixer {
                 NMixer::Mamba(m) => {
                     k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
                     k.gemv(st, &m.in_proj, &q.qs, &q.ad, &q.pa)?;
-                    nem.conv(st, ml, &q.pa, &q.conv_states[m.rec_index], &m.conv_w, &m.conv_b, &q.conv_out, &b.pos)?;
-                    nem.scan(st, ml, &q.ssm_states[m.rec_index], &q.conv_out, &q.pa, &m.dt_bias, &m.a, &m.d, &q.y, &b.pos)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.mamba_conv(st, ml, &q.pa, &q.conv_states[m.rec_index], &m.conv_w, &m.conv_b, &q.conv_out, &b.pos)?;
+                        fh.mamba_scan(st, ml, &q.ssm_states[m.rec_index], &q.conv_out, &q.pa, &m.dt_bias, &m.a, &m.d, &q.y, &b.pos)?;
+                    } else {
+                        nem.conv(st, ml, &q.pa, &q.conv_states[m.rec_index], &m.conv_w, &m.conv_b, &q.conv_out, &b.pos)?;
+                        nem.scan(st, ml, &q.ssm_states[m.rec_index], &q.conv_out, &q.pa, &m.dt_bias, &m.a, &m.d, &q.y, &b.pos)?;
+                    }
                     nem.swiglu(st, &q.pa, &q.y, &q.gated, di)?;
                     k.rms_norm_grouped(st, &q.gated, 0, gsz, &m.norm, gsz, &q.normed, 0, gsz, ml.n_group, gsz, eps)?;
                     k.quantize(st, &q.normed, &q.qs, &q.ad, di)?;
@@ -420,33 +433,43 @@ impl GpuSession {
                     k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
                     k.gemv(st, &m.qkv, &q.qs, &q.ad, &q.qkv)?;
                     nem.kv_append(st, &q.qkv, &b.pos, &self.k_cache[m.attn_index], &self.v_cache[m.attn_index], nkv, hd, self.context, q_dim)?;
-                    model.layer.attention_f32(
-                        st,
-                        attn_layout,
-                        model.attn_scale,
-                        &self.k_cache[m.attn_index],
-                        &self.v_cache[m.attn_index],
-                        &q.qkv,
-                        &b.attn,
-                        &b.pos,
-                        &b.attn_ws,
-                    )?;
-                    k.quantize(st, &b.attn, &q.qs, &q.ad, q_dim)?;
+                    if model.fast_attn.is_some() && b.fast_attn_ws.is_some() {
+                        self.enqueue_attention_q8(attn_layout, &self.k_cache[m.attn_index], &self.v_cache[m.attn_index], &q.qkv, &q.qs, &q.ad)?;
+                    } else {
+                        self.enqueue_attention(attn_layout, true, &self.k_cache[m.attn_index], &self.v_cache[m.attn_index], &q.qkv, &b.attn)?;
+                        k.quantize(st, &b.attn, &q.qs, &q.ad, q_dim)?;
+                    }
                     k.gemv(st, &m.o, &q.qs, &q.ad, &q.mix)?;
                 }
                 NMixer::Moe(m) => {
-                    hy.gemv_f32(st, &m.router, &q.xn, &q.logits, 0, w.n_experts, hidden)?;
-                    nem.route(st, &q.logits, &m.probs_bias, &q.chosen, &q.weights, w.n_experts, n_used, w.norm_weights, w.weights_scale)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.gemv_f32(st, 1, &m.router, &q.xn, &q.logits, 0, w.n_experts, w.n_experts, hidden)?;
+                    } else {
+                        hy.gemv_f32(st, &m.router, &q.xn, &q.logits, 0, w.n_experts, hidden)?;
+                    }
+                    if model.fast_hybrid.is_some() {
+                        nem.route_fast(st, &q.logits, &m.probs_bias, &q.chosen, &q.weights, w.n_experts, n_used, w.norm_weights, w.weights_scale)?;
+                    } else {
+                        nem.route(st, &q.logits, &m.probs_bias, &q.chosen, &q.weights, w.n_experts, n_used, w.norm_weights, w.weights_scale)?;
+                    }
                     k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
                     nem.expert_gemv(st, &m.up, &q.chosen, n_used, &q.qs, 0, &q.ad, 0, &q.a_up, nf)?;
-                    nem.relu_sqr(st, &q.a_up, n_used * nf)?;
-                    k.quantize(st, &q.a_up, &q.qs2, &q.ad2, n_used * nf)?;
-                    nem.expert_gemv(st, &m.down, &q.chosen, n_used, &q.qs2, nf, &q.ad2, nf / 32, &q.heads, hidden)?;
-                    // The shared expert reads the quantized input again (`qs` and `ad` are unchanged).
-                    k.gemv(st, &m.shared_up, &q.qs, &q.ad, &q.sh_a)?;
-                    nem.relu_sqr(st, &q.sh_a, w.n_ff_shexp)?;
-                    k.quantize(st, &q.sh_a, &q.qs2, &q.ad2, w.n_ff_shexp)?;
-                    k.gemv(st, &m.shared_down, &q.qs2, &q.ad2, &q.shared)?;
+                    if let Some(fk) = &model.fast_q2 {
+                        fk.act_q8_quant(st, &q.a_up, &q.qs2, &q.ad2, n_used, nf, nf, 0)?;
+                        nem.expert_gemv(st, &m.down, &q.chosen, n_used, &q.qs2, nf, &q.ad2, nf / 32, &q.heads, hidden)?;
+                        k.gemv(st, &m.shared_up, &q.qs, &q.ad, &q.sh_a)?;
+                        fk.act_q8_quant(st, &q.sh_a, &q.qs2, &q.ad2, 1, w.n_ff_shexp, w.n_ff_shexp, 0)?;
+                        k.gemv(st, &m.shared_down, &q.qs2, &q.ad2, &q.shared)?;
+                    } else {
+                        nem.relu_sqr(st, &q.a_up, n_used * nf)?;
+                        k.quantize(st, &q.a_up, &q.qs2, &q.ad2, n_used * nf)?;
+                        nem.expert_gemv(st, &m.down, &q.chosen, n_used, &q.qs2, nf, &q.ad2, nf / 32, &q.heads, hidden)?;
+                        // The shared expert reads the quantized input again (`qs` and `ad` are unchanged).
+                        k.gemv(st, &m.shared_up, &q.qs, &q.ad, &q.sh_a)?;
+                        nem.relu_sqr(st, &q.sh_a, w.n_ff_shexp)?;
+                        k.quantize(st, &q.sh_a, &q.qs2, &q.ad2, w.n_ff_shexp)?;
+                        k.gemv(st, &m.shared_down, &q.qs2, &q.ad2, &q.shared)?;
+                    }
                     nem.combine(st, &q.heads, &q.weights, &q.shared, &q.mix, hidden, n_used)?;
                 }
             }
@@ -455,10 +478,13 @@ impl GpuSession {
         if !head {
             return Ok(());
         }
-        k.rms_norm_rows(st, &b.h, 0, &w.out_norm, &q.xn, 0, 1, hidden, eps)?;
+        rms_norm_row(&b.h, &w.out_norm)?;
         k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
         match &w.head {
-            NHead::Q8(m) => nem.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
+            NHead::Q8(m) => match &model.fast_hybrid {
+                Some(fh) => fh.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
+                None => nem.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
+            },
             NHead::Q2(m) => k.gemv(st, m, &q.qs, &q.ad, &b.logits),
         }
     }

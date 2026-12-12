@@ -209,48 +209,71 @@ impl GpuSession {
         };
         let rope_layout = RopeKvLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, rope_dims: model.rope_dims, mode, cache_len: self.context };
 
+        let rms_norm = |x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, rows: usize, cols: usize, x_off: usize, out_off: usize| -> quintrit_cuda::Result<()> {
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, x, x_off, w, out, out_off, rows, cols, eps)
+            } else {
+                k.rms_norm_rows(st, x, x_off, w, out, out_off, rows, cols, eps)
+            }
+        };
+
         for (l, layer) in w.layers.iter().enumerate() {
-            k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &q.xn, 0, 1, hidden, eps)?;
+            rms_norm(&b.h, &layer.attn_norm, &q.xn, 1, hidden, 0, 0)?;
             k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
             k.gemv(st, &layer.qkv, &q.qs, &q.ad, &q.qkv)?;
             if let Some(qb) = &layer.qkv_bias {
                 model.quant_k.add_bias_f32(st, &q.qkv, qb, qkv_rows, 1)?;
             }
             if let (Some(qn), Some(kn)) = (&layer.q_norm, &layer.k_norm) {
-                k.rms_norm_rows(st, &q.qkv, 0, qn, &q.qkv, 0, qh, hd, eps)?;
-                k.rms_norm_rows(st, &q.qkv, q_dim, kn, &q.qkv, q_dim, kvh, hd, eps)?;
+                rms_norm(&q.qkv, qn, &q.qkv, qh, hd, 0, 0)?;
+                rms_norm(&q.qkv, kn, &q.qkv, kvh, hd, q_dim, q_dim)?;
             }
             k.rope_kv(st, rope_layout, &q.qkv, &model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
-            model.layer.attention_f32(st, attn_layout, model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.attn_ws)?;
-            let o_src = if let Some(sub) = &layer.attn_sub_norm {
-                let dst = q.attn_sub.as_ref().expect("attn_sub allocated");
-                k.rms_norm_rows(st, &b.attn, 0, sub, dst, 0, 1, q_dim, eps)?;
-                dst
+            if layer.attn_sub_norm.is_none() && model.fast_attn.is_some() && b.fast_attn_ws.is_some() {
+                self.enqueue_attention_q8(attn_layout, &self.k_cache[l], &self.v_cache[l], &b.q, &q.qs, &q.ad)?;
             } else {
-                &b.attn
-            };
-            k.quantize(st, o_src, &q.qs, &q.ad, q_dim)?;
+                self.enqueue_attention(attn_layout, true, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn)?;
+                let o_src = if let Some(sub) = &layer.attn_sub_norm {
+                    let dst = q.attn_sub.as_ref().expect("attn_sub allocated");
+                    rms_norm(&b.attn, sub, dst, 1, q_dim, 0, 0)?;
+                    dst
+                } else {
+                    &b.attn
+                };
+                k.quantize(st, o_src, &q.qs, &q.ad, q_dim)?;
+            }
             k.gemv(st, &layer.o, &q.qs, &q.ad, &q.o_out)?;
             if let Some(ob) = &layer.o_bias {
                 model.quant_k.add_bias_f32(st, &q.o_out, ob, hidden, 1)?;
             }
             k.add(st, &b.h, &q.o_out, hidden)?;
+            rms_norm(&b.h, &layer.ffn_norm, &q.xn, 1, hidden, 0, 0)?;
 
-            k.rms_norm_rows(st, &b.h, 0, &layer.ffn_norm, &q.xn, 0, 1, hidden, eps)?;
             k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
             k.gemv(st, &layer.gate_up, &q.qs, &q.ad, &q.gate_up)?;
-            match c.hidden_act {
-                ActivationType::Silu => k.swiglu(st, &q.gate_up, &q.v, inter)?,
-                ActivationType::Relu2 => model.quant_k.relu2_f32(st, &q.gate_up, &q.v, inter, 1)?,
-            }
-            let down_src = if let Some(sub) = &layer.ffn_sub_norm {
-                let dst = q.ffn_sub.as_ref().expect("ffn_sub allocated");
-                k.rms_norm_rows(st, &q.v, 0, sub, dst, 0, 1, inter, eps)?;
-                dst
+            if layer.ffn_sub_norm.is_none() {
+                if let Some(fk) = &model.fast_q2 {
+                    let act_mode = match c.hidden_act {
+                        ActivationType::Silu => 1,
+                        ActivationType::Relu2 => 2,
+                    };
+                    fk.act_q8_quant(st, &q.gate_up, &q.qs, &q.ad, 1, inter, inter, act_mode)?;
+                } else {
+                    match c.hidden_act {
+                        ActivationType::Silu => k.swiglu(st, &q.gate_up, &q.v, inter)?,
+                        ActivationType::Relu2 => model.quant_k.relu2_f32(st, &q.gate_up, &q.v, inter, 1)?,
+                    }
+                    k.quantize(st, &q.v, &q.qs, &q.ad, inter)?;
+                }
             } else {
-                &q.v
-            };
-            k.quantize(st, down_src, &q.qs, &q.ad, inter)?;
+                match c.hidden_act {
+                    ActivationType::Silu => k.swiglu(st, &q.gate_up, &q.v, inter)?,
+                    ActivationType::Relu2 => model.quant_k.relu2_f32(st, &q.gate_up, &q.v, inter, 1)?,
+                }
+                let dst = q.ffn_sub.as_ref().expect("ffn_sub allocated");
+                rms_norm(&q.v, layer.ffn_sub_norm.as_ref().expect("some"), dst, 1, inter, 0, 0)?;
+                k.quantize(st, dst, &q.qs, &q.ad, inter)?;
+            }
             k.gemv(st, &layer.down, &q.qs, &q.ad, &q.down_out)?;
             k.add(st, &b.h, &q.down_out, hidden)?;
         }

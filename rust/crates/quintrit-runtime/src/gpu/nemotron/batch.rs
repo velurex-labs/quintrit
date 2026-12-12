@@ -9,7 +9,11 @@
 //! (`gpu/prefill.rs`).
 
 use super::*;
-use quintrit_cuda::{activation_pair_words, expert_tile_words, AttentionBatchWorkspace, PinnedBuffer, PrefillHybrid, PrefillNemotron, PrefillQ2, EXPERT_TILE_ENTRIES};
+use quintrit_cuda::pack::act_stride;
+use quintrit_cuda::{activation_pair_words, expert_tile_words, AttentionBatchWorkspace, FastPrefillQ2, PinnedBuffer, PrefillHybrid, PrefillNemotron, PrefillQ2, EXPERT_TILE_ENTRIES};
+
+/// Candidate piece sizes for the Fast Nemotron-H prompt pass, largest first.
+pub(in crate::gpu) const FAST_PIECE_SIZES: [usize; 11] = [768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16];
 
 /// The element counts of the buffers of a chunk of `tokens` tokens. The four work buffers are shared by the three kinds of layers, whose intermediate values
 /// are never needed at the same time: `a` holds the input projection of a Mamba-2 layer, the q, k, v projection of an attention layer and the up projections
@@ -58,8 +62,10 @@ pub(in crate::gpu) struct NemotronBatchBuffers {
     b: DeviceBuffer<f32>,
     c: DeviceBuffer<f32>,
     d: DeviceBuffer<f32>,
-    acts: DeviceBuffer<u32>,
-    acts2: DeviceBuffer<u32>,
+    acts: Option<DeviceBuffer<u32>>,
+    acts2: Option<DeviceBuffer<u32>>,
+    fast_qs: Option<DeviceBuffer<i8>>,
+    fast_ad: Option<DeviceBuffer<f32>>,
     logits: DeviceBuffer<f32>,
     chosen: DeviceBuffer<i32>,
     weights: DeviceBuffer<f32>,
@@ -68,17 +74,22 @@ pub(in crate::gpu) struct NemotronBatchBuffers {
     entries: DeviceBuffer<i32>,
     tiles: DeviceBuffer<i32>,
     pos: DeviceBuffer<i32>,
-    ws: AttentionBatchWorkspace,
+    ws: Option<AttentionBatchWorkspace>,
     emb_pin: PinnedBuffer<f32>,
     pos_pin: PinnedBuffer<i32>,
 }
 
 impl NemotronBatchBuffers {
-    fn new(device: &Device, config: &ModelConfig, w: &NemotronWeights, t: usize) -> quintrit_cuda::Result<NemotronBatchBuffers> {
+    fn new(device: &Device, config: &ModelConfig, w: &NemotronWeights, exact: bool, t: usize) -> quintrit_cuda::Result<NemotronBatchBuffers> {
         let s = Sizes::new(config, w, t);
         let entries = t * s.used;
         let f = |len: usize| device.alloc_zeroed::<f32>(len);
         let i = |len: usize| device.alloc_zeroed::<i32>(len);
+        let widest = s.hidden.max(w.mamba.d_inner).max(s.q_heads * s.head_dim).max(w.n_ff_shexp);
+        let tc_moe = !exact && FastPrefillQ2::supports_rows(w.n_ff_exp) && FastPrefillQ2::supports_rows(s.hidden);
+        let need_exact_acts = exact || !tc_moe || !FastPrefillQ2::supports_rows(w.mamba.in_proj_rows());
+        let fast_qs_len = (t * act_stride(widest)).max(entries * act_stride(w.n_ff_exp));
+        let fast_ad_len = (t * (widest / 32)).max(entries * (w.n_ff_exp / 32));
         Ok(NemotronBatchBuffers {
             tokens: t,
             h: f(t * s.hidden)?,
@@ -88,8 +99,10 @@ impl NemotronBatchBuffers {
             b: f(s.b)?,
             c: f(s.c)?,
             d: f(s.d)?,
-            acts: device.alloc_zeroed(s.acts)?,
-            acts2: device.alloc_zeroed(s.acts2)?,
+            acts: if need_exact_acts { Some(device.alloc_zeroed(s.acts)?) } else { None },
+            acts2: if exact || !tc_moe { Some(device.alloc_zeroed(s.acts2)?) } else { None },
+            fast_qs: if !exact { Some(device.alloc_zeroed(fast_qs_len)?) } else { None },
+            fast_ad: if !exact { Some(device.alloc_zeroed(fast_ad_len)?) } else { None },
             logits: f(t * s.experts)?,
             chosen: i(entries)?,
             weights: f(entries)?,
@@ -98,7 +111,7 @@ impl NemotronBatchBuffers {
             entries: i(entries)?,
             tiles: i(expert_tile_words(entries, s.experts, EXPERT_TILE_ENTRIES))?,
             pos: i(t)?,
-            ws: AttentionBatchWorkspace::new(device, t, s.q_heads, s.head_dim)?,
+            ws: if exact { Some(AttentionBatchWorkspace::new(device, t, s.q_heads, s.head_dim)?) } else { None },
             emb_pin: device.alloc_pinned(t * s.hidden)?,
             pos_pin: device.alloc_pinned(t)?,
         })
@@ -114,7 +127,8 @@ impl GpuSession {
         let hidden = c.hidden_size;
         self.check_chunk(embeddings.len(), pos0)?;
         if self.batch_nm.is_none() {
-            self.batch_nm = self.allocate_piece(|device, tokens| NemotronBatchBuffers::new(device, c, w, tokens))?;
+            let exact = model.is_exact();
+            self.batch_nm = self.allocate_piece(if exact { &super::super::prefill::PIECE_SIZES } else { &FAST_PIECE_SIZES }, |device, tokens| NemotronBatchBuffers::new(device, c, w, exact, tokens))?;
         }
         let Some(piece) = self.batch_nm.as_ref().map(|b| b.tokens) else {
             for (t, row) in embeddings.chunks_exact(hidden).enumerate() {
@@ -162,44 +176,109 @@ impl GpuSession {
         let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: pos0 + tokens };
         let start = pos0 == 0;
 
+        let run_q2 = |m: &BlockScaledMatrix, src: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, cols: usize| -> quintrit_cuda::Result<()> {
+            if let (Some(fpq), Some(fqs), Some(fad)) = (&model.fast_prefill_q2, &b.fast_qs, &b.fast_ad) {
+                if FastPrefillQ2::supports_rows(m.rows()) {
+                    fpq.quantize(st, src, fqs, fad, tokens, cols)?;
+                    return fpq.gemm(st, m, tokens, fqs, fad, out);
+                }
+            }
+            let acts = b.acts.as_ref().expect("exact acts allocated");
+            pq.quantize(st, src, acts, tokens, cols)?;
+            pq.gemm(st, m, tokens, acts, out)
+        };
+
         for layer in &w.layers {
-            k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &b.xn, 0, tokens, hidden, eps)?;
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &b.xn, 0, tokens, hidden, eps)?;
+            } else {
+                k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &b.xn, 0, tokens, hidden, eps)?;
+            }
             match &layer.mixer {
                 NMixer::Mamba(m) => {
-                    pq.quantize(st, &b.xn, &b.acts, tokens, hidden)?;
-                    pq.gemm(st, &m.in_proj, tokens, &b.acts, &b.a)?;
-                    pn.conv(st, tokens, ml, &b.a, &states.conv_states[m.rec_index], &m.conv_w, &m.conv_b, &b.b, start)?;
-                    pn.step_widths(st, tokens, ml, &b.a, &m.dt_bias, &m.a, &b.sp, &b.da)?;
-                    pn.scan(st, tokens, ml, &states.ssm_states[m.rec_index], &b.b, &b.sp, &b.da, &m.d, &b.c, start)?;
-                    pn.swiglu(st, tokens, &b.a, ml.in_proj_rows(), &b.c, &b.d, di)?;
-                    pn.rms_norm_groups(st, tokens, &b.d, &m.norm, ml.n_group, gsz, eps)?;
-                    pq.quantize(st, &b.d, &b.acts, tokens, di)?;
-                    pq.gemm(st, &m.out, tokens, &b.acts, &b.mix)?;
+                    run_q2(&m.in_proj, &b.xn, &b.a, hidden)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.mamba_conv_batch(st, tokens, ml, &b.a, &states.conv_states[m.rec_index], &m.conv_w, &m.conv_b, &b.b, start)?;
+                        fh.mamba_dt_batch(st, tokens, ml, &b.a, &m.dt_bias, &m.a, &b.sp, &b.da)?;
+                        fh.mamba_scan_batch(st, tokens, ml, &states.ssm_states[m.rec_index], &b.b, &b.sp, &b.da, &m.d, &b.c, start)?;
+                        pn.swiglu(st, tokens, &b.a, ml.in_proj_rows(), &b.c, &b.d, di)?;
+                        fh.rms_norm_groups_batch(st, tokens, &b.d, &m.norm, ml.n_group, gsz, eps)?;
+                    } else {
+                        pn.conv(st, tokens, ml, &b.a, &states.conv_states[m.rec_index], &m.conv_w, &m.conv_b, &b.b, start)?;
+                        pn.step_widths(st, tokens, ml, &b.a, &m.dt_bias, &m.a, &b.sp, &b.da)?;
+                        pn.scan(st, tokens, ml, &states.ssm_states[m.rec_index], &b.b, &b.sp, &b.da, &m.d, &b.c, start)?;
+                        pn.swiglu(st, tokens, &b.a, ml.in_proj_rows(), &b.c, &b.d, di)?;
+                        pn.rms_norm_groups(st, tokens, &b.d, &m.norm, ml.n_group, gsz, eps)?;
+                    }
+                    run_q2(&m.out, &b.d, &b.mix, di)?;
                 }
                 NMixer::Attention(m) => {
                     let cache = m.attn_index;
-                    pq.quantize(st, &b.xn, &b.acts, tokens, hidden)?;
-                    pq.gemm(st, &m.qkv, tokens, &b.acts, &b.a)?;
+                    run_q2(&m.qkv, &b.xn, &b.a, hidden)?;
                     pn.kv_append(st, tokens, &b.a, &b.pos, &b.c, &self.k_cache[cache], &self.v_cache[cache], nkv, hd, self.context, q_dim)?;
-                    model.prefill_layer.attention_f32(st, tokens, attn_layout, model.attn_scale, &self.k_cache[cache], &self.v_cache[cache], &b.c, &b.d, &b.pos, &b.ws)?;
-                    pq.quantize(st, &b.d, &b.acts, tokens, q_dim)?;
-                    pq.gemm(st, &m.o, tokens, &b.acts, &b.mix)?;
+                    self.enqueue_attention_batch(tokens, attn_layout, true, &self.k_cache[cache], &self.v_cache[cache], &b.c, &b.d, &b.pos, b.ws.as_ref())?;
+                    run_q2(&m.o, &b.d, &b.mix, q_dim)?;
                 }
                 NMixer::Moe(m) => {
-                    ph.gemv_f32(st, tokens, &m.router, &b.xn, &b.logits, 0, ne, ne, hidden)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.gemv_f32(st, tokens, &m.router, &b.xn, &b.logits, 0, ne, ne, hidden)?;
+                    } else {
+                        ph.gemv_f32(st, tokens, &m.router, &b.xn, &b.logits, 0, ne, ne, hidden)?;
+                    }
                     pn.route(st, tokens, &b.logits, &m.probs_bias, &b.chosen, &b.weights, ne, used, w.norm_weights, w.weights_scale)?;
                     pn.group(st, &b.chosen, &b.entries, &b.tiles, entries, ne, EXPERT_TILE_ENTRIES)?;
-                    pq.quantize(st, &b.xn, &b.acts, tokens, hidden)?;
-                    pq.gemm_experts(st, &m.up, entries, &b.tiles, &b.entries, &b.acts, used, &b.a, nf)?;
-                    nem.relu_sqr(st, &b.a, entries * nf)?;
-                    pq.quantize(st, &b.a, &b.acts2, entries, nf)?;
-                    pq.gemm_experts(st, &m.down, entries, &b.tiles, &b.entries, &b.acts2, 1, &b.b, hidden)?;
-                    // The shared expert reads the quantized input again (`acts` is unchanged).
-                    pq.gemm(st, &m.shared_up, tokens, &b.acts, &b.c)?;
-                    nem.relu_sqr(st, &b.c, tokens * shared)?;
-                    pq.quantize(st, &b.c, &b.acts2, tokens, shared)?;
-                    pq.gemm(st, &m.shared_down, tokens, &b.acts2, &b.d)?;
-                    pn.combine(st, tokens, &b.b, &b.weights, &b.d, &b.mix, hidden, used)?;
+                    if let (Some(fpq), Some(fqs), Some(fad)) = (&model.fast_prefill_q2, &b.fast_qs, &b.fast_ad) {
+                        if FastPrefillQ2::supports_rows(nf) && FastPrefillQ2::supports_rows(hidden) {
+                            fpq.quantize(st, &b.xn, fqs, fad, tokens, hidden)?;
+                            fpq.gemm_experts(st, &m.up, entries, &b.tiles, &b.entries, fqs, fad, used, &b.a, nf)?;
+                            if FastPrefillQ2::supports_rows(shared) {
+                                fpq.gemm(st, &m.shared_up, tokens, fqs, fad, &b.c)?;
+                            } else {
+                                let acts = b.acts.as_ref().expect("acts allocated");
+                                pq.quantize(st, &b.xn, acts, tokens, hidden)?;
+                                pq.gemm(st, &m.shared_up, tokens, acts, &b.c)?;
+                            }
+                            if let Some(fk) = &model.fast_q2 {
+                                fk.act_q8_quant(st, &b.a, fqs, fad, entries, nf, act_stride(nf), 0)?;
+                                fpq.gemm_experts(st, &m.down, entries, &b.tiles, &b.entries, fqs, fad, 1, &b.b, hidden)?;
+                                fk.act_q8_quant(st, &b.c, fqs, fad, tokens, shared, act_stride(shared), 0)?;
+                                fpq.gemm(st, &m.shared_down, tokens, fqs, fad, &b.d)?;
+                            } else {
+                                nem.relu_sqr(st, &b.a, entries * nf)?;
+                                fpq.quantize(st, &b.a, fqs, fad, entries, nf)?;
+                                fpq.gemm_experts(st, &m.down, entries, &b.tiles, &b.entries, fqs, fad, 1, &b.b, hidden)?;
+                                nem.relu_sqr(st, &b.c, tokens * shared)?;
+                                run_q2(&m.shared_down, &b.c, &b.d, shared)?;
+                            }
+                            pn.combine(st, tokens, &b.b, &b.weights, &b.d, &b.mix, hidden, used)?;
+                        } else {
+                            let acts = b.acts.as_ref().expect("exact acts allocated");
+                            let acts2 = b.acts2.as_ref().expect("exact acts2 allocated");
+                            pq.quantize(st, &b.xn, acts, tokens, hidden)?;
+                            pq.gemm_experts(st, &m.up, entries, &b.tiles, &b.entries, acts, used, &b.a, nf)?;
+                            nem.relu_sqr(st, &b.a, entries * nf)?;
+                            pq.quantize(st, &b.a, acts2, entries, nf)?;
+                            pq.gemm_experts(st, &m.down, entries, &b.tiles, &b.entries, acts2, 1, &b.b, hidden)?;
+                            pq.gemm(st, &m.shared_up, tokens, acts, &b.c)?;
+                            nem.relu_sqr(st, &b.c, tokens * shared)?;
+                            pq.quantize(st, &b.c, acts2, tokens, shared)?;
+                            pq.gemm(st, &m.shared_down, tokens, acts2, &b.d)?;
+                            pn.combine(st, tokens, &b.b, &b.weights, &b.d, &b.mix, hidden, used)?;
+                        }
+                    } else {
+                        let acts = b.acts.as_ref().expect("exact acts allocated");
+                        let acts2 = b.acts2.as_ref().expect("exact acts2 allocated");
+                        pq.quantize(st, &b.xn, acts, tokens, hidden)?;
+                        pq.gemm_experts(st, &m.up, entries, &b.tiles, &b.entries, acts, used, &b.a, nf)?;
+                        nem.relu_sqr(st, &b.a, entries * nf)?;
+                        pq.quantize(st, &b.a, acts2, entries, nf)?;
+                        pq.gemm_experts(st, &m.down, entries, &b.tiles, &b.entries, acts2, 1, &b.b, hidden)?;
+                        pq.gemm(st, &m.shared_up, tokens, acts, &b.c)?;
+                        nem.relu_sqr(st, &b.c, tokens * shared)?;
+                        pq.quantize(st, &b.c, acts2, tokens, shared)?;
+                        pq.gemm(st, &m.shared_down, tokens, acts2, &b.d)?;
+                        pn.combine(st, tokens, &b.b, &b.weights, &b.d, &b.mix, hidden, used)?;
+                    }
                 }
             }
             k.add(st, &b.h, &b.mix, tokens * hidden)?;

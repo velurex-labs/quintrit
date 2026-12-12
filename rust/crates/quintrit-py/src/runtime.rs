@@ -561,7 +561,8 @@ impl PyModel {
     /// multi-gigabyte models and releases the GIL. Loading is silent; `verbose=True` prints progress lines to the
     /// standard output of the process (the C-level stream, not `sys.stdout`).
     #[staticmethod]
-    #[pyo3(signature = (path, *, threads = None, kernel = None, verbose = false, device = None, context = None))]
+    #[pyo3(signature = (path, *, threads = None, kernel = None, verbose = false, device = None, context = None, exact = false))]
+    #[allow(clippy::too_many_arguments)]
     fn load(
         py: Python<'_>,
         path: PathBuf,
@@ -570,6 +571,7 @@ impl PyModel {
         verbose: bool,
         device: Option<&str>,
         context: Option<usize>,
+        exact: bool,
     ) -> PyResult<PyModel> {
         let gpu = parse_device(device)?;
         if gpu.is_none() && context.is_some() {
@@ -585,10 +587,13 @@ impl PyModel {
                     match gpu {
                         None => InferenceEngine::load_from_gguf(&path, threads, Some(kernel.runtime_kind())),
                         #[cfg(feature = "cuda")]
-                        Some(ordinal) => InferenceEngine::load_from_gguf_on_gpu(&path, ordinal, context),
+                        Some(ordinal) => {
+                            let mode = if exact { quintrit_runtime::GpuMode::Exact } else { quintrit_runtime::GpuMode::Fast };
+                            InferenceEngine::load_from_gguf_on_gpu_with_mode(&path, ordinal, context, mode)
+                        }
                         #[cfg(not(feature = "cuda"))]
                         Some(_) => {
-                            let _ = context;
+                            let _ = (context, exact);
                             Err("this build of quintrit has no GPU support (it was built without the cargo feature `cuda`)".to_string())
                         }
                     }

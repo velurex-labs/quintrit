@@ -354,6 +354,8 @@ typedef struct quintrit_session_info {
 
 /* quintrit_model_options_t flags: print loading progress to standard output. Without it, loading is silent. */
 #define QUINTRIT_MODEL_OPEN_VERBOSE 1
+/* quintrit_gpu_options_t flags: run the bit-identical reference GPU kernels instead of the default fast mode. */
+#define QUINTRIT_GPU_EXACT 2
 
 /* quintrit_model_tokenize flags */
 #define QUINTRIT_TOKENIZE_ADD_BOS 1
@@ -508,7 +510,7 @@ typedef struct quintrit_gpu_options {
     uint32_t struct_size;     /* set to sizeof(quintrit_gpu_options_t) */
     uint32_t device_index;    /* GPU to use (quintrit_cuda_device_info_t::index) */
     uint32_t context_length;  /* largest context window of a session in tokens; 0 = min(4096, the model's maximum). At most 7936. */
-    uint32_t flags;           /* QUINTRIT_MODEL_OPEN_VERBOSE or 0 */
+    uint32_t flags;           /* combination of QUINTRIT_MODEL_OPEN_VERBOSE and QUINTRIT_GPU_EXACT, or 0 */
 } quintrit_gpu_options_t;
 
 /* Number of NVIDIA GPUs (0 without a driver). QUINTRIT_ERR_UNSUPPORTED if the library has no GPU support. */
@@ -521,8 +523,9 @@ QUINTRIT_API int quintrit_cuda_device_info(uint32_t index, quintrit_cuda_device_
  * Loads a GGUF model onto a GPU. The ternary weights are transcoded into the GPU layout while the file is read; the
  * returned handle is used with quintrit_model_tokenize, quintrit_session_create, quintrit_session_generate and the other
  * runtime functions exactly like a CPU model. Every session of the model keeps its KV cache on the GPU (about
- * 2 * layers * kv_heads * context * head_dim * 2 bytes) and uses the model's weights. Results are bit-identical to the
- * CPU path (greedy decoding gives the same tokens and logits). Supported are the I2_S models (BitNet b1.58, Falcon3,
+ * 2 * layers * kv_heads * context * head_dim * 2 bytes) and uses the model's weights. By default the GPU uses fast
+ * kernels; pass QUINTRIT_GPU_EXACT in options->flags for kernels bit-identical to the CPU path (greedy decoding gives
+ * the same tokens and logits). Supported are the I2_S models (BitNet b1.58, Falcon3,
  * Falcon-E, LLaMA-style); block-scaled Q2_0, mixture-of-experts and hybrid models return QUINTRIT_ERR_UNSUPPORTED, as
  * does a GPU of compute capability below 8.0. QUINTRIT_ERR_DEVICE for driver errors and out of device memory.
  * quintrit_model_info reports kernel 0 and 0 threads for a GPU model; quintrit_model_set_threads has no effect on it.

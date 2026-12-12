@@ -56,6 +56,20 @@ pub use tokenizer::{QuintritTokenizer, StreamDecoder};
 pub use validate::validate_gguf_model;
 pub use verbosity::{is_verbose, set_verbose, VerboseScope};
 
+/// Execution mode for NVIDIA GPU inference.
+///
+/// - [`GpuMode::Fast`] (default): uses performance-optimized GPU kernels (Flash-Decoding F32 attention,
+///   32-thread-per-row `Q2_0` decode, INT8 Tensor-Core `Q2_0` prefill, F32 norms). Numerically close to
+///   the CPU path, without bit-for-bit parity.
+/// - [`GpuMode::Exact`]: runs the bit-identical GPU kernels that reproduce the CPU runtime bit for bit
+///   on the same operating system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuMode {
+    #[default]
+    Fast,
+    Exact,
+}
+
 
 /// Compiles the Rust examples of the crate README as doctests, so that they cannot drift from the API.
 #[cfg(doctest)]

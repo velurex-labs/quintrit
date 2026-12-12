@@ -228,10 +228,10 @@ build, the driver is loaded at run time):
 
 All of them exist in every build. Without GPU support they return `QUINTRIT_ERR_UNSUPPORTED`, so one program works against both builds.
 Tokenizing, sessions and generation use the same functions as for a CPU model; every session of a GPU model keeps its KV cache on the
-device and shares the weights. The results are bit-identical to the CPU path. `I2_S` models are supported (block-scaled `Q2_0` models run on a GPU through the Rust API, the CLI and the Python package, not through this interface); other model kinds return
+device and shares the weights. Execution defaults to `Fast` GPU mode (`flags = 0`); pass `QUINTRIT_GPU_EXACT` in `quintrit_gpu_options_t::flags` for opt-in bit-identical `Exact` parity with the CPU path. `I2_S` models are supported (block-scaled `Q2_0` models run on a GPU through the Rust API, the CLI and the Python package, not through this interface); other model kinds return
 `QUINTRIT_ERR_UNSUPPORTED`, and driver errors or a lack of device memory return `QUINTRIT_ERR_DEVICE`. `quintrit_model_info` reports
 kernel `QUINTRIT_KERNEL_AUTO` and 0 threads for a GPU model, and session context lengths are rounded down to a multiple of 256.
-In C++ use `quintrit::Model::open_gpu(path, device, context)` and `Model::on_gpu()`. See [the GPU guide](../../../docs/guides/gpu.md)
+In C++ use `quintrit::Model::open_gpu(path, device, context, exact)` and `Model::on_gpu()`. See [the GPU guide](../../../docs/guides/gpu.md)
 and the examples `generate_gpu.c` and `generate_gpu.cpp`.
 
 ## Models and files
@@ -241,7 +241,7 @@ and the examples `generate_gpu.c` and `generate_gpu.cpp`.
 - The hybrid models (`qwen35`: Qwen3.5 and Ternary Bonsai 2; `nemotron_h_moe`) keep a recurrent state next to the KV cache. `quintrit_session_reset` and a generation without `QUINTRIT_GENERATE_KEEP_CONTEXT` clear it. A session of such a model holds at most 32768 tokens, which `quintrit_model_info` reports as `context_length`.
 - `quintrit_model_open` is silent (it takes seconds to minutes to transcode the weights of a large model). Set `QUINTRIT_MODEL_OPEN_VERBOSE` in `quintrit_model_options_t::flags` to print progress lines to the standard output; unknown flag bits are rejected with `QUINTRIT_ERR_INVALID_ARGUMENT`.
 - `shape[0]` of a tensor is its innermost dimension, so a weight matrix is `[cols, rows]`.
-- Decoding with `temperature = 0` is deterministic and bit-identical for every kernel. Sampling with `temperature > 0` is reproducible for a fixed `seed`.
+- Decoding with `temperature = 0` is deterministic and bit-identical across all CPU kernels on the same operating system, and on an NVIDIA GPU when `QUINTRIT_GPU_EXACT` (`exact = true` in C++) is set (default GPU `Fast` mode is deterministic while using F32 Flash-Decoding attention). Sampling with `temperature > 0` is reproducible for a fixed `seed`.
 - A model runs on `SIMD32` or `AVX512` (`AUTO` picks); the scalar kernel exists at the kernel level only.
 
 ## Tests
@@ -253,7 +253,7 @@ and the examples `generate_gpu.c` and `generate_gpu.cpp`.
 | `tests/ffi_kernel.rs` | pack / unpack / GEMV through the `extern "C"` functions against brute-force `int64` ground truth, for every usable kernel, many shapes (full tiles, remainder rows and columns, partial 160-trit blocks), thread counts, the full int8 range, and every error path |
 | `tests/ffi_gguf.rs` | a synthetic GGUF file (random ternary weights): listing, metadata, tensor conversion to every layout against the original trits and the format crate's transcoder, bad and randomly damaged files |
 | `tests/ffi_cuda.rs` | the GPU functions: `QUINTRIT_ERR_UNSUPPORTED` in a build without GPU support; with the feature `cuda`, the synthetic model on the GPU against the CPU (greedy and sampled text, several sessions, errors); skips without a supported GPU |
-| `tests/engine_gpu.rs` | with the feature `cuda`: every logit of the GPU decoder against the CPU decoder on the synthetic model, over its short context and over 1100 positions of a model with a context of 1280 (the split of the attended key-value axis into chunks) |
+| `tests/engine_gpu.rs` | with the feature `cuda`: every logit of the `Exact` GPU decoder against the CPU decoder on the synthetic model, over its short context and over 1100 positions of a model with a context of 1280 (the split of the attended key-value axis into chunks), plus tolerance checks of default `Fast` GPU mode against CPU logits |
 | `tests/ffi_runtime.rs` | the same synthetic model through the runtime API: tokenizer, greedy generation compared with `quintrit-runtime`'s own engine, streaming, stop sequences, context limits, sessions on several threads, `BUSY`, handle lifetimes, damaged models |
 | `tests/quiet_load.rs` | loading a model prints nothing to the standard output unless `QUINTRIT_MODEL_OPEN_VERBOSE` is set (the load runs in a child process whose output is captured) |
 | `tests/header_sync.rs` | `include/quintrit.h` against the Rust sources: exported functions with parameter and return types, `repr(C)` struct fields, constants, version; header structure (C99, include guard, `extern "C"`) |

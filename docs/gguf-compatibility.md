@@ -40,7 +40,7 @@ Feature flags such as **QK-Norm** (`blk.{l}.attn_q_norm.weight`, `blk.{l}.attn_k
 | `Q2_0` | Yes | Yes | `hidden_size % block_size == 0` (`64` or `128`) |
 | `I2_S` / `TQ1_0` / `TQ2_0` | `output.weight` only | `output.weight` only (`I2_S`) | 2D matrix; `I2_S` requires `cols % 128 == 0` |
 
-On the CPU, tied output weights (`output.weight` absent) reuse `token_embd.weight`. On the GPU, `F16` output heads apply F16-rounded `final_norm`, while `BF16`, `Q2_0`, `Q8_0`, `Q4_0`, and `Q6_K` heads keep F32 `rms_norm` to remain bit-identical to the CPU path.
+On the CPU, tied output weights (`output.weight` absent) reuse `token_embd.weight`. On the GPU in `Exact` mode (`--exact`), `F16` output heads apply F16-rounded `final_norm`, while `BF16`, `Q2_0`, `Q8_0`, `Q4_0`, and `Q6_K` heads keep F32 `rms_norm` to remain bit-identical to the CPU path (default `Fast` mode evaluates RMSNorm in F32 with `rsqrtf`).
 
 ### Dense Transformer Block Projections (`blk.{l}.attn_{q,k,v,output}.weight`, `ffn_{gate,up,down}.weight`)
 

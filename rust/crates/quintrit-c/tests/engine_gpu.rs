@@ -5,11 +5,16 @@
 mod common;
 
 use common::synth::*;
-use quintrit_runtime::{FinishReason, InferenceEngine, SamplingConfig};
+use quintrit_runtime::{FinishReason, GpuMode, InferenceEngine, SamplingConfig};
 
-/// A GPU engine for the model, or `None` (with a message) when this machine cannot run one.
+/// A GPU engine for the model in `Exact` mode (bit-identical reference), or `None` (with a message) when this machine cannot run one.
 fn gpu_engine(path: &std::path::Path) -> Option<InferenceEngine> {
-    match InferenceEngine::load_from_gguf_on_gpu(path, 0, None) {
+    gpu_engine_with_mode(path, GpuMode::Exact)
+}
+
+/// A GPU engine for the model in the requested `GpuMode`.
+fn gpu_engine_with_mode(path: &std::path::Path, mode: GpuMode) -> Option<InferenceEngine> {
+    match InferenceEngine::load_from_gguf_on_gpu_with_mode(path, 0, None, mode) {
         Ok(e) => Some(e),
         Err(msg) if msg.contains("CUDA driver") || msg.contains("unsupported GPU") || msg.contains("no GPU kernels") => {
             eprintln!("skipped: {msg}");
@@ -262,5 +267,36 @@ fn unsupported_models_are_rejected_with_a_reason() {
     if gpu_engine(&ok).is_some() {
         let err = InferenceEngine::load_from_gguf_on_gpu(&ok, 99, None).err().expect("device 99 does not exist");
         assert!(err.contains("does not exist"), "{err}");
+    }
+}
+
+#[test]
+fn fast_gpu_mode_is_close_to_cpu_logits_over_a_long_context() {
+    const CONTEXT_LONG: usize = 1280;
+    const POSITIONS: usize = 400;
+    let dir = TempDir::new("engine-gpu-fast-long");
+    let path = dir.path("model.gguf");
+    write_model_with_context(&path, 31, &Flaws::default(), CONTEXT_LONG);
+    let Some(mut gpu) = gpu_engine_with_mode(&path, GpuMode::Fast) else { return };
+    assert_eq!(gpu.gpu_mode(), Some(GpuMode::Fast));
+    let mut cpu = InferenceEngine::load_from_gguf(&path, 1, None).unwrap();
+
+    let (mut lc, mut lg) = (vec![0f32; VOCAB], vec![0f32; VOCAB]);
+    for pos in 0..POSITIONS {
+        let t = ((pos * 7919 + 13) % 256) as u32;
+        cpu.forward_token(t, pos, &mut lc).unwrap();
+        gpu.forward_token(t, pos, &mut lg).unwrap();
+        let (mut sq_diff, mut sq_ref, mut dot, mut sq_fast) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in lc.iter().zip(lg.iter()) {
+            let (fa, fb) = (a as f64, b as f64);
+            let d = fa - fb;
+            sq_diff += d * d;
+            sq_ref += fa * fa;
+            sq_fast += fb * fb;
+            dot += fa * fb;
+        }
+        let rel_rms = if sq_ref > 0.0 { (sq_diff / sq_ref).sqrt() } else { sq_diff.sqrt() };
+        let cos_sim = if sq_ref > 0.0 && sq_fast > 0.0 { dot / (sq_ref.sqrt() * sq_fast.sqrt()) } else { 1.0 };
+        assert!(rel_rms < 1e-2 && cos_sim > 0.999, "fast GPU rel_rms={rel_rms} cos_sim={cos_sim} at pos {pos}");
     }
 }

@@ -324,29 +324,72 @@ impl InferenceEngine {
         Self::load_impl(gguf, num_threads, force_kernel, model_name_hint, None)
     }
 
-    /// Loads a model from a GGUF file onto NVIDIA GPU `ordinal` (feature `cuda`): the ternary weights are transcoded into the GPU layout while the file is
-    /// read, the KV cache lives on the device, and every token is computed on the GPU with results bit-identical to the CPU path. `context` bounds the
-    /// context window (default [`crate::gpu::DEFAULT_GPU_CONTEXT`], at most 7936 positions). Models the GPU decoder does not support return an error that
-    /// says why.
+    /// Loads a model from a GGUF file onto NVIDIA GPU `ordinal` (feature `cuda`) in [`crate::GpuMode::Fast`] (default).
+    /// `context` bounds the context window (default [`crate::gpu::DEFAULT_GPU_CONTEXT`], at most 7936 positions).
+    /// Models the GPU decoder does not support return an error that says why.
     #[cfg(feature = "cuda")]
     pub fn load_from_gguf_on_gpu<P: AsRef<Path>>(path: P, ordinal: usize, context: Option<usize>) -> Result<Self, String> {
-        let path_ref = path.as_ref();
-        progress!("==> Loading GGUF model for the GPU: {}", path_ref.display());
-        let gguf = GgufFile::open(path_ref).map_err(|e| e.to_string())?;
-        Self::load_impl(&gguf, 1, None, Some(&path_ref.to_string_lossy()), Some((ordinal, context, true)))
+        Self::load_from_gguf_on_gpu_with_mode(path, ordinal, context, crate::GpuMode::Fast)
     }
 
-    /// [`InferenceEngine::load_from_gguf_on_gpu`] for an already parsed GGUF structure.
+    /// [`InferenceEngine::load_from_gguf_on_gpu`] with an explicit [`crate::GpuMode`].
+    #[cfg(feature = "cuda")]
+    pub fn load_from_gguf_on_gpu_with_mode<P: AsRef<Path>>(
+        path: P,
+        ordinal: usize,
+        context: Option<usize>,
+        mode: crate::GpuMode,
+    ) -> Result<Self, String> {
+        let path_ref = path.as_ref();
+        progress!("==> Loading GGUF model for the GPU ({mode:?}): {}", path_ref.display());
+        let gguf = GgufFile::open(path_ref).map_err(|e| e.to_string())?;
+        Self::load_impl(&gguf, 1, None, Some(&path_ref.to_string_lossy()), Some((ordinal, context, true, mode)))
+    }
+
+    /// [`InferenceEngine::load_from_gguf_on_gpu`] for an already parsed GGUF structure in [`crate::GpuMode::Fast`].
     #[cfg(feature = "cuda")]
     pub fn load_from_parsed_gguf_on_gpu(gguf: &GgufFile, ordinal: usize, context: Option<usize>, model_name_hint: Option<&str>) -> Result<Self, String> {
-        Self::load_impl(gguf, 1, None, model_name_hint, Some((ordinal, context, true)))
+        Self::load_from_parsed_gguf_on_gpu_with_mode(gguf, ordinal, context, model_name_hint, crate::GpuMode::Fast)
     }
 
-    /// Loads only the weights onto the GPU: the engine has the tokenizer and the model description (and the embedding table) but no session, so
-    /// [`InferenceEngine::forward_token`] fails; the sessions are made from [`InferenceEngine::gpu_model`] by the host (the C API does).
+    /// [`InferenceEngine::load_from_parsed_gguf_on_gpu`] with an explicit [`crate::GpuMode`].
+    #[cfg(feature = "cuda")]
+    pub fn load_from_parsed_gguf_on_gpu_with_mode(
+        gguf: &GgufFile,
+        ordinal: usize,
+        context: Option<usize>,
+        model_name_hint: Option<&str>,
+        mode: crate::GpuMode,
+    ) -> Result<Self, String> {
+        Self::load_impl(gguf, 1, None, model_name_hint, Some((ordinal, context, true, mode)))
+    }
+
+    /// Loads only the weights onto the GPU in [`crate::GpuMode::Fast`]: the engine has the tokenizer and the model description (and the embedding table)
+    /// but no session, so [`InferenceEngine::forward_token`] fails; the sessions are made from [`InferenceEngine::gpu_model`] by the host (the C API does).
     #[cfg(feature = "cuda")]
     pub fn load_gpu_model_from_parsed_gguf(gguf: &GgufFile, ordinal: usize, context: Option<usize>, model_name_hint: Option<&str>) -> Result<Self, String> {
-        Self::load_impl(gguf, 1, None, model_name_hint, Some((ordinal, context, false)))
+        Self::load_gpu_model_from_parsed_gguf_with_mode(gguf, ordinal, context, model_name_hint, crate::GpuMode::Fast)
+    }
+
+    /// [`InferenceEngine::load_gpu_model_from_parsed_gguf`] with an explicit [`crate::GpuMode`].
+    #[cfg(feature = "cuda")]
+    pub fn load_gpu_model_from_parsed_gguf_with_mode(
+        gguf: &GgufFile,
+        ordinal: usize,
+        context: Option<usize>,
+        model_name_hint: Option<&str>,
+        mode: crate::GpuMode,
+    ) -> Result<Self, String> {
+        Self::load_impl(gguf, 1, None, model_name_hint, Some((ordinal, context, false, mode)))
+    }
+
+    /// GPU execution mode if the model runs on a GPU, or `None` on the CPU.
+    pub fn gpu_mode(&self) -> Option<crate::GpuMode> {
+        #[cfg(feature = "cuda")]
+        if let Some(g) = &self.gpu_model {
+            return Some(g.mode());
+        }
+        None
     }
 
     /// The weights on the GPU, if the model was loaded there.
@@ -489,8 +532,8 @@ impl InferenceEngine {
             return 1;
         }
         #[cfg(feature = "cuda")]
-        if self.gpu.is_some() {
-            return crate::gpu::PREFILL_CHUNK;
+        if let Some(gpu) = self.gpu.as_ref() {
+            return gpu.prefill_chunk_len();
         }
         crate::batch::CPU_PREFILL_CHUNK
     }
@@ -521,7 +564,7 @@ impl InferenceEngine {
                 // F16 embeddings pass raw half-precision rows directly.
                 let host_f32_emb = self.model.embedding_layer.is_some();
                 let (mut rows, mut rows_f32): (Vec<u16>, Vec<f32>) = (Vec::new(), Vec::new());
-                for chunk in tokens.chunks(crate::gpu::PREFILL_CHUNK) {
+                for chunk in tokens.chunks(gpu.prefill_chunk_len()) {
                     if let Some(emb) = &self.gpu_embedding {
                         rows_f32.resize(chunk.len() * hidden, 0.0);
                         for (row, &token_id) in rows_f32.chunks_exact_mut(hidden).zip(chunk) {
@@ -592,7 +635,7 @@ impl InferenceEngine {
         num_threads: usize,
         force_kernel: Option<TernaryKernelType>,
         model_name_hint: Option<&str>,
-        gpu_target: Option<(usize, Option<usize>, bool)>,
+        gpu_target: Option<(usize, Option<usize>, bool, crate::GpuMode)>,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         #[cfg(feature = "cuda")]
@@ -631,11 +674,11 @@ impl InferenceEngine {
         progress!("    [{:.2?}] tokenizer ready", t0.elapsed());
 
         let gpu_branch = gpu_target;
-        let (model, kv_cache) = if let Some((ordinal, limit, with_session)) = gpu_branch {
+        let (model, kv_cache) = if let Some((ordinal, limit, with_session, mode)) = gpu_branch {
             #[cfg(feature = "cuda")]
             {
-                progress!("==> Loading the model onto the GPU...");
-                let weights = std::sync::Arc::new(crate::gpu::GpuModel::load(gguf, &config, ordinal, limit)?);
+                progress!("==> Loading the model onto the GPU ({mode:?})...");
+                let weights = std::sync::Arc::new(crate::gpu::GpuModel::load_with_mode(gguf, &config, ordinal, limit, mode)?);
                 progress!("    [{:.2?}] weights on {}", t0.elapsed(), weights.device_name());
                 // A block-scaled embedding stays on the host and is dequantized row by row, as the CPU path does; an F16 one is kept as it is.
                 let hybrid_gpu = matches!(config.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe);
@@ -693,7 +736,7 @@ impl InferenceEngine {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = (ordinal, limit, with_session);
+                let _ = (ordinal, limit, with_session, mode);
                 return Err("this build has no GPU support (feature `cuda`)".to_string());
             }
         } else if matches!(config.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe) {

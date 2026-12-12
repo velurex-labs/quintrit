@@ -408,10 +408,24 @@ impl GpuSession {
         let b = self.hy.as_ref().expect("the buffers of a hybrid model");
         let st = &self.stream;
         let shared = prev.filter(|q| same_input(q, p));
+        if let Some(fh) = &self.model.fast_hybrid {
+            if let (Some(h), GWeights::Ternary(m)) = (&p.had, &p.w) {
+                if h.block >= 32 {
+                    if !shared.is_some_and(|q| matches!(q.w, GWeights::Ternary(_))) {
+                        fh.hadamard_q8_quant(st, 1, x, &b.qs, &b.ad, p.cols, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    }
+                    return w.kernels.gemv_into(st, m, &b.qs, &b.ad, out, out_off);
+                }
+            }
+        }
         let src = match &p.had {
             Some(h) => {
                 if shared.is_none() {
-                    w.hy.hadamard(st, x, &b.t, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    if let (Some(fh), true) = (&self.model.fast_hybrid, h.block >= 32) {
+                        fh.hadamard(st, 1, x, &b.t, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    } else {
+                        w.hy.hadamard(st, x, &b.t, p.cols, h.block, h.signs.as_deref(), h.perm)?;
+                    }
                 }
                 &b.t
             }
@@ -424,8 +438,14 @@ impl GpuSession {
                 }
                 w.kernels.gemv_into(st, m, &b.qs, &b.ad, out, out_off)
             }
-            GWeights::F32(m) => w.hy.gemv_f32(st, m, src, out, out_off, p.rows, p.cols),
-            GWeights::Bf16(m) => w.hy.gemv_bf16(st, m, src, out, out_off, p.rows, p.cols),
+            GWeights::F32(m) => match &self.model.fast_hybrid {
+                Some(fh) => fh.gemv_f32(st, 1, m, src, out, out_off, p.rows, p.rows, p.cols),
+                None => w.hy.gemv_f32(st, m, src, out, out_off, p.rows, p.cols),
+            },
+            GWeights::Bf16(m) => match &self.model.fast_hybrid {
+                Some(fh) => fh.gemv_bf16(st, 1, m, src, out, out_off, p.rows, p.rows, p.cols),
+                None => w.hy.gemv_bf16(st, m, src, out, out_off, p.rows, p.cols),
+            },
         }
     }
 
@@ -450,7 +470,11 @@ impl GpuSession {
         let rope_layout = RopeKvLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, rope_dims: model.rope_dims, mode, cache_len: self.context };
 
         for layer in &w.layers {
-            k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &q.xn, 0, 1, hidden, eps)?;
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &q.xn, 0, 1, hidden, eps)?;
+            } else {
+                k.rms_norm_rows(st, &b.h, 0, &layer.attn_norm, &q.xn, 0, 1, hidden, eps)?;
+            }
             match &layer.mixer {
                 GMixer::DeltaNet(m) => {
                     let l = m.layout;
@@ -458,46 +482,66 @@ impl GpuSession {
                     self.q35_proj(&m.z, Some(&m.qkv), &q.xn, &q.z, 0)?;
                     self.q35_proj(&m.beta, Some(&m.z), &q.xn, &q.beta_raw, 0)?;
                     self.q35_proj(&m.alpha, Some(&m.beta), &q.xn, &q.alpha_raw, 0)?;
-                    w.hy.gates(st, &q.beta_raw, &q.alpha_raw, &m.dt_bias, &m.a, &q.beta, &q.gate, l.v_heads)?;
-                    w.hy.conv(st, l, &q.pa, &q.conv_states[m.rec_index], &m.conv_w, &q.conv_out, &b.pos)?;
-                    w.hy.l2_norm(st, l, &q.conv_out, eps)?;
-                    w.hy.recurrence(st, l, &q.ssm_states[m.rec_index], &q.conv_out, &q.beta, &q.gate, &q.recur, &b.pos)?;
-                    w.hy.gated_norm(st, l, &q.recur, &m.norm, &q.z, &q.gated, eps)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.gdn_gates(st, 1, &q.beta_raw, &q.alpha_raw, &m.dt_bias, &m.a, &q.beta, &q.gate, l.v_heads)?;
+                        fh.gdn_conv(st, l, &q.pa, &q.conv_states[m.rec_index], &m.conv_w, &q.conv_out, &b.pos)?;
+                        fh.gdn_l2_norm(st, 1, l, &q.conv_out, eps)?;
+                        fh.gdn_recur(st, l, &q.ssm_states[m.rec_index], &q.conv_out, &q.beta, &q.gate, &q.recur, &b.pos)?;
+                        fh.gdn_gated_norm(st, 1, l, &q.recur, &m.norm, &q.z, &q.gated, eps)?;
+                    } else {
+                        w.hy.gates(st, &q.beta_raw, &q.alpha_raw, &m.dt_bias, &m.a, &q.beta, &q.gate, l.v_heads)?;
+                        w.hy.conv(st, l, &q.pa, &q.conv_states[m.rec_index], &m.conv_w, &q.conv_out, &b.pos)?;
+                        w.hy.l2_norm(st, l, &q.conv_out, eps)?;
+                        w.hy.recurrence(st, l, &q.ssm_states[m.rec_index], &q.conv_out, &q.beta, &q.gate, &q.recur, &b.pos)?;
+                        w.hy.gated_norm(st, l, &q.recur, &m.norm, &q.z, &q.gated, eps)?;
+                    }
                     self.q35_proj(&m.out, None, &q.gated, &q.mix, 0)?;
                 }
                 GMixer::Attention(m) => {
                     self.q35_proj(&m.q, None, &q.xn, &q.pa, 0)?;
                     self.q35_proj(&m.k, Some(&m.q), &q.xn, &q.qkv, q_dim)?;
                     self.q35_proj(&m.v, Some(&m.k), &q.xn, &q.qkv, q_dim + kv_dim)?;
-                    k.rms_norm_strided(st, &q.pa, 0, 2 * hd, &m.q_norm, &q.qkv, 0, hd, nq, hd, eps)?;
-                    k.rms_norm_rows(st, &q.qkv, q_dim, &m.k_norm, &q.qkv, q_dim, nkv, hd, eps)?;
+                    if let Some(fk) = &model.fast_q2 {
+                        fk.rms_norm_strided(st, &q.pa, 0, &m.q_norm, &q.qkv, 0, nq, hd, 2 * hd, hd, 0, eps)?;
+                        fk.rms_norm_rows(st, &q.qkv, q_dim, &m.k_norm, &q.qkv, q_dim, nkv, hd, eps)?;
+                    } else {
+                        k.rms_norm_strided(st, &q.pa, 0, 2 * hd, &m.q_norm, &q.qkv, 0, hd, nq, hd, eps)?;
+                        k.rms_norm_rows(st, &q.qkv, q_dim, &m.k_norm, &q.qkv, q_dim, nkv, hd, eps)?;
+                    }
                     k.rope_kv(st, rope_layout, &q.qkv, &model.cos_sin, &b.pos, &b.q, &self.k_cache[m.attn_index], &self.v_cache[m.attn_index])?;
-                    model.layer.attention_f32(
-                        st,
-                        attn_layout,
-                        model.attn_scale,
-                        &self.k_cache[m.attn_index],
-                        &self.v_cache[m.attn_index],
-                        &b.q,
-                        &b.attn,
-                        &b.pos,
-                        &b.attn_ws,
-                    )?;
-                    w.hy.attention_gate(st, &b.attn, &q.pa, nq, hd)?;
+                    self.enqueue_attention(attn_layout, true, &self.k_cache[m.attn_index], &self.v_cache[m.attn_index], &b.q, &b.attn)?;
+                    if let Some(fh) = &model.fast_hybrid {
+                        fh.attn_gate(st, 1, &b.attn, &q.pa, nq, hd)?;
+                    } else {
+                        w.hy.attention_gate(st, &b.attn, &q.pa, nq, hd)?;
+                    }
                     self.q35_proj(&m.o, None, &b.attn, &q.mix, 0)?;
                 }
             }
             k.add(st, &b.h, &q.mix, hidden)?;
-            k.rms_norm_rows(st, &b.h, 0, &layer.post_norm, &q.xn, 0, 1, hidden, eps)?;
+            if let Some(fk) = &model.fast_q2 {
+                fk.rms_norm_rows(st, &b.h, 0, &layer.post_norm, &q.xn, 0, 1, hidden, eps)?;
+            } else {
+                k.rms_norm_rows(st, &b.h, 0, &layer.post_norm, &q.xn, 0, 1, hidden, eps)?;
+            }
             self.q35_proj(&layer.gate_up, None, &q.xn, &q.gu, 0)?;
-            k.swiglu(st, &q.gu, &q.inter, inter)?;
-            self.q35_proj(&layer.down, None, &q.inter, &q.mix, 0)?;
+            if let (Some(fk), None, GWeights::Ternary(m)) = (&model.fast_q2, &layer.down.had, &layer.down.w) {
+                fk.act_q8_quant(st, &q.gu, &q.qs, &q.ad, 1, inter, inter, 1)?;
+                w.kernels.gemv_into(st, m, &q.qs, &q.ad, &q.mix, 0)?;
+            } else {
+                k.swiglu(st, &q.gu, &q.inter, inter)?;
+                self.q35_proj(&layer.down, None, &q.inter, &q.mix, 0)?;
+            }
             k.add(st, &b.h, &q.mix, hidden)?;
         }
         if !head {
             return Ok(());
         }
-        k.rms_norm_rows(st, &b.h, 0, &w.out_norm, &q.xn, 0, 1, hidden, eps)?;
+        if let Some(fk) = &model.fast_q2 {
+            fk.rms_norm_rows(st, &b.h, 0, &w.out_norm, &q.xn, 0, 1, hidden, eps)?;
+        } else {
+            k.rms_norm_rows(st, &b.h, 0, &w.out_norm, &q.xn, 0, 1, hidden, eps)?;
+        }
         self.q35_proj(&w.head, None, &q.xn, &b.logits, 0)
     }
 }

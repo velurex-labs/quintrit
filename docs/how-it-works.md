@@ -34,7 +34,12 @@ The complete definition and derivation are in [`velurex-encoding.md`](velurex-en
 
 ## Exact arithmetic
 
-The kernels work on the full `int8` activation range by splitting each activation as $x = 16 \cdot \text{hi} + \text{lo}$ and using fused tables. The results are identical, bit for bit, on AVX2, AVX-512 and ARM NEON, and on the GPU. The test suite compares every kernel with a brute-force product written in plain scalar code. See [`kernels.md`](kernels.md).
+The integer projection kernels work on the full `int8` activation range by splitting each activation as
+$x = 16 \cdot \text{hi} + \text{lo}$ and using fused tables. The projection results are identical, bit for bit, on AVX2,
+AVX-512 and ARM NEON, and on the integer GPU projections. On the CPU (on the same operating system) and in opt-in GPU
+`--exact` mode the full forward pass is bit-identical as well; default GPU `Fast` mode accelerates attention and `Q2_0`
+prefill while preserving output quality (see [`guides/gpu.md`](guides/gpu.md)). The test suite compares every kernel
+with a brute-force product written in plain scalar code. See [`kernels.md`](kernels.md).
 
 ## Where the speed comes from, and where it does not
 

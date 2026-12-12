@@ -271,6 +271,23 @@ extern "C" __global__ void __launch_bounds__(256) rms_norm_heads_batch(const flo
     for (int i = threadIdx.x; i < cols; i += blockDim.x) orow[i] = __fmul_rn(__fmul_rn(xr[i], scale), w[i]);
 }
 
+// Fast-mode RMSNorm of one head per block, with four warps and F32 accumulation.
+extern "C" __global__ void rms_norm_heads_fast_batch(const float* x, const float* __restrict__ w, float* out, int cols, float eps, int x_off,
+                                                      int head_stride, int token_stride) {
+    const size_t at = x_off + (size_t)blockIdx.y * token_stride + (size_t)blockIdx.x * head_stride;
+    __shared__ float red[4];
+    __shared__ float scale;
+    const int tid = threadIdx.x;
+    float sum = 0.f;
+    for (int i = tid; i < cols; i += 128) sum = fmaf(x[at + i], x[at + i], sum);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, o);
+    if ((tid & 31) == 0) red[tid >> 5] = sum;
+    __syncthreads();
+    if (tid == 0) scale = rsqrtf(((red[0] + red[1]) + (red[2] + red[3])) / (float)cols + eps);
+    __syncthreads();
+    for (int i = tid; i < cols; i += 128) out[at + i] = (x[at + i] * scale) * w[i];
+}
+
 // Rotary embedding and KV append of T tokens (rope_kv_f32 once per token, token t at position pos_dev[t]): qkv [T][(q_heads + 2 kv_heads) head_dim],
 // q_out [T][q_heads head_dim]. One block per token; the positions of a launch are distinct, so the cache writes do not overlap.
 extern "C" __global__ void __launch_bounds__(256) rope_kv_f32_batch(const float* __restrict__ qkv, const float* __restrict__ cs_all, const int* __restrict__ pos_dev,

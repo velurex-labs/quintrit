@@ -36,12 +36,13 @@ holds `quintrit-server`, an [HTTP server with an OpenAI-compatible API](docs/gui
 - **Reads the models you already have.** Standard GGUF files (`I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`) are loaded directly:
   BitNet b1.58, Falcon3 and Falcon-E, Llama 3 1.58, Qwen2, Qwen3-based Ternary Bonsai and Nemotron-H
   ([compatibility matrix](docs/gguf-compatibility.md)).
-- **Exact.** On the same operating system the results are bit-identical on AVX2, AVX-512, NEON and the GPU, and match
-  the reference implementations on that system token for token. Between Windows and Linux, whose math libraries differ,
-  the generated text can differ ([details](docs/kernels.md#reproducible-text)). A faster kernel never trades away
-  correctness.
+- **Exact on CPU, dual-mode on GPU.** On the CPU, results across AVX2, AVX-512, NEON and the portable kernel are
+  bit-identical on the same operating system and match the reference implementations token for token. On an NVIDIA GPU,
+  execution defaults to fast mode (`Fast`: Flash-Decoding F32 attention and INT8 Tensor-Core `Q2_0` prefill) for maximum
+  throughput while preserving model quality, and offers opt-in `--exact` (`Exact`) mode for bit-identical CPU parity
+  ([details](docs/kernels.md#reproducible-text)).
 - **Easy to embed.** One engine with a command-line tool, a Python package, a C library with a C++ wrapper, and Rust
-  crates. An optional NVIDIA GPU backend gives the same results.
+  crates. An optional NVIDIA GPU backend shares the same API with `--exact` parity verification.
 
 ## Use it in your code
 
@@ -138,7 +139,7 @@ Planned, in no particular order:
 - macOS and Apple silicon: tests, wheels, program archives and benchmarks.
 - A pre-tiled weight format with direct memory mapping, so that a model loads without conversion.
 - RISC-V (RVV 1.0): verification and benchmarks on real hardware (the inference kernels are implemented and verified in a Docker/QEMU emulator, not yet measured on physical RISC-V silicon).
-- Faster kernels for the block-scaled `Q2_0` models on the NVIDIA GPU, and further GPU backends.
+- Further GPU backends (Vulkan, Metal, AMD ROCm).
 - Energy per generated token on edge devices.
 - Hardware-level implementations (FPGA prototypes, ASIC designs) that use the division-free decoding.
 

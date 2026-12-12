@@ -22,15 +22,16 @@ mod qwen35;
 pub use prefill::PREFILL_CHUNK;
 
 use crate::config::{ActivationType, ModelConfig, Numerics, RopeConfig, RopeMode};
-use crate::ops::{f16_to_f32, rope_cache};
+use crate::GpuMode;
+use crate::ops::{f16_to_f32_slice, rope_cache};
 use quintrit_cuda::pack::{act_entries, interleave_rows, stack_rows};
 use std::sync::Arc;
 use quintrit_cuda::profile::Role;
 use quintrit_cuda::layer::Prefetch;
 use quintrit_cuda::{
-    Activation, AttentionLayout, AttentionWorkspace, BlockScaledKernels, BlockScaledMatrix, Device, DeviceBuffer, Gemv, Graph, GraphExec,
-    HybridKernels, LayerKernels, NemotronKernels, PinnedBuffer, Q4_0Matrix, Q6KMatrix, Q8Matrix, QuantKernels, RopeKvLayout, RopeLayout,
-    RopeMode as GpuRopeMode, Stream,
+    Activation, AttentionLayout, AttentionWorkspace, BlockScaledKernels, BlockScaledMatrix, Device, DeviceBuffer, FastAttentionKernels,
+    FastAttentionWorkspace, FastBlockScaledKernels, FastHybridKernels, FastPrefillQ2, Gemv, Graph, GraphExec, HybridKernels, LayerKernels,
+    NemotronKernels, PinnedBuffer, Q4_0Matrix, Q6KMatrix, Q8Matrix, QuantKernels, RopeKvLayout, RopeLayout, RopeMode as GpuRopeMode, Stream,
 };
 use quintrit_format::decoders::get_ternary_decoder;
 use quintrit_format::transcoder::transcode_to_planar;
@@ -74,6 +75,7 @@ struct GpuLayer {
 
 pub(super) enum GpuHead {
     F16(DeviceBuffer<u16>),
+    Q12(DeviceBuffer<i8>, DeviceBuffer<u8>, DeviceBuffer<u16>),
     Bf16(DeviceBuffer<u16>),
     Q2(BlockScaledMatrix),
     Q8(Q8Matrix),
@@ -102,7 +104,8 @@ struct Buffers {
     head_bsums: DeviceBuffer<i16>,
     logits: DeviceBuffer<f32>,
     pos: DeviceBuffer<i32>,
-    attn_ws: AttentionWorkspace,
+    attn_ws: Option<AttentionWorkspace>,
+    fast_attn_ws: Option<FastAttentionWorkspace>,
 }
 
 /// The weights of one model on one GPU: the ternary matrices in the GPU layout, the norms, the output head and the rotary table. Immutable once loaded,
@@ -130,12 +133,17 @@ pub struct GpuModel {
     prefill_layer: quintrit_cuda::PrefillLayer,
     prefill_q2: quintrit_cuda::PrefillQ2,
     prefill_hybrid: quintrit_cuda::PrefillHybrid,
+    fast_attn: Option<FastAttentionKernels>,
+    fast_q2: Option<FastBlockScaledKernels>,
+    fast_prefill_q2: Option<FastPrefillQ2>,
+    fast_hybrid: Option<FastHybridKernels>,
     device: Device,
     cfg: ModelConfig,
     rope_dims: usize,
     context: usize,
     attn_scale: f32,
     use_graph: bool,
+    mode: GpuMode,
 }
 
 /// One sequence on the GPU: a KV cache, the buffers of a token and the CUDA graph that replays it. Used by one thread at a time.
@@ -198,6 +206,72 @@ pub(super) fn check_gpu_table_type(gguf: &GgufFile, name: &str, hidden: usize) -
             Ok(())
         }
         other => Err(format!("{name} has tensor type {other}, which the GPU decoder does not support")),
+    }
+}
+
+/// Packs F16 weights into 8-bit codes and signed 4-bit residuals with one F16 scale per 32 weights.
+fn pack_q12(weights: &[u16]) -> Option<(Vec<i8>, Vec<u8>, Vec<u16>)> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    if !weights.len().is_multiple_of(32) {
+        return None;
+    }
+    const BLOCKS: usize = 4096;
+    let unrepresentable = AtomicBool::new(false);
+    let mut qs = vec![0i8; weights.len()];
+    let mut rs = vec![0u8; weights.len() / 2];
+    let mut scales = vec![0u16; weights.len() / 32];
+    qs.par_chunks_mut(32 * BLOCKS)
+        .zip(rs.par_chunks_mut(16 * BLOCKS))
+        .zip(scales.par_chunks_mut(BLOCKS))
+        .zip(weights.par_chunks(32 * BLOCKS))
+        .for_each(|(((qc, rc), sc), wc)| {
+            for (block_index, block) in wc.chunks_exact(32).enumerate() {
+                if block.iter().any(|&v| v & 0x7c00 == 0x7c00) {
+                    unrepresentable.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let max = block.iter().map(|&v| crate::ops::f16_to_f32(v).abs()).fold(0.0f32, f32::max);
+                let bits = crate::ops::f32_to_f16(max / 127.0);
+                let d = crate::ops::f16_to_f32(bits);
+                if max > 0.0 && d == 0.0 {
+                    unrepresentable.store(true, Ordering::Relaxed);
+                    return;
+                }
+                sc[block_index] = bits;
+                let mut lo = 0u8;
+                for (i, &v) in block.iter().enumerate() {
+                    let v = crate::ops::f16_to_f32(v);
+                    let u = if d > 0.0 { v / d } else { 0.0 };
+                    let q = u.round().clamp(-127.0, 127.0) as i32;
+                    let r = ((u - q as f32) * 16.0).round().clamp(-8.0, 7.0) as i32;
+                    qc[block_index * 32 + i] = q as i8;
+                    let nib = (r + 8) as u8;
+                    if i % 2 == 0 { lo = nib; } else { rc[block_index * 16 + i / 2] = lo | (nib << 4); }
+                }
+            }
+        });
+    (!unrepresentable.load(Ordering::Relaxed)).then_some((qs, rs, scales))
+}
+
+#[cfg(test)]
+mod q12_tests {
+    use super::pack_q12;
+    use crate::ops::{f16_to_f32, f32_to_f16};
+
+    #[test]
+    fn packed_values_reconstruct_and_unrepresentable_blocks_fall_back() {
+        let weights: Vec<u16> = (0..96).map(|i| f32_to_f16((i as f32 - 40.0) / 37.0)).collect();
+        let (qs, rs, scales) = pack_q12(&weights).unwrap();
+        for i in 0..weights.len() {
+            let nib = if i % 2 == 0 { rs[i / 2] & 15 } else { rs[i / 2] >> 4 };
+            let d = f16_to_f32(scales[i / 32]);
+            let reconstructed = d * (qs[i] as f32 + (nib as i32 - 8) as f32 / 16.0);
+            assert!((reconstructed - f16_to_f32(weights[i])).abs() <= d * 0.07 + 1e-7, "weight {i}");
+        }
+        assert!(pack_q12(&[0x7c00; 32]).is_none());
+        assert!(pack_q12(&[1; 32]).is_none());
+        assert!(pack_q12(&[0; 31]).is_none());
     }
 }
 
@@ -359,8 +433,13 @@ impl GpuModel {
         Ok(())
     }
 
-    /// Loads the model onto GPU `ordinal`. `limit` bounds the context window (see [`GpuModel::context_for`]).
+    /// Loads the model onto GPU `ordinal` in [`GpuMode::Fast`] (default). `limit` bounds the context window (see [`GpuModel::context_for`]).
     pub fn load(gguf: &GgufFile, config: &ModelConfig, ordinal: usize, limit: Option<usize>) -> Result<GpuModel, String> {
+        Self::load_with_mode(gguf, config, ordinal, limit, GpuMode::Fast)
+    }
+
+    /// Loads the model onto GPU `ordinal` with the requested [`GpuMode`]. `limit` bounds the context window (see [`GpuModel::context_for`]).
+    pub fn load_with_mode(gguf: &GgufFile, config: &ModelConfig, ordinal: usize, limit: Option<usize>, mode: GpuMode) -> Result<GpuModel, String> {
         Self::check_supported(config, gguf)?;
         let device = Device::open(ordinal).map_err(err)?;
         let gemv = Gemv::new(&device).map_err(err)?;
@@ -422,7 +501,21 @@ impl GpuModel {
         } else {
             let out_norm = upload_f32("output_norm.weight")?;
             let head_name = if gguf.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
-            (out_norm, Some(load_gpu_head(&device, gguf, head_name, config.vocab_size, hidden)?))
+            // These are the geometries for which the compressed head passed the quality and performance gates.
+            let supported_shape = (config.architecture == crate::config::ModelArchitecture::BitNet && hidden == 2560 && config.vocab_size == 128256 && config.num_hidden_layers == 30)
+                || (config.architecture == crate::config::ModelArchitecture::Falcon3 && hidden == 3072 && config.vocab_size == 131072 && config.num_hidden_layers == 40);
+            let can_compress = gguf.tensors.get(head_name).is_some_and(|t| t.tensor_type == GGML_TYPE_F16 && t.shape.as_slice() == [hidden, config.vocab_size]);
+            let head = if mode == GpuMode::Fast && supported_shape && can_compress {
+                let weights = gguf.get_tensor_f16(head_name).ok_or_else(|| format!("Missing {head_name}"))?;
+                if let Some((qs, rs, scales)) = pack_q12(weights) {
+                    GpuHead::Q12(device.upload(&qs).map_err(err)?, device.upload(&rs).map_err(err)?, device.upload(&scales).map_err(err)?)
+                } else {
+                    load_gpu_head(&device, gguf, head_name, config.vocab_size, hidden)?
+                }
+            } else {
+                load_gpu_head(&device, gguf, head_name, config.vocab_size, hidden)?
+            };
+            (out_norm, Some(head))
         };
         let active_head = q2_weights.as_ref().map(|w| &w.head).or(head.as_ref());
         let hy_k = if matches!(active_head, Some(GpuHead::Bf16(_))) { Some(HybridKernels::new(&device).map_err(err)?) } else { None };
@@ -444,6 +537,20 @@ impl GpuModel {
         table.push(0.0);
         let cos_sin = device.upload(&table).map_err(err)?;
 
+        let (fast_attn, fast_q2, fast_prefill_q2, fast_hybrid) = if mode == GpuMode::Fast {
+            let need_fast_hy = hybrid_weights.is_some()
+                || nemotron_weights.is_some()
+                || matches!(active_head, Some(GpuHead::Bf16(_)) | Some(GpuHead::Q8(_)));
+            (
+                Some(FastAttentionKernels::new(&device).map_err(err)?),
+                Some(FastBlockScaledKernels::new(&device).map_err(err)?),
+                if block_scaled { Some(FastPrefillQ2::new(&device).map_err(err)?) } else { None },
+                if need_fast_hy { Some(FastHybridKernels::new(&device).map_err(err)?) } else { None },
+            )
+        } else {
+            (None, None, None, None)
+        };
+
         Ok(GpuModel {
             layers,
             q2: q2_weights,
@@ -462,13 +569,28 @@ impl GpuModel {
             prefill_layer: quintrit_cuda::PrefillLayer::new(&device).map_err(err)?,
             prefill_q2: quintrit_cuda::PrefillQ2::new(&device).map_err(err)?,
             prefill_hybrid: quintrit_cuda::PrefillHybrid::new(&device).map_err(err)?,
+            fast_attn,
+            fast_q2,
+            fast_prefill_q2,
+            fast_hybrid,
             device,
             cfg: config.clone(),
             rope_dims,
             context,
             attn_scale: 1.0 / (hd as f32).sqrt(),
             use_graph: std::env::var("QUINTRIT_CUDA_GRAPH").map(|v| v != "0").unwrap_or(true),
+            mode,
         })
+    }
+
+    /// Execution mode of this GPU model ([`GpuMode::Fast`] or [`GpuMode::Exact`]).
+    pub fn mode(&self) -> GpuMode {
+        self.mode
+    }
+
+    /// True when this GPU model runs in [`GpuMode::Exact`] (bit-identical to the CPU path).
+    pub fn is_exact(&self) -> bool {
+        self.mode == GpuMode::Exact
     }
 
     /// The largest context window a session of this model can have (a multiple of 256, or the model's maximum below 256).
@@ -545,7 +667,16 @@ impl GpuModel {
             head_bsums: device.alloc_zeroed((hidden / 256).max(1) * 16).map_err(err)?,
             logits: device.alloc_zeroed(config.vocab_size).map_err(err)?,
             pos: device.alloc_zeroed(1).map_err(err)?,
-            attn_ws: AttentionWorkspace::new(device, config.num_attention_heads, config.head_dim).map_err(err)?,
+            attn_ws: if self.mode == GpuMode::Exact {
+                Some(AttentionWorkspace::new(device, config.num_attention_heads, config.head_dim).map_err(err)?)
+            } else {
+                None
+            },
+            fast_attn_ws: if self.mode == GpuMode::Fast {
+                Some(FastAttentionWorkspace::new(device, config.num_attention_heads, config.head_dim).map_err(err)?)
+            } else {
+                None
+            },
         };
         let q2 = match &self.q2 {
             Some(w) => {
@@ -601,6 +732,71 @@ impl GpuSession {
         let mut logits = vec![0f32; self.model.cfg.vocab_size];
         self.forward_f32(embedding, pos, &mut logits)?;
         self.time_graph(blocks, iterations)
+    }
+
+    /// Runs single-token attention in the model's [`GpuMode`] (`fast_attn` in `Fast`, bit-exact `layer.attention[_f32]` in `Exact`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_attention(
+        &self,
+        layout: AttentionLayout,
+        f32_values: bool,
+        k_cache: &DeviceBuffer<u16>,
+        v_cache: &DeviceBuffer<u16>,
+        q: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+    ) -> quintrit_cuda::Result<()> {
+        if let (Some(fa), Some(ws)) = (&self.model.fast_attn, &self.buf.fast_attn_ws) {
+            fa.attention(&self.stream, layout, self.model.attn_scale, k_cache, v_cache, q, out, &self.buf.pos, ws)
+        } else {
+            let ws = self.buf.attn_ws.as_ref().expect("exact attention workspace");
+            if f32_values {
+                self.model.layer.attention_f32(&self.stream, layout, self.model.attn_scale, k_cache, v_cache, q, out, &self.buf.pos, ws)
+            } else {
+                self.model.layer.attention(&self.stream, layout, self.model.attn_scale, k_cache, v_cache, q, out, &self.buf.pos, ws)
+            }
+        }
+    }
+
+    /// Runs single-token Flash-Decoding attention fusing `Q8_0` quantization directly into `(qs, d)` (`GpuMode::Fast` only).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_attention_q8(
+        &self,
+        layout: AttentionLayout,
+        k_cache: &DeviceBuffer<u16>,
+        v_cache: &DeviceBuffer<u16>,
+        q: &DeviceBuffer<f32>,
+        qs: &DeviceBuffer<i8>,
+        d: &DeviceBuffer<f32>,
+    ) -> quintrit_cuda::Result<()> {
+        let fa = self.model.fast_attn.as_ref().expect("fast_attn loaded for Fast mode");
+        let ws = self.buf.fast_attn_ws.as_ref().expect("fast_attn_ws allocated for Fast mode");
+        fa.attention_q8(&self.stream, layout, self.model.attn_scale, k_cache, v_cache, q, qs, d, &self.buf.pos, ws)
+    }
+
+    /// Runs batched prompt attention in the model's [`GpuMode`] (`fast_attn.attention_batch` in `Fast`, `prefill_layer.attention[_f32]` in `Exact`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn enqueue_attention_batch(
+        &self,
+        tokens: usize,
+        layout: AttentionLayout,
+        f32_values: bool,
+        k_cache: &DeviceBuffer<u16>,
+        v_cache: &DeviceBuffer<u16>,
+        q: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+        pos: &DeviceBuffer<i32>,
+        exact_ws: Option<&quintrit_cuda::AttentionBatchWorkspace>,
+    ) -> quintrit_cuda::Result<()> {
+        if let Some(fa) = &self.model.fast_attn {
+            fa.attention_batch(&self.stream, tokens, layout, self.model.attn_scale, k_cache, v_cache, q, out, pos)
+        } else {
+            let ws = exact_ws.expect("exact batch attention workspace");
+            if f32_values {
+                self.model.prefill_layer.attention_f32(&self.stream, tokens, layout, self.model.attn_scale, k_cache, v_cache, q, out, pos, ws)
+            } else {
+                self.model.prefill_layer.attention(&self.stream, tokens, layout, self.model.attn_scale, k_cache, v_cache, q, out, pos, ws)
+            }
+        }
     }
 
     /// Records the device work of one token, whichever kind of model it is.
@@ -677,8 +873,15 @@ impl GpuSession {
             rope.mode
         };
 
+        let rq = |x: &DeviceBuffer<f32>, gamma: Option<&DeviceBuffer<f32>>, act: &DeviceBuffer<i8>, sum: &DeviceBuffer<i32>, cols: usize, res: Option<(&DeviceBuffer<i32>, f32)>, pf| -> quintrit_cuda::Result<()> {
+            if let Some(fk) = &self.model.fast_q2 {
+                fk.rms_quant(st, x, gamma, act, sum, &b.act_scale, cols, eps, res, pf)
+            } else {
+                self.model.layer.rms_quant(st, x, gamma, act, sum, &b.act_scale, cols, eps, res, pf)
+            }
+        };
         let pf_qkv = |l: usize| self.prefetch(&self.model.layers[l].qkv, rows, hidden);
-        self.model.layer.rms_quant(st, &b.h, Some(&self.model.layers[0].attn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, None, pf_qkv(0))?;
+        rq(&b.h, Some(&self.model.layers[0].attn_norm), &b.act, &b.act_sum, hidden, None, pf_qkv(0))?;
         for (l, w) in self.model.layers.iter().enumerate() {
             if w.q_norm.is_some() || w.qkv_bias.is_some() {
                 let cfg = self.model.gemv.profile().config(Role::QkvRope, rows as u32)?;
@@ -719,28 +922,24 @@ impl GpuSession {
                     }
                 }
             }
-            if c.numerics == Numerics::LlamaCpp {
-                self.model.layer.attention_f32(st, attn_layout, self.model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.attn_ws)?;
-            } else {
-                self.model.layer.attention(st, attn_layout, self.model.attn_scale, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn, &b.pos, &b.attn_ws)?;
-            }
-            self.model.layer.rms_quant(st, &b.attn, w.attn_sub_norm.as_ref(), &b.act, &b.act_sum, &b.act_scale, q_dim, eps, None, self.prefetch(&w.o, hidden, q_dim))?;
+            self.enqueue_attention(attn_layout, c.numerics == Numerics::LlamaCpp, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn)?;
+            rq(&b.attn, w.attn_sub_norm.as_ref(), &b.act, &b.act_sum, q_dim, None, self.prefetch(&w.o, hidden, q_dim))?;
             self.model.gemv.plain(st, Role::Output, hidden, q_dim, &w.o, &b.act, &b.act_sum, &b.o_out)?;
             if let Some(ob) = &w.o_bias {
                 self.model.quant_k.residual_add_bias(st, &b.h, &b.o_out, &b.act_scale, w.ws.o, ob, hidden, 1)?;
-                self.model.layer.rms_quant(st, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, None, self.prefetch(&w.gate_up, 2 * inter, hidden))?;
+                rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, None, self.prefetch(&w.gate_up, 2 * inter, hidden))?;
             } else {
-                self.model.layer.rms_quant(st, &b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, Some((&b.o_out, w.ws.o)), self.prefetch(&w.gate_up, 2 * inter, hidden))?;
+                rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, Some((&b.o_out, w.ws.o)), self.prefetch(&w.gate_up, 2 * inter, hidden))?;
             }
             let par = l & 1;
             self.model.gemv.gated(st, 2 * inter, hidden, &w.gate_up, &b.act, &b.act_sum, &b.act_scale, (w.ws.gate, w.ws.up), activation, &b.v, &b.cells, par, &b.sum_ff)?;
             match &w.ffn_sub_norm {
-                Some(sub) => self.model.layer.rms_quant(st, &b.v, Some(sub), &b.act_ff, &b.sum_ff, &b.act_scale, inter, eps, None, self.prefetch(&w.down, hidden, inter))?,
+                Some(sub) => rq(&b.v, Some(sub), &b.act_ff, &b.sum_ff, inter, None, self.prefetch(&w.down, hidden, inter))?,
                 None => self.model.layer.quant_cells(st, &b.v, &b.act_ff, &b.sum_ff, &b.act_scale, &b.cells, par, inter, self.prefetch(&w.down, hidden, inter))?,
             }
             self.model.gemv.plain(st, Role::Down, hidden, inter, &w.down, &b.act_ff, &b.sum_ff, &b.down_out)?;
             if l + 1 < n {
-                self.model.layer.rms_quant(st, &b.h, Some(&self.model.layers[l + 1].attn_norm), &b.act, &b.act_sum, &b.act_scale, hidden, eps, Some((&b.down_out, w.ws.down)), pf_qkv(l + 1))?;
+                rq(&b.h, Some(&self.model.layers[l + 1].attn_norm), &b.act, &b.act_sum, hidden, Some((&b.down_out, w.ws.down)), pf_qkv(l + 1))?;
             } else {
                 self.model.layer.residual_add(st, &b.h, &b.down_out, &b.act_scale, w.ws.down, hidden)?;
             }
@@ -759,23 +958,53 @@ impl GpuSession {
         let c = &self.model.cfg;
         let (hidden, vocab, eps) = (c.hidden_size, c.vocab_size, c.rms_norm_eps);
         match gpu_head {
+            GpuHead::Q12(qs, rs, scales) => {
+                let fk = self.model.fast_q2.as_ref().expect("compressed head requires fast mode");
+                fk.final_norm(st, &b.h, out_norm, &b.xn, hidden, eps)?;
+                fk.lm_head_q12(st, qs, rs, scales, &b.xn, &b.logits, vocab, hidden)
+            }
             GpuHead::F16(w) => {
-                self.model.layer.final_norm(st, &b.h, out_norm, &b.xn, hidden, eps)?;
-                self.model.layer.lm_head(st, w, &b.xn, &b.logits, vocab, hidden)
+                if let Some(fk) = &self.model.fast_q2 {
+                    fk.final_norm(st, &b.h, out_norm, &b.xn, hidden, eps)?;
+                    fk.lm_head(st, w, &b.xn, &b.logits, vocab, hidden)
+                } else {
+                    self.model.layer.final_norm(st, &b.h, out_norm, &b.xn, hidden, eps)?;
+                    self.model.layer.lm_head(st, w, &b.xn, &b.logits, vocab, hidden)
+                }
             }
             GpuHead::Bf16(w) => {
-                self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
-                self.model.hy_k.as_ref().expect("HybridKernels loaded for Bf16 head").gemv_bf16(st, w, &b.xn, &b.logits, 0, vocab, hidden)
+                if let Some(fk) = &self.model.fast_q2 {
+                    fk.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                } else {
+                    self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                }
+                if let Some(fh) = &self.model.fast_hybrid {
+                    fh.gemv_bf16(st, 1, w, &b.xn, &b.logits, 0, vocab, vocab, hidden)
+                } else {
+                    self.model.hy_k.as_ref().expect("HybridKernels loaded for Bf16 head").gemv_bf16(st, w, &b.xn, &b.logits, 0, vocab, hidden)
+                }
             }
             GpuHead::Q2(m) => {
-                self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                if let Some(fk) = &self.model.fast_q2 {
+                    fk.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                } else {
+                    self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                }
                 self.model.q2_k.quantize(st, &b.xn, &b.head_qs, &b.head_d, hidden)?;
                 self.model.q2_k.gemv(st, m, &b.head_qs, &b.head_d, &b.logits)
             }
             GpuHead::Q8(m) => {
-                self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                if let Some(fk) = &self.model.fast_q2 {
+                    fk.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                } else {
+                    self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
+                }
                 self.model.q2_k.quantize(st, &b.xn, &b.head_qs, &b.head_d, hidden)?;
-                self.model.nem_k.as_ref().expect("NemotronKernels loaded for Q8 head").gemv_q8(st, m, &b.head_qs, &b.head_d, &b.logits)
+                if let Some(fh) = &self.model.fast_hybrid {
+                    fh.gemv_q8(st, m, &b.head_qs, &b.head_d, &b.logits)
+                } else {
+                    self.model.nem_k.as_ref().expect("NemotronKernels loaded for Q8 head").gemv_q8(st, m, &b.head_qs, &b.head_d, &b.logits)
+                }
             }
             GpuHead::Q4_0(m) => {
                 self.model.q2_k.rms_norm_rows(st, &b.h, 0, out_norm, &b.xn, 0, 1, hidden, eps)?;
@@ -790,21 +1019,22 @@ impl GpuSession {
         }
     }
 
+    /// Writes the F16 embedding row into `self.emb_pin`.
+    fn write_f16_embedding(&mut self, embedding: &[u16]) -> Result<(), String> {
+        let hidden = self.model.cfg.hidden_size;
+        if embedding.len() != hidden {
+            return Err(format!("embedding row has {} values, expected {hidden}", embedding.len()));
+        }
+        f16_to_f32_slice(embedding, self.emb_pin.as_mut_slice());
+        Ok(())
+    }
+
     /// Computes the logits of the token whose F16 embedding row is `embedding` at position `pos` and stores them in `logits`.
     ///
     /// The positions `0..pos` must have been computed before (in order, as the CPU path does); positions are overwritten when a sequence is
     /// restarted or continued from a shorter prefix.
     pub fn forward(&mut self, embedding: &[u16], pos: usize, logits: &mut [f32]) -> Result<(), String> {
-        let hidden = self.model.cfg.hidden_size;
-        if embedding.len() != hidden {
-            return Err(format!("embedding row has {} values, expected {hidden}", embedding.len()));
-        }
-        if self.model.q2.is_some() || self.model.hybrid.is_some() || self.model.nemotron.is_some() {
-            return Err("a block-scaled model takes the embedding as F32 values (GpuSession::forward_f32)".into());
-        }
-        for (o, &e) in self.emb_pin.as_mut_slice().iter_mut().zip(embedding) {
-            *o = f16_to_f32(e);
-        }
+        self.write_f16_embedding(embedding)?;
         self.run(pos, Some(logits))
     }
 
@@ -821,16 +1051,7 @@ impl GpuSession {
     /// [`GpuSession::forward`] for a prompt position whose logits nobody reads: the final norm, the vocabulary projection and the copy of the logits
     /// are left out (the cache it writes is the same).
     pub fn prefill(&mut self, embedding: &[u16], pos: usize) -> Result<(), String> {
-        let hidden = self.model.cfg.hidden_size;
-        if embedding.len() != hidden {
-            return Err(format!("embedding row has {} values, expected {hidden}", embedding.len()));
-        }
-        if self.model.q2.is_some() || self.model.hybrid.is_some() || self.model.nemotron.is_some() {
-            return Err("a block-scaled model takes the embedding as F32 values (GpuSession::prefill_f32)".into());
-        }
-        for (o, &e) in self.emb_pin.as_mut_slice().iter_mut().zip(embedding) {
-            *o = f16_to_f32(e);
-        }
+        self.write_f16_embedding(embedding)?;
         self.run(pos, None)
     }
 
@@ -958,6 +1179,11 @@ impl GpuDecoder {
     /// See [`GpuSession::batched_prefill_supported`].
     pub fn batched_prefill_supported(&self) -> bool {
         self.session.batched_prefill_supported()
+    }
+
+    /// See [`GpuSession::prefill_chunk_len`].
+    pub fn prefill_chunk_len(&self) -> usize {
+        self.session.prefill_chunk_len()
     }
 
     /// See [`GpuSession::prefill_piece_tokens`].

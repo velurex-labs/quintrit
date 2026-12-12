@@ -89,8 +89,8 @@ next turn: pass `stop="###"` there.
 progress. Errors are exceptions: `quintrit.QuintritError` and its subclasses (a malformed GGUF file, an unsupported
 kernel, an invalid argument).
 
-On an NVIDIA GPU load the model with `quintrit.Model.load("model.gguf", device="cuda")` in a package built with GPU support; everything
-else stays the same ([`gpu.md`](gpu.md)).
+On an NVIDIA GPU load the model with `quintrit.Model.load("model.gguf", device="cuda")` in a package built with GPU support
+(defaults to `Fast` mode; pass `exact=True` for bit-identical `Exact` mode); everything else stays the same ([`gpu.md`](gpu.md)).
 
 ## Examples
 

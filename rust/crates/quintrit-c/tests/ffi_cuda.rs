@@ -90,7 +90,7 @@ fn gpu_model_generates_the_same_text_as_the_cpu_model() {
     let path = dir.path("model.gguf");
     write_model(&path, 11, &Flaws::default());
     let cpu = open_cpu(&path);
-    let opts = GpuOptions { struct_size: size_of::<GpuOptions>() as u32, device_index: index, context_length: 0, flags: 0 };
+    let opts = GpuOptions { struct_size: size_of::<GpuOptions>() as u32, device_index: index, context_length: 0, flags: QUINTRIT_GPU_EXACT };
     let p = cstr(path.to_str().unwrap());
     let mut gpu: *mut ModelHandle = null_mut();
     expect_status(unsafe { quintrit_model_open_gpu(p.as_ptr(), &opts, &mut gpu) }, QUINTRIT_OK);

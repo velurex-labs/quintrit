@@ -16,8 +16,8 @@ fn check_len<T: Copy>(b: &DeviceBuffer<T>, need: usize, what: &str) -> Result<()
 
 /// A `Q8_0` matrix on the device: int8 codes `[rows][cols]` and one F16 scale per 32 values.
 pub struct Q8Matrix {
-    qs: DeviceBuffer<i8>,
-    scales: DeviceBuffer<u16>,
+    pub(crate) qs: DeviceBuffer<i8>,
+    pub(crate) scales: DeviceBuffer<u16>,
     rows: usize,
     cols: usize,
 }
@@ -134,6 +134,7 @@ pub struct NemotronKernels {
     swiglu2: Function,
     kv_append: Function,
     route: Function,
+    route_fast: Function,
     gemv_moe: Function,
     relu_sqr: Function,
     combine: Function,
@@ -151,6 +152,7 @@ impl NemotronKernels {
             swiglu2: module.function("swiglu2")?,
             kv_append: module.function("kv_append_f32")?,
             route: module.function("moe_route")?,
+            route_fast: module.function("moe_route_fast")?,
             gemv_moe: module.function("gemv_q2_moe")?,
             relu_sqr: module.function("relu_sqr")?,
             combine: module.function("moe_combine")?,
@@ -307,6 +309,25 @@ impl NemotronKernels {
         a.buf(logits).buf(bias).buf(chosen).buf(weights).push(n_experts as i32).push(n_used as i32).push(norm_weights as i32).push(weights_scale);
         // SAFETY: the arguments match `moe_route`.
         unsafe { self.route.launch(stream, (1, 1, 1), (32, 1, 1), 0, &a) }
+    }
+
+    /// Fast-mode parallel expert selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_fast(
+        &self, stream: &Stream, logits: &DeviceBuffer<f32>, bias: &DeviceBuffer<f32>, chosen: &DeviceBuffer<i32>, weights: &DeviceBuffer<f32>,
+        n_experts: usize, n_used: usize, norm_weights: bool, weights_scale: f32,
+    ) -> Result<()> {
+        if n_experts == 0 || n_experts > 256 || n_used == 0 || n_used > 16 || n_used > n_experts {
+            return Err(Error::InvalidArgument("the router supports up to 256 experts and 16 used experts".into()));
+        }
+        check_len(logits, n_experts, "router logits")?;
+        check_len(bias, n_experts, "selection bias")?;
+        check_len(chosen, n_used, "chosen experts")?;
+        check_len(weights, n_used, "expert weights")?;
+        let mut a = Args::new();
+        a.buf(logits).buf(bias).buf(chosen).buf(weights).push(n_experts as i32).push(n_used as i32).push(norm_weights as i32).push(weights_scale);
+        // SAFETY: the arguments match `moe_route_fast`.
+        unsafe { self.route_fast.launch(stream, (1, 1, 1), (256, 1, 1), 0, &a) }
     }
 
     /// The projection of the `n_used` selected experts: slot `s` multiplies the matrix of expert `chosen[s]` with the activations at `qs[s * qs_stride..]` /

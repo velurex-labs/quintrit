@@ -19,8 +19,9 @@ pip install quintrit
 ```
 
 PyPI has wheels for Linux x86-64 and AArch64 (glibc 2.28 or newer) and for Windows x86-64. They are `abi3` wheels: one
-wheel per platform works for every CPython from 3.9 on. NumPy is installed with the package. The wheels run on the CPU;
-a package for NVIDIA GPUs is built from source with the cargo feature `cuda` (see [Runtime](#runtime)).
+wheel per platform works for every CPython from 3.9 on. NumPy is installed with the package. **The PyPI wheels are
+CPU-only**; for NVIDIA GPU support, build from source with the cargo feature `cuda` (see
+[Build from source](#build-from-source)).
 
 On Linux the wheels need pip 20.3 or newer. An older pip (AlmaLinux 8 comes with 20.2) skips them and tries to build the
 package from source instead, so run `python -m pip install --upgrade pip` first. On other platforms pip builds the source
@@ -34,9 +35,14 @@ From the repository root; needs Rust 1.98 or newer (edition 2024; the NEON dot-p
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install maturin numpy pytest
 cd rust/crates/quintrit-py
-maturin develop --release        # builds the extension and installs it into the active environment
-pytest                           # runs the test suite (no model needed)
+maturin develop --release                    # CPU-only extension
+# maturin develop --release --features cuda  # with NVIDIA GPU support (needs CUDA Toolkit 13.x / 12.8)
+pytest                                       # runs the test suite (no model needed)
 ```
+
+For GPU builds, see [the GPU guide](../../../docs/guides/gpu.md) for CUDA requirements and environment variables. You can
+check whether the installed package has GPU support via `quintrit.cuda_built()` and list visible GPUs via
+`quintrit.cuda_devices()`.
 
 ## Quick start
 
@@ -133,7 +139,8 @@ model.chat([{"role": "user", "content": "Hello"}], max_tokens=32)
 * Use `kernel="quintrit"` or `kernel="quintrit_512"` in `Model.load` to force a kernel; all kernels give identical logits.
 * **NVIDIA GPU.** A package built with the cargo feature `cuda` (`maturin develop --release --features cuda`; needs the CUDA
   Toolkit 13.x to build) runs `I2_S` and block-scaled `Q2_0` models on a GPU of compute capability 8.0 or newer: `Model.load(path, device="cuda")`
-  (`"cuda:1"` for the second GPU, `context=2048` to bound the context window). Logits and text are bit-identical to the CPU.
+  (`"cuda:1"` for the second GPU, `context=2048` to bound the context window). GPU execution defaults to `Fast` mode; pass `exact=True`
+  for opt-in bit-identical `Exact` parity with the CPU.
   `quintrit.cuda_built()` tells whether the package has GPU support and `quintrit.cuda_devices()` lists the GPUs. `threads` and
   `kernel` do not apply on a GPU; errors from the GPU raise `quintrit.DeviceError`. See
   [the GPU guide](../../../docs/guides/gpu.md).
