@@ -47,7 +47,7 @@ extern "C" {
 /* ----------------------------------------------------------------------------------------------------------------- */
 
 #define QUINTRIT_VERSION_MAJOR 0
-#define QUINTRIT_VERSION_MINOR 4
+#define QUINTRIT_VERSION_MINOR 5
 #define QUINTRIT_VERSION_PATCH 0
 #define QUINTRIT_VERSION_STRING "0.5.0"
 
