@@ -12,6 +12,10 @@ use crate::ops::{
 use rayon::prelude::*;
 use std::sync::Arc;
 
+#[cfg(target_arch = "riscv64")]
+#[path = "quant_rvv.rs"]
+mod rvv;
+
 /// Weights per `Q8_0` and `Q4_0` block (`ggml` `QK8_0` / `QK4_0`).
 pub const QK_8_0: usize = 32;
 /// Weights per `Q6_K` and `Q8_K` super-block (`ggml` `QK_K`).
@@ -67,6 +71,12 @@ pub fn dot_q8_0(w: &[i8], wd: &[f32], a: &[i8], ad: &[f32]) -> f32 {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             // SAFETY: the dot-product extension is available; the lengths are checked above.
             return unsafe { dot_q8_0_neon(w, wd, a, ad) };
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::dot_q8_0_rvv(w, wd, a, ad) };
         }
     }
     dot_q8_0_scalar(w, wd, a, ad)
@@ -242,6 +252,12 @@ pub fn dot_q4_0_q8_0(w: &[u8], wd: &[f32], a: &[i8], ad: &[f32]) -> f32 {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             // SAFETY: the dot-product extension is available; the lengths are checked above.
             return unsafe { dot_q4_0_q8_0_neon(w, wd, a, ad) };
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::dot_q4_0_q8_0_rvv(w, wd, a, ad) };
         }
     }
     dot_q4_0_q8_0_scalar(w, wd, a, ad)
@@ -493,6 +509,12 @@ pub fn dot_q6_k_q8_k(
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             // SAFETY: the dot-product extension is available; the lengths are checked above.
             return unsafe { dot_q6_k_q8_k_neon(w_ql, w_qh, w_scales, w_d, a_qs, a_bsums, a_d) };
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::dot_q6_k_q8_k_rvv(w_ql, w_qh, w_scales, w_d, a_qs, a_bsums, a_d) };
         }
     }
     dot_q6_k_q8_k_scalar(w_ql, w_qh, w_scales, w_d, a_qs, a_bsums, a_d)

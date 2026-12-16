@@ -181,8 +181,8 @@ fn simd_dot_products_equal_their_definitions() {
     }
 }
 
-/// The SIMD paths of `Q8_0` quantization and of the Walsh-Hadamard transform (AVX-512 on x86-64) must give the bits
-/// of their definitions, including blocks with zeros, NaN, infinities and subnormal maxima.
+/// SIMD paths of `Q8_0` quantization and of the Walsh-Hadamard transform must give the bits of their definitions,
+/// including blocks with zeros, NaN, infinities and subnormal maxima.
 #[test]
 fn simd_q8_0_quantization_and_fwht_equal_their_definitions() {
     let mut r = Rng(7);
@@ -208,10 +208,18 @@ fn simd_q8_0_quantization_and_fwht_equal_their_definitions() {
     }
     for block in [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 4096] {
         let x: Vec<f32> = (0..3 * block).map(|_| r.next() * 5.0).collect();
-        let (mut a, mut b) = (x.clone(), x);
-        fwht_blocks(&mut a, block);
-        fwht_blocks_scalar(&mut b, block);
-        assert!(a.iter().zip(&b).all(|(u, v)| u.to_bits() == v.to_bits()), "fwht block {block}");
+        for special in [false, true] {
+            let mut input = x.clone();
+            if special {
+                for (i, value) in input.iter_mut().enumerate() {
+                    *value = [0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), -3.25][i % 7];
+                }
+            }
+            let (mut a, mut b) = (input.clone(), input);
+            fwht_blocks(&mut a, block);
+            fwht_blocks_scalar(&mut b, block);
+            assert!(a.iter().zip(&b).all(|(u, v)| u.to_bits() == v.to_bits()), "fwht block {block}, special={special}");
+        }
     }
 }
 

@@ -109,6 +109,16 @@ pub fn unpack_tiled(kernel: Kernel, tiled: &[u8], rows: usize, cols: usize, out:
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+fn rvv_active() -> bool {
+    quintrit_core::simd::rvv::rvv_supported()
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+fn rvv_active() -> bool {
+    false
+}
+
 /// Raw integer GEMV `W x` for a tiled matrix; returns `rows` values (exact integers stored as f32).
 pub fn gemv_raw(
     kernel: Kernel,
@@ -123,9 +133,9 @@ pub fn gemv_raw(
     let weights = &weights[..layout.total_bytes as usize];
     let mut out = vec![0.0f32; padded];
     match kernel {
-        // On AArch64 the activation tables have a NEON-specific layout that the portable block kernel cannot read, and
-        // NEON is part of the architecture, so the scalar kernel runs the NEON code there.
-        Kernel::Scalar if !cfg!(target_arch = "aarch64") => gemv_scalar(weights, padded, cols, acts, &mut out),
+        // On AArch64 (and on RISC-V when RVV is available) the activation tables have an ISA-specific layout that the
+        // portable block kernel cannot read, so the scalar kernel runs the wide LUT path there.
+        Kernel::Scalar if !cfg!(target_arch = "aarch64") && !rvv_active() => gemv_scalar(weights, padded, cols, acts, &mut out),
         Kernel::Scalar | Kernel::Simd32 => {
             let wide = quintrit_core::lut::build_activation_lut_wide(acts, cols);
             if threads > 1 {

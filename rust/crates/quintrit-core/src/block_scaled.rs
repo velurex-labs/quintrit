@@ -305,6 +305,8 @@ pub fn batch_is_vectorized() -> bool {
         Path::Avx512 => true,
         #[cfg(target_arch = "aarch64")]
         Path::Neon => true,
+        #[cfg(target_arch = "riscv64")]
+        Path::Rvv => true,
         _ => false,
     }
 }
@@ -432,6 +434,9 @@ fn batch_rows(
         #[cfg(target_arch = "aarch64")]
         // SAFETY: the dot-product extension is available (`path`); every slice has the length checked by `check`.
         Path::Neon => unsafe { neon::batch_rows(packed, w_scales, acts, a_scales, cols, first, &mut outs) },
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: RVV 1.0 (`VLEN >= 128`) is available (`path`); every slice has the length checked by `check`.
+        Path::Rvv => unsafe { rvv::batch_rows(packed, w_scales, acts, a_scales, cols, first, &mut outs) },
         _ => {
             // The single-vector kernel: the weights of a few rows stay in the cache for the next token.
             for r in (0..n_rows).step_by(SHARED_ROWS) {
@@ -521,10 +526,25 @@ fn gemv_rows(
         }
         #[cfg(target_arch = "riscv64")]
         Path::Rvv => {
-            for (i, o) in out.iter_mut().enumerate() {
+            let mut i = 0;
+            if crate::simd::rvv::vlenb() >= 32 {
+                while i + 2 <= out.len() {
+                    let r0 = first + i;
+                    let r1 = r0 + 1;
+                    // SAFETY: RVV 1.0 (`vlenb >= 32`) is available (`path`); slices have lengths checked by `check`.
+                    let (s0, s1) = unsafe {
+                        rvv::dot_2rows(row(r0), scales(r0), row(r1), scales(r1), acts, a_scales, cols)
+                    };
+                    out[i] = s0;
+                    out[i + 1] = s1;
+                    i += 2;
+                }
+            }
+            while i < out.len() {
                 let r = first + i;
                 // SAFETY: RVV 1.0 is available (`path`); the slices have the lengths checked by `check`.
-                *o = unsafe { rvv::dot_row(row(r), scales(r), acts, a_scales, cols) };
+                out[i] = unsafe { rvv::dot_row(row(r), scales(r), acts, a_scales, cols) };
+                i += 1;
             }
         }
         Path::Portable => {
@@ -1597,6 +1617,7 @@ mod rvv {
     unsafe fn decode_block_5planes_rvv(src: *const u8, dst: *mut [i8; 32]) {
         let avl32: usize = 32;
         let c28: usize = 28;
+        let m8 = if crate::simd::rvv::vlenb() >= 32 { "m1" } else { "m2" };
 
         unsafe {
             let d0 = dst;
@@ -1604,47 +1625,103 @@ mod rvv {
             let d2 = dst.add(2);
             let d3 = dst.add(3);
             let d4 = dst.add(4);
+            macro_rules! run_decode {
+                ($lmul:literal) => {
+                    core::arch::asm!(
+                        ".option push",
+                        ".option arch, +v",
+                        concat!("vsetvli zero, {avl32}, e8, ", $lmul, ", ta, ma"),
+                        "vle8.v v0, ({src})",
+                        "vsrl.vi v2, v0, 2",
+                        "vsrl.vi v6, v0, 5",
+                        "vadd.vv v2, v2, v6",
+                        "vadd.vi v2, v2, 1",
+                        "vsrl.vi v2, v2, 3",
+                        "vmv.v.v v4, v0",
+                        "vnmsac.vx v4, {c28}, v2",
+                        "vle8.v v8, ({t0})",
+                        "vrgather.vv v10, v8, v4",
+                        "vse8.v v10, ({d0})",
+                        "vle8.v v8, ({t1})",
+                        "vrgather.vv v10, v8, v4",
+                        "vse8.v v10, ({d1})",
+                        "vle8.v v8, ({t2})",
+                        "vrgather.vv v10, v8, v4",
+                        "vse8.v v10, ({d2})",
+                        "vle8.v v8, ({t3})",
+                        "vrgather.vv v10, v8, v2",
+                        "vse8.v v10, ({d3})",
+                        "vle8.v v8, ({t4})",
+                        "vrgather.vv v10, v8, v2",
+                        "vse8.v v10, ({d4})",
+                        ".option pop",
+                        avl32 = in(reg) avl32,
+                        c28 = in(reg) c28,
+                        src = in(reg) src,
+                        t0 = in(reg) T0_LUT.as_ptr(),
+                        t1 = in(reg) T1_LUT.as_ptr(),
+                        t2 = in(reg) T2_LUT.as_ptr(),
+                        t3 = in(reg) T3_LUT.as_ptr(),
+                        t4 = in(reg) T4_LUT.as_ptr(),
+                        d0 = in(reg) d0,
+                        d1 = in(reg) d1,
+                        d2 = in(reg) d2,
+                        d3 = in(reg) d3,
+                        d4 = in(reg) d4,
+                        options(nostack)
+                    )
+                };
+            }
+            if m8 == "m1" {
+                run_decode!("m1");
+            } else {
+                run_decode!("m2");
+            }
+        }
+    }
+
+    /// Multiplies 32 `i8` trits with 32 `i8` activations, reduces in groups of 4 to 8 `i32`s,
+    /// and accumulates `acc[j] = fma(d, sum[j] as f32, acc[j])` in RVV 1.0.
+    ///
+    /// # Safety
+    /// The CPU must support RVV 1.0 (`VLEN >= 128`). `plane` and `act` must be valid for 32 bytes.
+    #[inline(always)]
+    unsafe fn dot_plane_into_acc(plane: *const i8, act: *const i8, d: f32, acc: &mut [f32; 8]) {
+        let avl32: usize = 32;
+        let avl16: usize = 16;
+        let avl8: usize = 8;
+        let c32: usize = 32;
+        unsafe {
             core::arch::asm!(
                 ".option push",
                 ".option arch, +v",
                 "vsetvli zero, {avl32}, e8, m2, ta, ma",
-                "vle8.v v0, ({src})",
-                "vsrl.vi v2, v0, 2",
-                "vsrl.vi v6, v0, 5",
-                "vadd.vv v2, v2, v6",
-                "vadd.vi v2, v2, 1",
-                "vsrl.vi v2, v2, 3",
-                "vmv.v.v v4, v0",
-                "vnmsac.vx v4, {c28}, v2",
-                "vle8.v v8, ({t0})",
-                "vrgather.vv v10, v8, v4",
-                "vse8.v v10, ({d0})",
-                "vle8.v v8, ({t1})",
-                "vrgather.vv v10, v8, v4",
-                "vse8.v v10, ({d1})",
-                "vle8.v v8, ({t2})",
-                "vrgather.vv v10, v8, v4",
-                "vse8.v v10, ({d2})",
-                "vle8.v v8, ({t3})",
-                "vrgather.vv v10, v8, v2",
-                "vse8.v v10, ({d3})",
-                "vle8.v v8, ({t4})",
-                "vrgather.vv v10, v8, v2",
-                "vse8.v v10, ({d4})",
+                "vle8.v v0, ({pp})",
+                "vle8.v v2, ({ap})",
+                "vwmul.vv v4, v0, v2",
+                "vsetvli zero, {avl16}, e32, m4, ta, ma",
+                "vsll.vi v8, v4, 16",
+                "vsra.vi v8, v8, 16",
+                "vsra.vi v12, v4, 16",
+                "vadd.vv v8, v8, v12",
+                "vsetvli zero, {avl8}, e64, m4, ta, ma",
+                "vsrl.vx v12, v8, {c32}",
+                "vadd.vv v8, v8, v12",
+                "vsetvli zero, {avl8}, e32, m2, ta, ma",
+                "vnsra.wi v12, v8, 0",
+                "vfcvt.f.x.v v12, v12",
+                "vle32.v v16, ({accp})",
+                "vfmacc.vf v16, {d}, v12",
+                "vse32.v v16, ({accp})",
                 ".option pop",
                 avl32 = in(reg) avl32,
-                c28 = in(reg) c28,
-                src = in(reg) src,
-                t0 = in(reg) T0_LUT.as_ptr(),
-                t1 = in(reg) T1_LUT.as_ptr(),
-                t2 = in(reg) T2_LUT.as_ptr(),
-                t3 = in(reg) T3_LUT.as_ptr(),
-                t4 = in(reg) T4_LUT.as_ptr(),
-                d0 = in(reg) d0,
-                d1 = in(reg) d1,
-                d2 = in(reg) d2,
-                d3 = in(reg) d3,
-                d4 = in(reg) d4,
+                avl16 = in(reg) avl16,
+                avl8 = in(reg) avl8,
+                c32 = in(reg) c32,
+                pp = in(reg) plane,
+                ap = in(reg) act,
+                accp = in(reg) acc.as_mut_ptr(),
+                d = in(freg) d,
                 options(nostack)
             );
         }
@@ -1659,9 +1736,234 @@ mod rvv {
     ) -> f32 {
         let mut acc = [[0.0f32; 8]; 2];
         let n_blocks = cols / ACT_BLOCK;
+        let iters = n_blocks / 10;
+        let mut s = iters * 10;
+        let mut b = iters * 2;
+
+        if iters > 0 {
+            let avl32: usize = 32;
+            let avl16: usize = 16;
+            let avl8: usize = 8;
+            let c28: usize = 28;
+            let c32: usize = 32;
+            let acc_a = iters & 1;
+            let acc_b = acc_a ^ 1;
+            macro_rules! run_dot_row {
+                ($m8:literal, $m32_16:literal, $m64_8:literal, $m32_8:literal) => {{
+                    macro_rules! decode_block_asm {
+                        () => {
+                            concat!(
+                                "vsetvli zero, {avl32}, e8, ", $m8, ", ta, ma\n",
+                                "vle8.v v0, ({wp})\n",
+                                "addi {wp}, {wp}, 32\n",
+                                "vsrl.vi v28, v0, 2\n",
+                                "vsrl.vi v4, v0, 5\n",
+                                "vadd.vv v28, v28, v4\n",
+                                "vadd.vi v28, v28, 1\n",
+                                "vsrl.vi v28, v28, 3\n",
+                                "vmv.v.v v30, v0\n",
+                                "vnmsac.vx v30, {c28}, v28\n",
+                            )
+                        };
+                    }
+                    macro_rules! dot_plane_asm {
+                        ($lut:tt, $idx_reg:tt, $acc:tt, $as_off:literal) => {
+                            concat!(
+                                "flw {da}, ", $as_off, "({asp})\n",
+                                "fmul.s {d}, {dw}, {da}\n",
+                                "vsetvli zero, {avl32}, e8, ", $m8, ", ta, ma\n",
+                                "vle8.v v0, ({", $lut, "})\n",
+                                "vle8.v v2, ({ap})\n",
+                                "addi {ap}, {ap}, 32\n",
+                                "vrgather.vv v4, v0, ", $idx_reg, "\n",
+                                "vwmul.vv v8, v4, v2\n",
+                                "vsetvli zero, {avl16}, e32, ", $m32_16, ", ta, ma\n",
+                                "vsll.vi v12, v8, 16\n",
+                                "vsra.vi v12, v12, 16\n",
+                                "vsra.vi v16, v8, 16\n",
+                                "vadd.vv v12, v12, v16\n",
+                                "vsetvli zero, {avl8}, e64, ", $m64_8, ", ta, ma\n",
+                                "vsrl.vx v16, v12, {c32}\n",
+                                "vadd.vv v12, v12, v16\n",
+                                "vsetvli zero, {avl8}, e32, ", $m32_8, ", ta, ma\n",
+                                "vnsra.wi v16, v12, 0\n",
+                                "vfcvt.f.x.v v16, v16\n",
+                                "vfmacc.vf ", $acc, ", {d}, v16\n",
+                            )
+                        };
+                    }
+                    unsafe {
+                        core::arch::asm!(
+                            ".option push",
+                            ".option arch, +v",
+                            concat!("vsetvli zero, {avl8}, e32, ", $m32_8, ", ta, ma"),
+                            "vmv.v.i v24, 0",
+                            "vmv.v.i v26, 0",
+                            "1:",
+                            decode_block_asm!(),
+                            "flw {dw}, 0({wsp})",
+                            dot_plane_asm!("t0", "v30", "v24", "0"),
+                            dot_plane_asm!("t1", "v30", "v24", "4"),
+                            "flw {dw}, 4({wsp})",
+                            dot_plane_asm!("t2", "v30", "v26", "8"),
+                            dot_plane_asm!("t3", "v28", "v26", "12"),
+                            "flw {dw}, 8({wsp})",
+                            dot_plane_asm!("t4", "v28", "v24", "16"),
+                            decode_block_asm!(),
+                            dot_plane_asm!("t0", "v30", "v24", "20"),
+                            "flw {dw}, 12({wsp})",
+                            dot_plane_asm!("t1", "v30", "v26", "24"),
+                            dot_plane_asm!("t2", "v30", "v26", "28"),
+                            "flw {dw}, 16({wsp})",
+                            dot_plane_asm!("t3", "v28", "v24", "32"),
+                            dot_plane_asm!("t4", "v28", "v24", "36"),
+                            "vmv.v.v v2, v24",
+                            "vmv.v.v v24, v26",
+                            "vmv.v.v v26, v2",
+                            "addi {wsp}, {wsp}, 20",
+                            "addi {asp}, {asp}, 40",
+                            "addi {iters}, {iters}, -1",
+                            "bnez {iters}, 1b",
+                            "vse32.v v24, ({acc0_p})",
+                            "vse32.v v26, ({acc1_p})",
+                            ".option pop",
+                            avl32 = in(reg) avl32,
+                            avl16 = in(reg) avl16,
+                            avl8 = in(reg) avl8,
+                            c28 = in(reg) c28,
+                            c32 = in(reg) c32,
+                            wp = inout(reg) row.as_ptr() => _,
+                            ap = inout(reg) acts.as_ptr() => _,
+                            wsp = inout(reg) w_scales.as_ptr() => _,
+                            asp = inout(reg) a_scales.as_ptr() => _,
+                            iters = inout(reg) iters => _,
+                            t0 = in(reg) T0_LUT.as_ptr(),
+                            t1 = in(reg) T1_LUT.as_ptr(),
+                            t2 = in(reg) T2_LUT.as_ptr(),
+                            t3 = in(reg) T3_LUT.as_ptr(),
+                            t4 = in(reg) T4_LUT.as_ptr(),
+                            acc0_p = in(reg) acc[acc_a].as_mut_ptr(),
+                            acc1_p = in(reg) acc[acc_b].as_mut_ptr(),
+                            dw = out(freg) _,
+                            da = out(freg) _,
+                            d = out(freg) _,
+                            options(nostack)
+                        );
+                    }
+                }};
+            }
+            if crate::simd::rvv::vlenb() >= 32 {
+                macro_rules! decode_block_m1 {
+                    () => {
+                        concat!(
+                            "vsetvli zero, {avl32}, e8, m1, ta, ma\n",
+                            "vle8.v v0, ({wp})\n",
+                            "addi {wp}, {wp}, 32\n",
+                            "vsrl.vi v28, v0, 2\n",
+                            "vsrl.vi v4, v0, 5\n",
+                            "vadd.vv v28, v28, v4\n",
+                            "vadd.vi v28, v28, 1\n",
+                            "vsrl.vi v28, v28, 3\n",
+                            "vmv.v.v v30, v0\n",
+                            "vnmsac.vx v30, {c28}, v28\n",
+                        )
+                    };
+                }
+                macro_rules! dot_plane_m1 {
+                    ($lut_reg:tt, $idx_reg:tt, $acc:tt, $as_off:literal) => {
+                        concat!(
+                            "flw {da}, ", $as_off, "({asp})\n",
+                            "fmul.s {d}, {dw}, {da}\n",
+                            "vsetvli zero, {avl32}, e8, m1, ta, ma\n",
+                            "vle8.v v2, ({ap})\n",
+                            "addi {ap}, {ap}, 32\n",
+                            "vrgather.vv v4, ", $lut_reg, ", ", $idx_reg, "\n",
+                            "vwmul.vv v8, v4, v2\n",
+                            "vsetvli zero, {avl16}, e32, m2, ta, ma\n",
+                            "vsll.vi v12, v8, 16\n",
+                            "vsra.vi v12, v12, 16\n",
+                            "vsra.vi v16, v8, 16\n",
+                            "vadd.vv v12, v12, v16\n",
+                            "vsetvli zero, {avl8}, e64, m2, ta, ma\n",
+                            "vsrl.vx v16, v12, {c32}\n",
+                            "vadd.vv v12, v12, v16\n",
+                            "vsetvli zero, {avl8}, e32, m1, ta, ma\n",
+                            "vnsra.wi v16, v12, 0\n",
+                            "vfcvt.f.x.v v16, v16\n",
+                            "vfmacc.vf ", $acc, ", {d}, v16\n",
+                        )
+                    };
+                }
+                unsafe {
+                    core::arch::asm!(
+                        ".option push",
+                        ".option arch, +v",
+                        "vsetvli zero, {avl32}, e8, m1, ta, ma",
+                        "vle8.v v18, ({t0})",
+                        "vle8.v v19, ({t1})",
+                        "vle8.v v20, ({t2})",
+                        "vle8.v v21, ({t3})",
+                        "vle8.v v22, ({t4})",
+                        "vsetvli zero, {avl8}, e32, m1, ta, ma",
+                        "vmv.v.i v24, 0",
+                        "vmv.v.i v26, 0",
+                        "1:",
+                        decode_block_m1!(),
+                        "flw {dw}, 0({wsp})",
+                        dot_plane_m1!("v18", "v30", "v24", "0"),
+                        dot_plane_m1!("v19", "v30", "v24", "4"),
+                        "flw {dw}, 4({wsp})",
+                        dot_plane_m1!("v20", "v30", "v26", "8"),
+                        dot_plane_m1!("v21", "v28", "v26", "12"),
+                        "flw {dw}, 8({wsp})",
+                        dot_plane_m1!("v22", "v28", "v24", "16"),
+                        decode_block_m1!(),
+                        dot_plane_m1!("v18", "v30", "v24", "20"),
+                        "flw {dw}, 12({wsp})",
+                        dot_plane_m1!("v19", "v30", "v26", "24"),
+                        dot_plane_m1!("v20", "v30", "v26", "28"),
+                        "flw {dw}, 16({wsp})",
+                        dot_plane_m1!("v21", "v28", "v24", "32"),
+                        dot_plane_m1!("v22", "v28", "v24", "36"),
+                        "vmv.v.v v2, v24",
+                        "vmv.v.v v24, v26",
+                        "vmv.v.v v26, v2",
+                        "addi {wsp}, {wsp}, 20",
+                        "addi {asp}, {asp}, 40",
+                        "addi {iters}, {iters}, -1",
+                        "bnez {iters}, 1b",
+                        "vse32.v v24, ({acc0_p})",
+                        "vse32.v v26, ({acc1_p})",
+                        ".option pop",
+                        avl32 = in(reg) avl32,
+                        avl16 = in(reg) avl16,
+                        avl8 = in(reg) avl8,
+                        c28 = in(reg) c28,
+                        c32 = in(reg) c32,
+                        wp = inout(reg) row.as_ptr() => _,
+                        ap = inout(reg) acts.as_ptr() => _,
+                        wsp = inout(reg) w_scales.as_ptr() => _,
+                        asp = inout(reg) a_scales.as_ptr() => _,
+                        iters = inout(reg) iters => _,
+                        t0 = in(reg) T0_LUT.as_ptr(),
+                        t1 = in(reg) T1_LUT.as_ptr(),
+                        t2 = in(reg) T2_LUT.as_ptr(),
+                        t3 = in(reg) T3_LUT.as_ptr(),
+                        t4 = in(reg) T4_LUT.as_ptr(),
+                        acc0_p = in(reg) acc[acc_a].as_mut_ptr(),
+                        acc1_p = in(reg) acc[acc_b].as_mut_ptr(),
+                        dw = out(freg) _,
+                        da = out(freg) _,
+                        d = out(freg) _,
+                        options(nostack)
+                    );
+                }
+            } else {
+                run_dot_row!("m2", "m4", "m4", "m2");
+            }
+        }
+
         let mut planes = [[0i8; 32]; 5];
-        let mut b = 0usize;
-        let mut s = 0usize;
         while s < n_blocks {
             unsafe {
                 decode_block_5planes_rvv(
@@ -1672,16 +1974,14 @@ mod rvv {
             let end_s = (s + 5).min(n_blocks);
             for (p, t) in planes.iter().take(end_s - s).enumerate() {
                 let idx = s + p;
-                let a = &acts[idx * ACT_BLOCK..(idx + 1) * ACT_BLOCK];
-                let d = w_scales[idx / 2] * a_scales[idx];
-                let chain = &mut acc[(idx / 2) & 1];
-                for (j, lane) in chain.iter_mut().enumerate() {
-                    let base = 4 * j;
-                    let sum = t[base] as i32 * a[base] as i32
-                        + t[base + 1] as i32 * a[base + 1] as i32
-                        + t[base + 2] as i32 * a[base + 2] as i32
-                        + t[base + 3] as i32 * a[base + 3] as i32;
-                    *lane = d.mul_add(sum as f32, *lane);
+                let d = unsafe { *w_scales.get_unchecked(idx / 2) * *a_scales.get_unchecked(idx) };
+                unsafe {
+                    dot_plane_into_acc(
+                        t.as_ptr(),
+                        acts.as_ptr().add(idx * ACT_BLOCK),
+                        d,
+                        &mut acc[(idx / 2) & 1],
+                    );
                 }
             }
             s += 5;
@@ -1692,6 +1992,366 @@ mod rvv {
             l[j] = acc[0][j] + acc[1][j];
         }
         hsum8(&l)
+    }
+
+    /// Evaluates two rows simultaneously for `VLEN >= 256`, sharing `acts` and `a_scales` loads
+    /// and interleaving independent `vrgather`/`vwmul`/`vfmacc` instructions.
+    ///
+    /// # Safety
+    /// The CPU must support RVV 1.0 with `vlenb() >= 32` (`VLEN >= 256`).
+    pub unsafe fn dot_2rows(
+        row0: &[u8],
+        w_scales0: &[f32],
+        row1: &[u8],
+        w_scales1: &[f32],
+        acts: &[i8],
+        a_scales: &[f32],
+        cols: usize,
+    ) -> (f32, f32) {
+        let mut acc = [[0.0f32; 8]; 4]; // [r0_a0, r0_a1, r1_a0, r1_a1]
+        let n_blocks = cols / ACT_BLOCK;
+        let iters = n_blocks / 10;
+        let mut s = iters * 10;
+        let mut b = iters * 2;
+
+        if iters > 0 {
+            let avl32: usize = 32;
+            let avl16: usize = 16;
+            let avl8: usize = 8;
+            let c28: usize = 28;
+            let c32: usize = 32;
+            let acc_a = iters & 1;
+            let acc_b = acc_a ^ 1;
+            let mut acc_tmp = [[0.0f32; 8]; 4];
+
+            macro_rules! decode_2blocks_m1 {
+                () => {
+                    concat!(
+                        "vsetvli zero, {avl32}, e8, m1, ta, ma\n",
+                        "vle8.v v0, ({wp0})\n",
+                        "addi {wp0}, {wp0}, 32\n",
+                        "vsrl.vi v28, v0, 2\n",
+                        "vsrl.vi v4, v0, 5\n",
+                        "vadd.vv v28, v28, v4\n",
+                        "vadd.vi v28, v28, 1\n",
+                        "vsrl.vi v28, v28, 3\n",
+                        "vmv.v.v v30, v0\n",
+                        "vnmsac.vx v30, {c28}, v28\n",
+                        "vle8.v v0, ({wp1})\n",
+                        "addi {wp1}, {wp1}, 32\n",
+                        "vsrl.vi v29, v0, 2\n",
+                        "vsrl.vi v4, v0, 5\n",
+                        "vadd.vv v29, v29, v4\n",
+                        "vadd.vi v29, v29, 1\n",
+                        "vsrl.vi v29, v29, 3\n",
+                        "vmv.v.v v31, v0\n",
+                        "vnmsac.vx v31, {c28}, v29\n",
+                    )
+                };
+            }
+            macro_rules! dot_plane_2rows_m1 {
+                ($lut_reg:tt, $idx0:tt, $idx1:tt, $acc0:tt, $acc1:tt, $as_off:literal) => {
+                    concat!(
+                        "flw {da}, ", $as_off, "({asp})\n",
+                        "fmul.s {d0}, {dw0}, {da}\n",
+                        "fmul.s {d1}, {dw1}, {da}\n",
+                        "vsetvli zero, {avl32}, e8, m1, ta, ma\n",
+                        "vle8.v v2, ({ap})\n",
+                        "addi {ap}, {ap}, 32\n",
+                        "vrgather.vv v4, ", $lut_reg, ", ", $idx0, "\n",
+                        "vrgather.vv v5, ", $lut_reg, ", ", $idx1, "\n",
+                        "vwmul.vv v8, v4, v2\n",
+                        "vwmul.vv v6, v5, v2\n",
+                        "vsetvli zero, {avl16}, e32, m2, ta, ma\n",
+                        "vsll.vi v12, v8, 16\n",
+                        "vsll.vi v10, v6, 16\n",
+                        "vsra.vi v12, v12, 16\n",
+                        "vsra.vi v10, v10, 16\n",
+                        "vsra.vi v16, v8, 16\n",
+                        "vsra.vi v14, v6, 16\n",
+                        "vadd.vv v12, v12, v16\n",
+                        "vadd.vv v10, v10, v14\n",
+                        "vsetvli zero, {avl8}, e64, m2, ta, ma\n",
+                        "vsrl.vx v16, v12, {c32}\n",
+                        "vsrl.vx v14, v10, {c32}\n",
+                        "vadd.vv v12, v12, v16\n",
+                        "vadd.vv v10, v10, v14\n",
+                        "vsetvli zero, {avl8}, e32, m1, ta, ma\n",
+                        "vnsra.wi v16, v12, 0\n",
+                        "vnsra.wi v14, v10, 0\n",
+                        "vfcvt.f.x.v v16, v16\n",
+                        "vfcvt.f.x.v v14, v14\n",
+                        "vfmacc.vf ", $acc0, ", {d0}, v16\n",
+                        "vfmacc.vf ", $acc1, ", {d1}, v14\n",
+                    )
+                };
+            }
+            unsafe {
+                core::arch::asm!(
+                    ".option push",
+                    ".option arch, +v",
+                    "vsetvli zero, {avl32}, e8, m1, ta, ma",
+                    "vle8.v v18, ({t0})",
+                    "vle8.v v19, ({t1})",
+                    "vle8.v v20, ({t2})",
+                    "vle8.v v21, ({t3})",
+                    "vle8.v v22, ({t4})",
+                    "vsetvli zero, {avl8}, e32, m1, ta, ma",
+                    "vmv.v.i v24, 0",
+                    "vmv.v.i v25, 0",
+                    "vmv.v.i v26, 0",
+                    "vmv.v.i v27, 0",
+                    "1:",
+                    decode_2blocks_m1!(),
+                    "flw {dw0}, 0({wsp0})",
+                    "flw {dw1}, 0({wsp1})",
+                    dot_plane_2rows_m1!("v18", "v30", "v31", "v24", "v25", "0"),
+                    dot_plane_2rows_m1!("v19", "v30", "v31", "v24", "v25", "4"),
+                    "flw {dw0}, 4({wsp0})",
+                    "flw {dw1}, 4({wsp1})",
+                    dot_plane_2rows_m1!("v20", "v30", "v31", "v26", "v27", "8"),
+                    dot_plane_2rows_m1!("v21", "v28", "v29", "v26", "v27", "12"),
+                    "flw {dw0}, 8({wsp0})",
+                    "flw {dw1}, 8({wsp1})",
+                    dot_plane_2rows_m1!("v22", "v28", "v29", "v24", "v25", "16"),
+                    decode_2blocks_m1!(),
+                    dot_plane_2rows_m1!("v18", "v30", "v31", "v24", "v25", "20"),
+                    "flw {dw0}, 12({wsp0})",
+                    "flw {dw1}, 12({wsp1})",
+                    dot_plane_2rows_m1!("v19", "v30", "v31", "v26", "v27", "24"),
+                    dot_plane_2rows_m1!("v20", "v30", "v31", "v26", "v27", "28"),
+                    "flw {dw0}, 16({wsp0})",
+                    "flw {dw1}, 16({wsp1})",
+                    dot_plane_2rows_m1!("v21", "v28", "v29", "v24", "v25", "32"),
+                    dot_plane_2rows_m1!("v22", "v28", "v29", "v24", "v25", "36"),
+                    "vmv.v.v v23, v24",
+                    "vmv.v.v v24, v26",
+                    "vmv.v.v v26, v23",
+                    "vmv.v.v v23, v25",
+                    "vmv.v.v v25, v27",
+                    "vmv.v.v v27, v23",
+                    "addi {wsp0}, {wsp0}, 20",
+                    "addi {wsp1}, {wsp1}, 20",
+                    "addi {asp}, {asp}, 40",
+                    "addi {iters}, {iters}, -1",
+                    "bnez {iters}, 1b",
+                    "vse32.v v24, ({acc_p})",
+                    "addi {acc_p}, {acc_p}, 32",
+                    "vse32.v v26, ({acc_p})",
+                    "addi {acc_p}, {acc_p}, 32",
+                    "vse32.v v25, ({acc_p})",
+                    "addi {acc_p}, {acc_p}, 32",
+                    "vse32.v v27, ({acc_p})",
+                    ".option pop",
+                    avl32 = in(reg) avl32,
+                    avl16 = in(reg) avl16,
+                    avl8 = in(reg) avl8,
+                    c28 = in(reg) c28,
+                    c32 = in(reg) c32,
+                    wp0 = inout(reg) row0.as_ptr() => _,
+                    wp1 = inout(reg) row1.as_ptr() => _,
+                    ap = inout(reg) acts.as_ptr() => _,
+                    wsp0 = inout(reg) w_scales0.as_ptr() => _,
+                    wsp1 = inout(reg) w_scales1.as_ptr() => _,
+                    asp = inout(reg) a_scales.as_ptr() => _,
+                    iters = inout(reg) iters => _,
+                    t0 = in(reg) T0_LUT.as_ptr(),
+                    t1 = in(reg) T1_LUT.as_ptr(),
+                    t2 = in(reg) T2_LUT.as_ptr(),
+                    t3 = in(reg) T3_LUT.as_ptr(),
+                    t4 = in(reg) T4_LUT.as_ptr(),
+                    acc_p = inout(reg) acc_tmp.as_mut_ptr() => _,
+                    dw0 = out(freg) _,
+                    dw1 = out(freg) _,
+                    da = out(freg) _,
+                    d0 = out(freg) _,
+                    d1 = out(freg) _,
+                    options(nostack)
+                );
+            }
+            acc[acc_a] = acc_tmp[0];
+            acc[acc_b] = acc_tmp[1];
+            acc[2 + acc_a] = acc_tmp[2];
+            acc[2 + acc_b] = acc_tmp[3];
+        }
+
+        let mut planes0 = [[0i8; 32]; 5];
+        let mut planes1 = [[0i8; 32]; 5];
+        while s < n_blocks {
+            unsafe {
+                decode_block_5planes_rvv(row0.as_ptr().add(b * BLOCK_BYTES_5), planes0.as_mut_ptr());
+                decode_block_5planes_rvv(row1.as_ptr().add(b * BLOCK_BYTES_5), planes1.as_mut_ptr());
+            }
+            let end_s = (s + 5).min(n_blocks);
+            for p in 0..(end_s - s) {
+                let idx = s + p;
+                let a_sc = unsafe { *a_scales.get_unchecked(idx) };
+                let d0 = unsafe { *w_scales0.get_unchecked(idx / 2) * a_sc };
+                let d1 = unsafe { *w_scales1.get_unchecked(idx / 2) * a_sc };
+                let ap = unsafe { acts.as_ptr().add(idx * ACT_BLOCK) };
+                let slot = (idx / 2) & 1;
+                unsafe {
+                    dot_plane_into_acc(planes0[p].as_ptr(), ap, d0, &mut acc[slot]);
+                    dot_plane_into_acc(planes1[p].as_ptr(), ap, d1, &mut acc[2 + slot]);
+                }
+            }
+            s += 5;
+            b += 1;
+        }
+
+        let mut l0 = [0.0f32; 8];
+        let mut l1 = [0.0f32; 8];
+        for j in 0..8 {
+            l0[j] = acc[0][j] + acc[1][j];
+            l1[j] = acc[2][j] + acc[3][j];
+        }
+        (hsum8(&l0), hsum8(&l1))
+    }
+
+    /// Evaluates `outs[t][r]` for `r = 0..outs[0].len()` starting at row `first`, decoding each row once for all tokens.
+    ///
+    /// # Safety
+    /// The CPU must support RVV 1.0 (`VLEN >= 128`). All slices must match the invariants checked by `gemv_block_scaled_batch`.
+    pub(super) unsafe fn batch_rows(
+        packed: &[u8],
+        w_scales: &[f32],
+        acts: &[i8],
+        a_scales: &[f32],
+        cols: usize,
+        first: usize,
+        outs: &mut [&mut [f32]],
+    ) {
+        use std::cell::RefCell;
+        thread_local! {
+            static TRITS: RefCell<Vec<i8>> = const { RefCell::new(Vec::new()) };
+        }
+        let rb = super::row_bytes(cols);
+        let n_sub = cols / ACT_BLOCK;
+        let n_scale = cols / super::SCALE_BLOCK;
+        let n_rows = outs[0].len();
+        TRITS.with_borrow_mut(|trits| {
+            let need = n_sub.next_multiple_of(5) * ACT_BLOCK;
+            if trits.len() < need {
+                trits.resize(need, 0);
+            }
+            for r in 0..n_rows {
+                let row = &packed[(first + r) * rb..(first + r + 1) * rb];
+                let ws = &w_scales[(first + r) * n_scale..(first + r + 1) * n_scale];
+                let mut b = 0usize;
+                let mut s = 0usize;
+                while s < n_sub {
+                    unsafe {
+                        decode_block_5planes_rvv(
+                            row.as_ptr().add(b * BLOCK_BYTES_5),
+                            trits.as_mut_ptr().add(s * ACT_BLOCK) as *mut [i8; 32],
+                        );
+                    }
+                    s += 5;
+                    b += 1;
+                }
+                for (t, out) in outs.iter_mut().enumerate() {
+                    let a_tok = &acts[t * cols..(t + 1) * cols];
+                    let as_tok = &a_scales[t * n_sub..(t + 1) * n_sub];
+                    let mut acc = [[0.0f32; 8]; 2];
+                    let iters4 = n_sub / 4;
+                    if iters4 > 0 {
+                        let avl32: usize = 32;
+                        let avl16: usize = 16;
+                        let avl8: usize = 8;
+                        let c32: usize = 32;
+                        macro_rules! run_decoded4 {
+                            ($m8:literal, $m32_16:literal, $m64_8:literal, $m32_8:literal) => {{
+                                macro_rules! dot_dec_plane {
+                                    ($acc:tt, $as_off:literal) => {
+                                        concat!(
+                                            "flw {da}, ", $as_off, "({asp})\n",
+                                            "fmul.s {d}, {dw}, {da}\n",
+                                            "vsetvli zero, {avl32}, e8, ", $m8, ", ta, ma\n",
+                                            "vle8.v v0, ({tp})\n",
+                                            "vle8.v v2, ({ap})\n",
+                                            "addi {tp}, {tp}, 32\n",
+                                            "addi {ap}, {ap}, 32\n",
+                                            "vwmul.vv v4, v0, v2\n",
+                                            "vsetvli zero, {avl16}, e32, ", $m32_16, ", ta, ma\n",
+                                            "vsll.vi v8, v4, 16\n",
+                                            "vsra.vi v8, v8, 16\n",
+                                            "vsra.vi v12, v4, 16\n",
+                                            "vadd.vv v8, v8, v12\n",
+                                            "vsetvli zero, {avl8}, e64, ", $m64_8, ", ta, ma\n",
+                                            "vsrl.vx v12, v8, {c32}\n",
+                                            "vadd.vv v8, v8, v12\n",
+                                            "vsetvli zero, {avl8}, e32, ", $m32_8, ", ta, ma\n",
+                                            "vnsra.wi v12, v8, 0\n",
+                                            "vfcvt.f.x.v v12, v12\n",
+                                            "vfmacc.vf ", $acc, ", {d}, v12\n",
+                                        )
+                                    };
+                                }
+                                unsafe {
+                                    core::arch::asm!(
+                                        ".option push",
+                                        ".option arch, +v",
+                                        concat!("vsetvli zero, {avl8}, e32, ", $m32_8, ", ta, ma"),
+                                        "vmv.v.i v24, 0",
+                                        "vmv.v.i v26, 0",
+                                        "1:",
+                                        "flw {dw}, 0({wsp})",
+                                        dot_dec_plane!("v24", "0"),
+                                        dot_dec_plane!("v24", "4"),
+                                        "flw {dw}, 4({wsp})",
+                                        dot_dec_plane!("v26", "8"),
+                                        dot_dec_plane!("v26", "12"),
+                                        "addi {wsp}, {wsp}, 8",
+                                        "addi {asp}, {asp}, 16",
+                                        "addi {iters}, {iters}, -1",
+                                        "bnez {iters}, 1b",
+                                        "vse32.v v24, ({acc0_p})",
+                                        "vse32.v v26, ({acc1_p})",
+                                        ".option pop",
+                                        avl32 = in(reg) avl32,
+                                        avl16 = in(reg) avl16,
+                                        avl8 = in(reg) avl8,
+                                        c32 = in(reg) c32,
+                                        tp = inout(reg) trits.as_ptr() => _,
+                                        ap = inout(reg) a_tok.as_ptr() => _,
+                                        wsp = inout(reg) ws.as_ptr() => _,
+                                        asp = inout(reg) as_tok.as_ptr() => _,
+                                        iters = inout(reg) iters4 => _,
+                                        acc0_p = in(reg) acc[0].as_mut_ptr(),
+                                        acc1_p = in(reg) acc[1].as_mut_ptr(),
+                                        dw = out(freg) _,
+                                        da = out(freg) _,
+                                        d = out(freg) _,
+                                        options(nostack)
+                                    );
+                                }
+                            }};
+                        }
+                        if crate::simd::rvv::vlenb() >= 32 {
+                            run_decoded4!("m1", "m2", "m2", "m1");
+                        } else {
+                            run_decoded4!("m2", "m4", "m4", "m2");
+                        }
+                    }
+                    for idx in (iters4 * 4)..n_sub {
+                        let d = unsafe { *ws.get_unchecked(idx / 2) * *as_tok.get_unchecked(idx) };
+                        unsafe {
+                            dot_plane_into_acc(
+                                trits.as_ptr().add(idx * ACT_BLOCK),
+                                a_tok.as_ptr().add(idx * ACT_BLOCK),
+                                d,
+                                &mut acc[(idx / 2) & 1],
+                            );
+                        }
+                    }
+                    let mut l = [0.0f32; 8];
+                    for j in 0..8 {
+                        l[j] = acc[0][j] + acc[1][j];
+                    }
+                    out[r] = hsum8(&l);
+                }
+            }
+        });
     }
 
     #[cfg(test)]

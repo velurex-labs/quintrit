@@ -59,6 +59,91 @@ fn detect_rvv() -> bool {
     false
 }
 
+/// Returns the hardware vector register length in bytes (`vlenb`, e.g. 16 for VLEN=128, 32 for VLEN=256),
+/// or 0 if RVV is not supported.
+#[inline]
+pub fn vlenb() -> usize {
+    if !rvv_supported() {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static VLENB: AtomicUsize = AtomicUsize::new(0);
+        let cached = VLENB.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let v: usize;
+        // SAFETY: `rvv_supported()` is true, so `vlenb` CSR is valid.
+        unsafe {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +v",
+                "csrr {v}, vlenb",
+                ".option pop",
+                v = out(reg) v,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        VLENB.store(v, Ordering::Relaxed);
+        v
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Returns `true` if the CPU supports RVV 1.0 (`V`, `VLEN >= 128`) and the vector FP16 extension (`Zvfh`).
+#[inline]
+pub fn zvfh_supported() -> bool {
+    if !rvv_supported() {
+        return false;
+    }
+    if cfg!(target_feature = "zvfh") {
+        return true;
+    }
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let yes = detect_zvfh();
+            STATE.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_zvfh() -> bool {
+    #[repr(C)]
+    struct RiscvHwprobe {
+        key: i64,
+        value: u64,
+    }
+    const NR_RISCV_HWPROBE: core::ffi::c_long = 258;
+    const RISCV_HWPROBE_KEY_IMA_EXT_0: i64 = 4;
+    const RISCV_HWPROBE_EXT_ZVFH: u64 = 1 << 30;
+    unsafe extern "C" {
+        fn syscall(number: core::ffi::c_long, ...) -> core::ffi::c_long;
+    }
+    let mut pair = RiscvHwprobe {
+        key: RISCV_HWPROBE_KEY_IMA_EXT_0,
+        value: 0,
+    };
+    // SAFETY: `riscv_hwprobe` writes into `pair` for `pair_count = 1` with `cpusetsize = 0, cpus = NULL, flags = 0`.
+    let rc = unsafe { syscall(NR_RISCV_HWPROBE, &mut pair as *mut RiscvHwprobe, 1usize, 0usize, 0usize, 0u32) };
+    rc == 0 && (pair.value & RISCV_HWPROBE_EXT_ZVFH) != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_zvfh() -> bool {
+    false
+}
+
 /// Builds the 2-table QLUT layout (`tbl_34` + `tbl_012_lo` + `tbl_012_hi`) used by the RVV kernels.
 ///
 /// Matches the 64-byte-per-column memory layout of the NEON 2-table builder so that
@@ -124,69 +209,71 @@ pub unsafe fn gemv_lut_block32_rvv(
     let stride_w: usize = 32;
     let stride_lut: usize = 64;
 
-    core::arch::asm!(
-        ".option push",
-        ".option arch, +v",
-        // Zero 32x i32 row accumulators in v24..v31 (m8).
-        "vsetvli zero, {avl32}, e32, m8, ta, ma",
-        "vmv.v.i v24, 0",
-        "beqz {rem}, 3f",
-        "1:",
-        // chunk = min(rem, 32)
-        "li {chunk}, 32",
-        "bltu {chunk}, {rem}, 2f",
-        "mv {chunk}, {rem}",
-        "2:",
-        "sub {rem}, {rem}, {chunk}",
-        // Zero 32x i16 chunk accumulator in v16..v19 (m4).
-        "vsetvli zero, {avl32}, e16, m4, ta, ma",
-        "vmv.v.i v16, 0",
-        "vsetvli zero, {avl32}, e8, m2, ta, ma",
-        "4:",
-        "vle8.v v0, ({w_ptr})",
-        "addi {lut16}, {lut_ptr}, 16",
-        // Decode h34 = (w >> 2 + w >> 5 + 1) >> 3 in 0..=8, r3 = w - 28 * h34 in 0..=26.
-        "vsrl.vi v2, v0, 2",
-        "vsrl.vi v6, v0, 5",
-        "vadd.vv v2, v2, v6",
-        "vadd.vi v2, v2, 1",
-        "vsrl.vi v2, v2, 3",
-        "vmv.v.v v4, v0",
-        "vnmsac.vx v4, {c28}, v2",
-        // Lookup tbl_34 (16 entries) and tbl_012 (32 entries).
-        "vle8.v v8, ({lut_ptr})",
-        "vle8.v v10, ({lut16})",
-        "vrgather.vv v12, v8, v2",
-        "vrgather.vv v14, v10, v4",
-        // Widen both signed i8 terms separately into i16 (max 32 * 256 = 8192 < 32767).
-        "vwadd.wv v16, v16, v12",
-        "vwadd.wv v16, v16, v14",
-        "add {w_ptr}, {w_ptr}, {stride_w}",
-        "add {lut_ptr}, {lut_ptr}, {stride_lut}",
-        "addi {chunk}, {chunk}, -1",
-        "bnez {chunk}, 4b",
-        // Flush i16 chunk accumulator into i32 row accumulators.
-        "vsetvli zero, {avl32}, e16, m4, ta, ma",
-        "vwadd.wv v24, v24, v16",
-        "bnez {rem}, 1b",
-        "3:",
-        // Convert 32x i32 to f32 and store.
-        "vsetvli zero, {avl32}, e32, m8, ta, ma",
-        "vfcvt.f.x.v v24, v24",
-        "vse32.v v24, ({out_ptr})",
-        ".option pop",
-        w_ptr = inout(reg) block_weights => _,
-        lut_ptr = inout(reg) qlut => _,
-        rem = inout(reg) bytes_per_row => _,
-        chunk = out(reg) _,
-        lut16 = out(reg) _,
-        avl32 = in(reg) avl32,
-        c28 = in(reg) c28,
-        stride_w = in(reg) stride_w,
-        stride_lut = in(reg) stride_lut,
-        out_ptr = in(reg) out_32,
-        options(nostack)
-    );
+    macro_rules! run_lut32 {
+        ($m8:literal, $m16:literal, $m32:literal) => {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +v",
+                concat!("vsetvli zero, {avl32}, e32, ", $m32, ", ta, ma"),
+                "vmv.v.i v24, 0",
+                "beqz {rem}, 3f",
+                "1:",
+                "li {chunk}, 32",
+                "bltu {chunk}, {rem}, 2f",
+                "mv {chunk}, {rem}",
+                "2:",
+                "sub {rem}, {rem}, {chunk}",
+                concat!("vsetvli zero, {avl32}, e16, ", $m16, ", ta, ma"),
+                "vmv.v.i v16, 0",
+                concat!("vsetvli zero, {avl32}, e8, ", $m8, ", ta, ma"),
+                "4:",
+                "vle8.v v0, ({w_ptr})",
+                "addi {lut16}, {lut_ptr}, 16",
+                "vsrl.vi v2, v0, 2",
+                "vsrl.vi v6, v0, 5",
+                "vadd.vv v2, v2, v6",
+                "vadd.vi v2, v2, 1",
+                "vsrl.vi v2, v2, 3",
+                "vmv.v.v v4, v0",
+                "vnmsac.vx v4, {c28}, v2",
+                "vle8.v v8, ({lut_ptr})",
+                "vle8.v v10, ({lut16})",
+                "vrgather.vv v12, v8, v2",
+                "vrgather.vv v14, v10, v4",
+                "vwadd.wv v16, v16, v12",
+                "vwadd.wv v16, v16, v14",
+                "add {w_ptr}, {w_ptr}, {stride_w}",
+                "add {lut_ptr}, {lut_ptr}, {stride_lut}",
+                "addi {chunk}, {chunk}, -1",
+                "bnez {chunk}, 4b",
+                concat!("vsetvli zero, {avl32}, e16, ", $m16, ", ta, ma"),
+                "vwadd.wv v24, v24, v16",
+                "bnez {rem}, 1b",
+                "3:",
+                concat!("vsetvli zero, {avl32}, e32, ", $m32, ", ta, ma"),
+                "vfcvt.f.x.v v24, v24",
+                "vse32.v v24, ({out_ptr})",
+                ".option pop",
+                w_ptr = inout(reg) block_weights => _,
+                lut_ptr = inout(reg) qlut => _,
+                rem = inout(reg) bytes_per_row => _,
+                chunk = out(reg) _,
+                lut16 = out(reg) _,
+                avl32 = in(reg) avl32,
+                c28 = in(reg) c28,
+                stride_w = in(reg) stride_w,
+                stride_lut = in(reg) stride_lut,
+                out_ptr = in(reg) out_32,
+                options(nostack)
+            )
+        };
+    }
+
+    if vlenb() >= 32 {
+        run_lut32!("m1", "m2", "m4");
+    } else {
+        run_lut32!("m2", "m4", "m8");
+    }
 }
 
 /// Evaluates a 32-row block of tiled weights against split `[lo | hi]` 2-table QLUTs using RVV 1.0 (`VLEN >= 128`).
@@ -212,79 +299,81 @@ pub unsafe fn gemv_lut_block32_wide_rvv(
     let stride_w: usize = 32;
     let stride_lut: usize = 64;
 
-    core::arch::asm!(
-        ".option push",
-        ".option arch, +v",
-        // Zero 32x i32 row accumulators in v24..v31 (m8).
-        "vsetvli zero, {avl32}, e32, m8, ta, ma",
-        "vmv.v.i v24, 0",
-        "beqz {rem}, 3f",
-        "1:",
-        // chunk = min(rem, 32)
-        "li {chunk}, 32",
-        "bltu {chunk}, {rem}, 2f",
-        "mv {chunk}, {rem}",
-        "2:",
-        "sub {rem}, {rem}, {chunk}",
-        // Zero lo (v16..v19) and hi (v20..v23) i16 chunk accumulators.
-        "vsetvli zero, {avl32}, e16, m4, ta, ma",
-        "vmv.v.i v16, 0",
-        "vmv.v.i v20, 0",
-        "vsetvli zero, {avl32}, e8, m2, ta, ma",
-        "4:",
-        "vle8.v v0, ({w_ptr})",
-        "addi {tmp16}, {lo_ptr}, 16",
-        // Decode h34 in 0..=8 and r3 in 0..=26 once for both lo and hi tables.
-        "vsrl.vi v2, v0, 2",
-        "vsrl.vi v6, v0, 5",
-        "vadd.vv v2, v2, v6",
-        "vadd.vi v2, v2, 1",
-        "vsrl.vi v2, v2, 3",
-        "vmv.v.v v4, v0",
-        "vnmsac.vx v4, {c28}, v2",
-        // lo lookup: |p34 + p012| <= 40 <= 127, exact in i8.
-        "vle8.v v8, ({lo_ptr})",
-        "vle8.v v10, ({tmp16})",
-        "vrgather.vv v12, v8, v2",
-        "vrgather.vv v14, v10, v4",
-        "vadd.vv v12, v12, v14",
-        "vwadd.wv v16, v16, v12",
-        // hi lookup: |p34 + p012| <= 40 <= 127, exact in i8.
-        "addi {tmp16}, {hi_ptr}, 16",
-        "vle8.v v8, ({hi_ptr})",
-        "vle8.v v10, ({tmp16})",
-        "vrgather.vv v12, v8, v2",
-        "vrgather.vv v14, v10, v4",
-        "vadd.vv v12, v12, v14",
-        "vwadd.wv v20, v20, v12",
-        "add {w_ptr}, {w_ptr}, {stride_w}",
-        "add {lo_ptr}, {lo_ptr}, {stride_lut}",
-        "add {hi_ptr}, {hi_ptr}, {stride_lut}",
-        "addi {chunk}, {chunk}, -1",
-        "bnez {chunk}, 4b",
-        // Flush (lo + 16 * hi) into i32 row accumulators (max 32 * 40 * 17 = 21760 < 32767).
-        "vsetvli zero, {avl32}, e16, m4, ta, ma",
-        "vsll.vi v20, v20, 4",
-        "vadd.vv v16, v16, v20",
-        "vwadd.wv v24, v24, v16",
-        "bnez {rem}, 1b",
-        "3:",
-        // Convert 32x i32 to f32 and store.
-        "vsetvli zero, {avl32}, e32, m8, ta, ma",
-        "vfcvt.f.x.v v24, v24",
-        "vse32.v v24, ({out_ptr})",
-        ".option pop",
-        w_ptr = inout(reg) block_weights => _,
-        lo_ptr = inout(reg) lo_qlut => _,
-        hi_ptr = inout(reg) hi_qlut => _,
-        rem = inout(reg) bytes_per_row => _,
-        chunk = out(reg) _,
-        tmp16 = out(reg) _,
-        avl32 = in(reg) avl32,
-        c28 = in(reg) c28,
-        stride_w = in(reg) stride_w,
-        stride_lut = in(reg) stride_lut,
-        out_ptr = in(reg) out_32,
-        options(nostack)
-    );
+    macro_rules! run_lut32_wide {
+        ($m8:literal, $m16:literal, $m32:literal) => {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +v",
+                concat!("vsetvli zero, {avl32}, e32, ", $m32, ", ta, ma"),
+                "vmv.v.i v24, 0",
+                "beqz {rem}, 3f",
+                "1:",
+                "li {chunk}, 32",
+                "bltu {chunk}, {rem}, 2f",
+                "mv {chunk}, {rem}",
+                "2:",
+                "sub {rem}, {rem}, {chunk}",
+                concat!("vsetvli zero, {avl32}, e16, ", $m16, ", ta, ma"),
+                "vmv.v.i v16, 0",
+                "vmv.v.i v20, 0",
+                concat!("vsetvli zero, {avl32}, e8, ", $m8, ", ta, ma"),
+                "4:",
+                "vle8.v v0, ({w_ptr})",
+                "addi {tmp16}, {lo_ptr}, 16",
+                "vsrl.vi v2, v0, 2",
+                "vsrl.vi v6, v0, 5",
+                "vadd.vv v2, v2, v6",
+                "vadd.vi v2, v2, 1",
+                "vsrl.vi v2, v2, 3",
+                "vmv.v.v v4, v0",
+                "vnmsac.vx v4, {c28}, v2",
+                "vle8.v v8, ({lo_ptr})",
+                "vle8.v v10, ({tmp16})",
+                "vrgather.vv v12, v8, v2",
+                "vrgather.vv v14, v10, v4",
+                "vadd.vv v12, v12, v14",
+                "vwadd.wv v16, v16, v12",
+                "addi {tmp16}, {hi_ptr}, 16",
+                "vle8.v v8, ({hi_ptr})",
+                "vle8.v v10, ({tmp16})",
+                "vrgather.vv v12, v8, v2",
+                "vrgather.vv v14, v10, v4",
+                "vadd.vv v12, v12, v14",
+                "vwadd.wv v20, v20, v12",
+                "add {w_ptr}, {w_ptr}, {stride_w}",
+                "add {lo_ptr}, {lo_ptr}, {stride_lut}",
+                "add {hi_ptr}, {hi_ptr}, {stride_lut}",
+                "addi {chunk}, {chunk}, -1",
+                "bnez {chunk}, 4b",
+                concat!("vsetvli zero, {avl32}, e16, ", $m16, ", ta, ma"),
+                "vsll.vi v20, v20, 4",
+                "vadd.vv v16, v16, v20",
+                "vwadd.wv v24, v24, v16",
+                "bnez {rem}, 1b",
+                "3:",
+                concat!("vsetvli zero, {avl32}, e32, ", $m32, ", ta, ma"),
+                "vfcvt.f.x.v v24, v24",
+                "vse32.v v24, ({out_ptr})",
+                ".option pop",
+                w_ptr = inout(reg) block_weights => _,
+                lo_ptr = inout(reg) lo_qlut => _,
+                hi_ptr = inout(reg) hi_qlut => _,
+                rem = inout(reg) bytes_per_row => _,
+                chunk = out(reg) _,
+                tmp16 = out(reg) _,
+                avl32 = in(reg) avl32,
+                c28 = in(reg) c28,
+                stride_w = in(reg) stride_w,
+                stride_lut = in(reg) stride_lut,
+                out_ptr = in(reg) out_32,
+                options(nostack)
+            )
+        };
+    }
+
+    if vlenb() >= 32 {
+        run_lut32_wide!("m1", "m2", "m4");
+    } else {
+        run_lut32_wide!("m2", "m4", "m8");
+    }
 }

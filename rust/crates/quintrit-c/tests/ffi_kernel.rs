@@ -89,7 +89,7 @@ fn cpu_features_and_kernel_queries_are_consistent() {
     // AUTO and SCALAR are always supported.
     assert!(supported(QUINTRIT_KERNEL_AUTO));
     assert!(supported(QUINTRIT_KERNEL_SCALAR));
-    assert_eq!(supported(QUINTRIT_KERNEL_SIMD32), mask & (QUINTRIT_CPU_AVX2 | QUINTRIT_CPU_NEON) != 0);
+    assert_eq!(supported(QUINTRIT_KERNEL_SIMD32), mask & (QUINTRIT_CPU_AVX2 | QUINTRIT_CPU_NEON | QUINTRIT_CPU_RVV) != 0);
     assert_eq!(
         supported(QUINTRIT_KERNEL_AVX512),
         mask & (QUINTRIT_CPU_AVX512F | QUINTRIT_CPU_AVX512BW | QUINTRIT_CPU_AVX512VBMI)

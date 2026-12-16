@@ -18,6 +18,10 @@ multiversion! {
     /// `logits[i] = x . weights[first_row + i]` for the rows of an F16 output head that exist (`first_row + i <
     /// vocab_size`). The loop over the rows is compiled together with the dot product (see [`crate::dispatch`]).
     fn f16_head_rows(x: &[u16], weights: &[u16], hidden: usize, first_row: usize, vocab_size: usize, logits: &mut [f32]) {
+        #[cfg(target_arch = "riscv64")]
+        if crate::ops::f16_head_rows_rvv(x, weights, hidden, first_row, vocab_size, logits) {
+            return;
+        }
         for (i, logit) in logits.iter_mut().enumerate() {
             let v = first_row + i;
             if v < vocab_size {

@@ -119,6 +119,7 @@ QUINTRIT_API uint32_t quintrit_abi_version(void);
 #define QUINTRIT_CPU_NEON_DOTPROD  ((uint64_t)1 << 9)
 #define QUINTRIT_CPU_NEON_I8MM     ((uint64_t)1 << 10)
 #define QUINTRIT_CPU_SVE2          ((uint64_t)1 << 11)
+#define QUINTRIT_CPU_RVV           ((uint64_t)1 << 16)
 
 QUINTRIT_API int quintrit_cpu_features(uint64_t* out_mask);
 

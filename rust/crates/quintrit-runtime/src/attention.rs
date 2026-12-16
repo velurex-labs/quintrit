@@ -645,10 +645,10 @@ fn apply_bias(dst: &mut [f32], bias: Option<&[f32]>) {
 /// serial loop. The serial loop is about eight times slower per position on the Neoverse-N2 than on the Zen 4 EPYC, while the fork costs about the same
 /// (15 to 20 us), so the break-even differs: measured with `benches/attention_threshold.rs` (both value numerics, 4 and 8 threads, 8 to 32 heads) it
 /// is at 8 to 24 positions of a 20-head layer on the N2 and at 100 to 200 on the EPYC. The values are set a little above the lower end of those ranges.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub const PARALLEL_ATTENTION_MIN_WORK: usize = 256;
 /// See the AArch64 value.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 pub const PARALLEL_ATTENTION_MIN_WORK: usize = 2048;
 /// What [`attend_heads`] needs to know about the heads of one attention layer and the position.
 #[derive(Debug, Clone, Copy)]

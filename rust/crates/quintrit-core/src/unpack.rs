@@ -46,6 +46,12 @@ fn dispatch<const HIGH_FIRST: bool>(src: &[u8], out: &mut [i8]) {
         unsafe { arm::decode::<HIGH_FIRST>(src, out) };
         return;
     }
+    #[cfg(target_arch = "riscv64")]
+    if crate::simd::rvv::rvv_supported() {
+        // SAFETY: RVV 1.0 (`VLEN >= 128`) is available and the lengths were checked by the caller.
+        unsafe { rvv::decode::<HIGH_FIRST>(src, out) };
+        return;
+    }
     #[allow(unreachable_code)]
     decode_portable::<HIGH_FIRST>(src, out);
 }
@@ -149,6 +155,75 @@ mod arm {
                     plane!(2);
                     plane!(3);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+mod rvv {
+    use super::{PLANE_GROUP_BYTES, PLANE_GROUP_TRITS, plane_shift};
+
+    static CODE_TO_TRIT: [i8; 4] = [-1, 0, 1, 0];
+
+    /// # Safety
+    /// The CPU must support RVV 1.0 (`VLEN >= 128`); `src.len()` is a multiple of 32 and `out.len() == 4 * src.len()`.
+    pub unsafe fn decode<const HIGH_FIRST: bool>(src: &[u8], out: &mut [i8]) {
+        let avl32: usize = 32;
+        let avl4: usize = 4;
+        let s0 = plane_shift::<HIGH_FIRST>(0);
+        let s1 = plane_shift::<HIGH_FIRST>(1);
+        let s2 = plane_shift::<HIGH_FIRST>(2);
+        let s3 = plane_shift::<HIGH_FIRST>(3);
+        let lut_ptr = CODE_TO_TRIT.as_ptr();
+
+        for (group, trits) in src.chunks_exact(PLANE_GROUP_BYTES).zip(out.chunks_exact_mut(PLANE_GROUP_TRITS)) {
+            let src_ptr = group.as_ptr();
+            let dst_ptr = trits.as_mut_ptr();
+            // SAFETY: `group` is 32 bytes, `trits` is 128 bytes, and RVV 1.0 (`VLEN >= 128`) is available.
+            unsafe {
+                core::arch::asm!(
+                    ".option push",
+                    ".option arch, +v",
+                    "vsetvli zero, {avl4}, e8, m1, ta, ma",
+                    "vle8.v v8, ({lut})",
+                    "vsetvli zero, {avl32}, e8, m2, ta, ma",
+                    "vle8.v v0, ({src})",
+                    // Plane 0
+                    "vsrl.vx v2, v0, {s0}",
+                    "vand.vi v2, v2, 3",
+                    "vrgather.vv v4, v8, v2",
+                    "vse8.v v4, ({dst})",
+                    // Plane 1
+                    "addi {dst}, {dst}, 32",
+                    "vsrl.vx v2, v0, {s1}",
+                    "vand.vi v2, v2, 3",
+                    "vrgather.vv v4, v8, v2",
+                    "vse8.v v4, ({dst})",
+                    // Plane 2
+                    "addi {dst}, {dst}, 32",
+                    "vsrl.vx v2, v0, {s2}",
+                    "vand.vi v2, v2, 3",
+                    "vrgather.vv v4, v8, v2",
+                    "vse8.v v4, ({dst})",
+                    // Plane 3
+                    "addi {dst}, {dst}, 32",
+                    "vsrl.vx v2, v0, {s3}",
+                    "vand.vi v2, v2, 3",
+                    "vrgather.vv v4, v8, v2",
+                    "vse8.v v4, ({dst})",
+                    ".option pop",
+                    avl32 = in(reg) avl32,
+                    avl4 = in(reg) avl4,
+                    lut = in(reg) lut_ptr,
+                    src = in(reg) src_ptr,
+                    dst = inout(reg) dst_ptr => _,
+                    s0 = in(reg) s0,
+                    s1 = in(reg) s1,
+                    s2 = in(reg) s2,
+                    s3 = in(reg) s3,
+                    options(nostack)
+                );
             }
         }
     }

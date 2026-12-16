@@ -240,10 +240,56 @@ multiversion! {
 multiversion! {
     /// `state[j][e] = fma(k[e], delta[j], state[j][e])` for the `hd` rows `j` of a transposed recurrent state.
     fn rank_one_update(state: &mut [f32], k: &[f32], delta: &[f32], hd: usize) {
+        #[cfg(target_arch = "riscv64")]
+        if quintrit_core::simd::rvv::rvv_supported() {
+            // SAFETY: RVV 1.0 (`VLEN >= 128`) is available; `state` holds `hd * hd`, `k` and `delta` hold `hd`.
+            unsafe { rank_one_update_rvv(state, k, delta, hd) };
+            return;
+        }
         for j in 0..hd {
             let dj = delta[j];
             for (e, &ki) in state[j * hd..(j + 1) * hd].iter_mut().zip(k) {
                 *e = ki.mul_add(dj, *e);
+            }
+        }
+    }
+}
+
+/// RVV 1.0 `rank_one_update`: `state[j][e] = fma(k[e], delta[j], state[j][e])`.
+///
+/// # Safety
+/// The CPU must support RVV 1.0 (`VLEN >= 128`). `state.len() >= hd * hd`, `k.len() >= hd`, `delta.len() >= hd`.
+#[cfg(target_arch = "riscv64")]
+unsafe fn rank_one_update_rvv(state: &mut [f32], k: &[f32], delta: &[f32], hd: usize) {
+    for j in 0..hd {
+        let dj = delta[j];
+        let mut rem = hd;
+        // SAFETY: `j < hd` and `state` has at least `hd * hd` elements.
+        let mut sp = unsafe { state.as_mut_ptr().add(j * hd) };
+        let mut kp = k.as_ptr();
+        let mut vl: usize;
+        while rem > 0 {
+            // SAFETY: `sp` and `kp` are valid for `rem` `f32` elements; RVV 1.0 is supported.
+            unsafe {
+                core::arch::asm!(
+                    ".option push",
+                    ".option arch, +v",
+                    "vsetvli {vl}, {rem}, e32, m4, ta, ma",
+                    "vle32.v v0, ({kp})",
+                    "vle32.v v4, ({sp})",
+                    "vfmacc.vf v4, {dj}, v0",
+                    "vse32.v v4, ({sp})",
+                    ".option pop",
+                    vl = out(reg) vl,
+                    rem = in(reg) rem,
+                    sp = in(reg) sp,
+                    kp = in(reg) kp,
+                    dj = in(freg) dj,
+                    options(nostack)
+                );
+                rem -= vl;
+                sp = sp.add(vl);
+                kp = kp.add(vl);
             }
         }
     }

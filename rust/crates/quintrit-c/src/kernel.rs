@@ -29,6 +29,7 @@ pub const QUINTRIT_CPU_NEON: u64 = 1 << 8;
 pub const QUINTRIT_CPU_NEON_DOTPROD: u64 = 1 << 9;
 pub const QUINTRIT_CPU_NEON_I8MM: u64 = 1 << 10;
 pub const QUINTRIT_CPU_SVE2: u64 = 1 << 11;
+pub const QUINTRIT_CPU_RVV: u64 = 1 << 16;
 
 /// Maximum thread count accepted by the API (every distinct count creates a persistent worker pool).
 pub const QUINTRIT_MAX_THREADS: u32 = quintrit_core::MAX_THREADS as u32;
@@ -97,7 +98,11 @@ fn simd32_supported() -> bool {
 fn simd32_supported() -> bool {
     true
 }
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(target_arch = "riscv64")]
+fn simd32_supported() -> bool {
+    quintrit_core::simd::rvv::rvv_supported()
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
 fn simd32_supported() -> bool {
     false
 }
@@ -192,6 +197,12 @@ pub unsafe extern "C" fn quintrit_cpu_features(out_mask: *mut u64) -> c_int {
             }
             if std::arch::is_aarch64_feature_detected!("sve2") {
                 mask |= QUINTRIT_CPU_SVE2;
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            if quintrit_core::simd::rvv::rvv_supported() {
+                mask |= QUINTRIT_CPU_RVV;
             }
         }
         // SAFETY: validated by write_out.

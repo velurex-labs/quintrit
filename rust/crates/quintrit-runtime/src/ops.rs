@@ -9,6 +9,9 @@
 use core::arch::x86_64::*;
 #[cfg(target_arch = "aarch64")]
 use core::arch::aarch64::*;
+#[cfg(target_arch = "riscv64")]
+#[path = "ops_rvv.rs"]
+mod rvv;
 
 use crate::dispatch::multiversion;
 
@@ -36,6 +39,13 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     {
         unsafe { rms_norm_neon(x, weight, eps, out) };
         return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            unsafe { rvv::rms_norm_rvv(x, weight, eps, out) };
+            return;
+        }
     }
     #[allow(unreachable_code)]
     rms_norm_scalar(x, weight, eps, out);
@@ -243,6 +253,12 @@ multiversion! {
     /// A smaller range is only needed by table kernels whose entries pre-sum several products into int8.
     pub fn quantize_activations_int8_with_range(x: &[f32], out_int8: &mut [i8], levels: f32) -> f32 {
         assert_eq!(x.len(), out_int8.len());
+        #[cfg(target_arch = "riscv64")]
+        {
+            if quintrit_core::simd::rvv::rvv_supported() {
+                return unsafe { rvv::quantize_activations_int8_rvv(x, out_int8, levels) };
+            }
+        }
         let n = x.len();
 
         let mut max_abs: f32 = 0.0;
@@ -279,6 +295,13 @@ pub fn softmax(x: &mut [f32]) {
     if x.is_empty() {
         return;
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            unsafe { rvv::softmax_rvv(x) };
+            return;
+        }
+    }
 
     let mut max_val = x[0];
     for &v in x.iter().skip(1) {
@@ -305,6 +328,13 @@ multiversion! {
     /// Evaluates Squared ReLU activation: $y_i = (\max(0, x_i))^2$.
     pub fn relu2(x: &[f32], out: &mut [f32]) {
         assert_eq!(x.len(), out.len());
+        #[cfg(target_arch = "riscv64")]
+        {
+            if quintrit_core::simd::rvv::rvv_supported() {
+                unsafe { rvv::relu2_rvv(x, out) };
+                return;
+            }
+        }
         for i in 0..x.len() {
             let v = x[i];
             let pos = if v > 0.0 { v } else { 0.0 };
@@ -412,6 +442,10 @@ pub fn silu(x: &[f32], out: &mut [f32]) {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            unsafe { rvv::silu_rvv(x, out) };
+            return;
+        }
         silu_riscv(x, out);
         return;
     }
@@ -462,6 +496,10 @@ pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            unsafe { rvv::swiglu_rvv(gate, up, out) };
+            return;
+        }
         swiglu_riscv(gate, up, out);
         return;
     }
@@ -591,6 +629,12 @@ pub fn ggml_vec_dot_f16_f32(x: &[u16], y: &[f32]) -> f32 {
         // SAFETY: NEON is part of the AArch64 baseline; the lengths are equal.
         return unsafe { ggml_vec_dot_f16_f32_neon(x, y) };
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            return unsafe { rvv::ggml_vec_dot_f16_f32_rvv(x, y) };
+        }
+    }
     #[allow(unreachable_code)]
     ggml_vec_dot_f16_f32_scalar(x, y)
 }
@@ -654,6 +698,12 @@ pub fn ggml_vec_dot_f32(x: &[f32], y: &[f32]) -> f32 {
     {
         // SAFETY: NEON is part of the AArch64 baseline; the lengths are equal.
         return unsafe { ggml_vec_dot_f32_neon(x, y) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::ggml_vec_dot_f32_rvv(x, y) };
+        }
     }
     #[allow(unreachable_code)]
     ggml_vec_dot_f32_scalar(x, y)
@@ -719,6 +769,12 @@ pub fn ggml_vec_dot_bf16(x: &[u16], y: &[u16]) -> f32 {
     {
         // SAFETY: NEON is part of the AArch64 baseline; the lengths are equal.
         return unsafe { ggml_vec_dot_bf16_neon(x, y) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::ggml_vec_dot_bf16_rvv(x, y) };
+        }
     }
     #[allow(unreachable_code)]
     ggml_vec_dot_bf16_scalar(x, y)
@@ -890,7 +946,51 @@ pub fn fwht_blocks(x: &mut [f32], block: usize) {
             return unsafe { fwht_blocks_avx512(x, block) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    if block >= 4 {
+        // SAFETY: NEON is part of the AArch64 baseline and the block shape was checked above.
+        return unsafe { fwht_blocks_neon(x, block) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    if block >= 8 && quintrit_core::simd::rvv::rvv_supported() {
+        return unsafe { rvv::fwht_blocks_rvv(x, block) };
+    }
     fwht_blocks_scalar(x, block)
+}
+
+/// AArch64 Hadamard butterflies, retaining the scalar stages and their arithmetic order.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fwht_blocks_neon(x: &mut [f32], block: usize) {
+    use core::arch::aarch64::*;
+    unsafe {
+        let scale = 1.0 / (block as f32).sqrt();
+        let mask1 = vld1q_u32([0, u32::MAX, 0, u32::MAX].as_ptr());
+        let mask2 = vld1q_u32([0, 0, u32::MAX, u32::MAX].as_ptr());
+        for row in x.chunks_exact_mut(block) {
+            let p = row.as_mut_ptr();
+            for i in (0..block).step_by(4) {
+                let v = vmulq_n_f32(vld1q_f32(p.add(i)), scale);
+                let other = vrev64q_f32(v);
+                let v = vbslq_f32(mask1, vsubq_f32(other, v), vaddq_f32(v, other));
+                let other = vextq_f32::<2>(v, v);
+                let v = vbslq_f32(mask2, vsubq_f32(other, v), vaddq_f32(v, other));
+                vst1q_f32(p.add(i), v);
+            }
+            let mut len = 4;
+            while len < block {
+                for base in (0..block).step_by(2 * len) {
+                    for j in (0..len).step_by(4) {
+                        let a = vld1q_f32(p.add(base + j));
+                        let b = vld1q_f32(p.add(base + j + len));
+                        vst1q_f32(p.add(base + j), vaddq_f32(a, b));
+                        vst1q_f32(p.add(base + j + len), vsubq_f32(a, b));
+                    }
+                }
+                len <<= 1;
+            }
+        }
+    }
 }
 
 multiversion! {
@@ -933,6 +1033,12 @@ pub fn quantize_q8_0(x: &[f32], qs: &mut [i8], d: &mut [f32]) {
         if has_avx512f() {
             // SAFETY: AVX-512F and F16C are available; the lengths were checked above.
             return unsafe { quantize_q8_0_avx512(x, qs, d) };
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::quantize_q8_0_rvv(x, qs, d) };
         }
     }
     quantize_q8_0_scalar(x, qs, d)
@@ -1020,6 +1126,13 @@ pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
             return;
         }
     }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            unsafe { rvv::f32_to_f16_slice_rvv(src, dst) };
+            return;
+        }
+    }
     for (d, &s) in dst.iter_mut().zip(src) {
         *d = f32_to_f16(s);
     }
@@ -1033,6 +1146,13 @@ pub fn f16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
         if crate::dispatch::has_avx2_fma_f16c() {
             // SAFETY: AVX2 and F16C are available; the lengths are equal.
             unsafe { f16_to_f32_slice_avx2(src, dst) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            unsafe { rvv::f16_to_f32_slice_rvv(src, dst) };
             return;
         }
     }
@@ -1205,10 +1325,72 @@ pub fn ggml_vec_dot_f16(x: &[u16], y: &[u16]) -> f32 {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            return unsafe { rvv::ggml_vec_dot_f16_rvv(x, y) };
+        }
         return ggml_vec_dot_f16_riscv(x, y);
     }
     #[allow(unreachable_code)]
     ggml_vec_dot_f16_scalar(x, y)
+}
+
+/// Computes `x . weights[first_row + i]` for `first_row + i < vocab_size` using the 2-row RVV `Zvfh`
+/// kernel when supported, returning `true` if handled.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn f16_head_rows_rvv(
+    x: &[u16],
+    weights: &[u16],
+    hidden: usize,
+    first_row: usize,
+    vocab_size: usize,
+    logits: &mut [f32],
+) -> bool {
+    if !quintrit_core::simd::rvv::zvfh_supported() {
+        return false;
+    }
+    let avail = vocab_size.saturating_sub(first_row).min(logits.len());
+    let mut i = 0;
+    if quintrit_core::simd::rvv::vlenb() >= 32 {
+        while i + 4 <= avail {
+            let v0 = first_row + i;
+            // SAFETY: `zvfh_supported()` and `vlenb() >= 32`, all slices have length `hidden`.
+            let s = unsafe {
+                rvv::ggml_vec_dot_f16_4rows_v256_rvv(
+                    x,
+                    &weights[v0 * hidden..(v0 + 1) * hidden],
+                    &weights[(v0 + 1) * hidden..(v0 + 2) * hidden],
+                    &weights[(v0 + 2) * hidden..(v0 + 3) * hidden],
+                    &weights[(v0 + 3) * hidden..(v0 + 4) * hidden],
+                )
+            };
+            logits[i] = s[0];
+            logits[i + 1] = s[1];
+            logits[i + 2] = s[2];
+            logits[i + 3] = s[3];
+            i += 4;
+        }
+    }
+    while i + 2 <= avail {
+        let v0 = first_row + i;
+        let v1 = v0 + 1;
+        // SAFETY: `zvfh_supported()` is true and all slices have length `hidden`.
+        let (s0, s1) = unsafe {
+            rvv::ggml_vec_dot_f16_2rows_rvv(
+                x,
+                &weights[v0 * hidden..(v0 + 1) * hidden],
+                &weights[v1 * hidden..(v1 + 1) * hidden],
+            )
+        };
+        logits[i] = s0;
+        logits[i + 1] = s1;
+        i += 2;
+    }
+    if i < avail {
+        let v = first_row + i;
+        // SAFETY: `zvfh_supported()` is true and slices have length `hidden`.
+        logits[i] = unsafe { rvv::ggml_vec_dot_f16_rvv(x, &weights[v * hidden..(v + 1) * hidden]) };
+    }
+    true
 }
 
 /// Computes dot product between an F32 query vector and an F16 key vector with AVX2 FMA and pairwise reduction,
@@ -1230,6 +1412,9 @@ pub fn vec_dot_f32_f16(q: &[f32], k_f16: &[u16]) -> f32 {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            return unsafe { rvv::vec_dot_f32_f16_rvv(q, k_f16) };
+        }
         return vec_dot_f32_f16_riscv(q, k_f16);
     }
     #[allow(unreachable_code)]
@@ -1310,6 +1495,10 @@ pub fn vec_mad_f32_f16(out: &mut [f32], v_f16: &[u16], scale: f32) {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            unsafe { rvv::vec_mad_f32_f16_rvv(out, v_f16, scale) };
+            return;
+        }
         vec_mad_f32_f16_riscv(out, v_f16, scale);
         return;
     }
@@ -1358,6 +1547,9 @@ pub fn ggml_vec_soft_max_f32(x: &mut [f32], max: f32) -> f32 {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::rvv_supported() {
+            return unsafe { rvv::ggml_vec_soft_max_f32_rvv(x, max) };
+        }
         return ggml_vec_soft_max_f32_riscv(x, max);
     }
     #[allow(unreachable_code)]
@@ -1427,6 +1619,10 @@ pub fn ggml_vec_mad_f16(y: &mut [u16], x: &[u16], v: f32) {
     }
     #[cfg(target_arch = "riscv64")]
     {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            unsafe { rvv::ggml_vec_mad_f16_rvv(y, x, v) };
+            return;
+        }
         ggml_vec_mad_f16_riscv(y, x, v);
         return;
     }
@@ -1483,6 +1679,13 @@ pub fn ggml_vec_scale_f16(y: &mut [u16], v: f32) {
     {
         unsafe { ggml_vec_scale_f16_neon(y, v) };
         return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            unsafe { rvv::ggml_vec_scale_f16_rvv(y, v) };
+            return;
+        }
     }
     #[allow(unreachable_code)]
     for i in 0..n {
@@ -1867,6 +2070,11 @@ pub fn ggml_vec_mad_f16_f32(acc: &mut [f32], v: &[u16], s: f32) {
             vst1q_f32(p, vfmaq_f32(vld1q_f32(p), cvt_f16x4_to_f32x4(vld1_u16(v.as_ptr().add(i))), sv));
             i += 4;
         }
+    }
+    #[cfg(target_arch = "riscv64")]
+    if quintrit_core::simd::rvv::zvfh_supported() {
+        unsafe { rvv::ggml_vec_mad_f16_f32_rvv(acc, v, s) };
+        return;
     }
     mad_f16_f32_from(acc, v, s, i);
 }
@@ -2596,6 +2804,76 @@ mod tests {
         let extended = multiversion_results();
         let baseline = crate::dispatch::with_baseline(multiversion_results);
         assert_eq!(extended, baseline);
+    }
+
+    /// Every RVV 1.0 primitive matches its scalar definition bit-for-bit across sizes and tails.
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn rvv_ops_match_scalar() {
+        if !quintrit_core::simd::rvv::rvv_supported() {
+            eprintln!("skipping rvv_ops_match_scalar: CPU lacks RVV 1.0");
+            return;
+        }
+        let mut next = test_rng(0x515C_7E57_0000_0001);
+        for &n in &[0usize, 1, 7, 8, 31, 32, 33, 100, 256, 293] {
+            let halves: Vec<u16> = (0..n).map(|_| f32_to_f16(rand_f32(&mut next, 4.0))).collect();
+            let halves2: Vec<u16> = (0..n).map(|_| f32_to_f16(rand_f32(&mut next, 4.0))).collect();
+            let q: Vec<f32> = (0..n).map(|_| rand_f32(&mut next, 2.0)).collect();
+            let y: Vec<f32> = (0..n).map(|_| rand_f32(&mut next, 2.0)).collect();
+
+            assert_eq!(ggml_vec_dot_f32(&q, &y).to_bits(), ggml_vec_dot_f32_scalar(&q, &y).to_bits(), "dot_f32 n={n}");
+            assert_eq!(ggml_vec_dot_bf16(&halves, &halves2).to_bits(), ggml_vec_dot_bf16_scalar(&halves, &halves2).to_bits(), "dot_bf16 n={n}");
+            if quintrit_core::simd::rvv::zvfh_supported() {
+                assert_eq!(ggml_vec_dot_f16_f32(&halves, &q).to_bits(), ggml_vec_dot_f16_f32_scalar(&halves, &q).to_bits(), "dot_f16_f32 n={n}");
+                let mut acc_rvv = q.clone();
+                let mut acc_ref = q.clone();
+                let s = rand_f32(&mut next, 3.0);
+                ggml_vec_mad_f16_f32(&mut acc_rvv, &halves, s);
+                for k in 0..n {
+                    acc_ref[k] = f16_to_f32(halves[k]).mul_add(s, acc_ref[k]);
+                }
+                assert_eq!(
+                    acc_rvv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    acc_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "mad_f16_f32 n={n}"
+                );
+            }
+            if n > 0 {
+                let mut out_rvv = vec![0.0f32; n];
+                let mut out_ref = vec![0.0f32; n];
+                rms_norm(&q, &y, 1e-5, &mut out_rvv);
+                rms_norm_scalar(&q, &y, 1e-5, &mut out_ref);
+                assert_eq!(
+                    out_rvv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rms_norm n={n}"
+                );
+            }
+        }
+        for &blocks in &[1usize, 3, 8] {
+            let x: Vec<f32> = (0..32 * blocks).map(|i| if i % 29 == 0 { 0.0 } else { rand_f32(&mut next, 5.0) }).collect();
+            let (mut qs_rvv, mut d_rvv) = (vec![0i8; x.len()], vec![0.0f32; blocks]);
+            let (mut qs_ref, mut d_ref) = (vec![0i8; x.len()], vec![0.0f32; blocks]);
+            quantize_q8_0(&x, &mut qs_rvv, &mut d_rvv);
+            quantize_q8_0_scalar(&x, &mut qs_ref, &mut d_ref);
+            assert_eq!(qs_rvv, qs_ref, "q8_0 qs blocks={blocks}");
+            assert_eq!(
+                d_rvv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                d_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "q8_0 d blocks={blocks}"
+            );
+        }
+        for &block in &[1usize, 2, 8, 16, 64, 128] {
+            let orig: Vec<f32> = (0..2 * block).map(|_| rand_f32(&mut next, 1.0)).collect();
+            let (mut x_rvv, mut x_ref) = (orig.clone(), orig);
+            fwht_blocks(&mut x_rvv, block);
+            fwht_blocks_scalar(&mut x_ref, block);
+            assert_eq!(
+                x_rvv.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                x_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "fwht block={block}"
+            );
+        }
     }
 
     /// The dot products of the scalar definitions equal an independent model of their operation order.

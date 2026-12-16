@@ -42,6 +42,8 @@ A value above 1 means that the quintrit kernel is faster.
   The AVX2 `quintrit` kernel against the same baseline is listed in the table for completeness. It is not shown in
   the chart.
 
+- **RISC-V 64 (RVV 1.0):** no BitNet-vs-quintrit comparison is performed on RISC-V, because Microsoft BitNet provides no RISC-V / RVV implementation (its `mad` and `lut` kernels only target AVX2 and NEON and fall back to scalar on RISC-V).
+
 ### Method
 
 - **Workload:** the weight-streaming pattern of one decode step of Falcon3-10B: the seven projections of every
@@ -110,6 +112,8 @@ feature `bitnet-baseline` the end-to-end benchmarks run them on a whole model (s
 A token-level comparison will be added to this page once it has been measured on every machine.
 
 ## Memory ceiling
+
+- **RISC-V 64 (RVV 1.0):** no BitNet-vs-quintrit comparison is performed on RISC-V, because Microsoft BitNet provides no RISC-V / RVV implementation (its `mad` and `lut` kernels only target AVX2 and NEON and fall back to scalar on RISC-V).
 
 ### Method: the memory ceiling first
 

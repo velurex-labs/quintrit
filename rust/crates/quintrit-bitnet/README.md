@@ -20,7 +20,7 @@ The kernels are transcribed, not tuned: data layouts, tiling and the order of th
 kernels, so that a difference between a BitNet kernel and a quintrit kernel can be attributed to the encoding and not
 to tuning effort. For that reason the sources are not optimized, extended or restructured.
 
-The `lut` kernel is not Microsoft's TL1 or TL2 format; it applies a pair table to the same 4-trit weights.
+The `lut` kernel is not Microsoft's TL1 or TL2 format; it applies a pair table to the same 4-trit weights. Microsoft BitNet provides no RISC-V / RVV implementation (`mad` and `lut` fall back to scalar on `riscv64`), so no BitNet-vs-quintrit comparison is performed on RISC-V.
 
 ## Tests
 

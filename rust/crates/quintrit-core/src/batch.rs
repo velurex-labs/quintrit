@@ -45,6 +45,9 @@ pub enum BatchKernel {
     /// NEON with the dot-product extension, 32 rows per pass.
     #[cfg(target_arch = "aarch64")]
     NeonDot,
+    /// RISC-V Vector extension (RVV 1.0), 32 rows per pass.
+    #[cfg(target_arch = "riscv64")]
+    Rvv,
     /// The definition, for tests and for CPUs without one of the kernels above (slow).
     Portable,
 }
@@ -62,6 +65,8 @@ impl BatchKernel {
             }
             #[cfg(target_arch = "aarch64")]
             Self::NeonDot => std::arch::is_aarch64_feature_detected!("dotprod"),
+            #[cfg(target_arch = "riscv64")]
+            Self::Rvv => crate::simd::rvv::rvv_supported(),
             Self::Portable => true,
         }
     }
@@ -78,6 +83,12 @@ impl BatchKernel {
         {
             if Self::NeonDot.available() {
                 return Some(Self::NeonDot);
+            }
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            if Self::Rvv.available() {
+                return Some(Self::Rvv);
             }
         }
         None
@@ -205,6 +216,9 @@ unsafe fn run_group(kernel: BatchKernel, job: &Prepared<'_>, input: &Input, toke
         #[cfg(target_arch = "aarch64")]
         // SAFETY: guaranteed by the caller.
         BatchKernel::NeonDot => unsafe { neon::run_group_dot(job, input, tokens, first, n_rows) },
+        #[cfg(target_arch = "riscv64")]
+        // SAFETY: guaranteed by the caller.
+        BatchKernel::Rvv => unsafe { rvv::run_group(job, input, tokens, first, n_rows) },
         BatchKernel::Portable => {
             let row_bytes = tile_row_bytes(job.cols);
             for r in first..first + n_rows {
@@ -778,6 +792,223 @@ mod neon {
     }
 }
 
+#[cfg(target_arch = "riscv64")]
+mod rvv {
+    use super::{Input, Prepared, UNIT, ZERO_TRITS, packed_len};
+    use crate::lut::{MAP_012, MAP_34};
+    use crate::pack::tile_row_bytes;
+    use std::cell::RefCell;
+
+    /// Units of 4 byte columns decoded per segment: `8 * 5 * 4 * 32 = 5120` bytes in L1,
+    /// `8 * 5 * 4 = 160` planes (`160 * 128 = 20480 < 32767`, safe in `i16`).
+    const SEGMENT_UNITS: usize = 8;
+
+    const fn make_012_lut(plane: usize) -> [i8; 32] {
+        let mut t = [0i8; 32];
+        let mut s = 0;
+        while s < 32 {
+            t[s] = match plane {
+                0 => MAP_012[s].0,
+                1 => MAP_012[s].1,
+                _ => MAP_012[s].2,
+            };
+            s += 1;
+        }
+        t
+    }
+
+    const fn make_34_lut(plane: usize) -> [i8; 32] {
+        let mut t = [0i8; 32];
+        let mut s = 0;
+        while s < 16 {
+            t[s] = if plane == 3 { MAP_34[s].0 } else { MAP_34[s].1 };
+            s += 1;
+        }
+        t
+    }
+
+    static T0_LUT: [i8; 32] = make_012_lut(0);
+    static T1_LUT: [i8; 32] = make_012_lut(1);
+    static T2_LUT: [i8; 32] = make_012_lut(2);
+    static T3_LUT: [i8; 32] = make_34_lut(3);
+    static T4_LUT: [i8; 32] = make_34_lut(4);
+
+    thread_local! {
+        static SCRATCH: RefCell<(Vec<i8>, Vec<i32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    /// Decodes `n_units` units (`4 * n_units` byte columns) of a 32-row tile into `buf` in
+    /// `[u_local][plane][k][row]` order (`32` `i8` trits per `(u_local, plane, k)`).
+    ///
+    /// # Safety
+    /// RVV 1.0 (`VLEN >= 128`); `tile` points at the start of the 32-row group; `buf` holds `n_units * 20 * 32` bytes.
+    unsafe fn decode_units(
+        tile: *const u8,
+        tile_rows: usize,
+        row_bytes: usize,
+        seg_unit: usize,
+        n_units: usize,
+        buf: *mut i8,
+    ) {
+        let avl32: usize = 32;
+        let c28: usize = 28;
+        let zero_trits: usize = ZERO_TRITS as usize;
+        for u in 0..n_units {
+            let c0 = (seg_unit + u) * UNIT;
+            let u_buf = unsafe { buf.add(u * 20 * 32) };
+            for k in 0..UNIT {
+                let c = c0 + k;
+                let col_ptr = if c < row_bytes {
+                    unsafe { tile.add(c * tile_rows) }
+                } else {
+                    core::ptr::null()
+                };
+                let dst0 = unsafe { u_buf.add(k * 32) };
+                let dst1 = unsafe { u_buf.add(128 + k * 32) };
+                let dst2 = unsafe { u_buf.add(256 + k * 32) };
+                let dst3 = unsafe { u_buf.add(384 + k * 32) };
+                let dst4 = unsafe { u_buf.add(512 + k * 32) };
+                unsafe {
+                    core::arch::asm!(
+                        ".option push",
+                        ".option arch, +v",
+                        "vsetvli zero, {avl32}, e8, m2, ta, ma",
+                        "beqz {col_ptr}, 1f",
+                        "vle8.v v0, ({col_ptr})",
+                        "j 2f",
+                        "1:",
+                        "vmv.v.x v0, {zero_trits}",
+                        "2:",
+                        // h34 in v2, r3 in v4
+                        "vsrl.vi v2, v0, 2",
+                        "vsrl.vi v6, v0, 5",
+                        "vadd.vv v2, v2, v6",
+                        "vadd.vi v2, v2, 1",
+                        "vsrl.vi v2, v2, 3",
+                        "vmv.v.v v4, v0",
+                        "vnmsac.vx v4, {c28}, v2",
+                        "vle8.v v6, ({t0})",
+                        "vrgather.vv v8, v6, v4",
+                        "vse8.v v8, ({dst0})",
+                        "vle8.v v6, ({t1})",
+                        "vrgather.vv v8, v6, v4",
+                        "vse8.v v8, ({dst1})",
+                        "vle8.v v6, ({t2})",
+                        "vrgather.vv v8, v6, v4",
+                        "vse8.v v8, ({dst2})",
+                        "vle8.v v6, ({t3})",
+                        "vrgather.vv v8, v6, v2",
+                        "vse8.v v8, ({dst3})",
+                        "vle8.v v6, ({t4})",
+                        "vrgather.vv v8, v6, v2",
+                        "vse8.v v8, ({dst4})",
+                        ".option pop",
+                        avl32 = in(reg) avl32,
+                        c28 = in(reg) c28,
+                        zero_trits = in(reg) zero_trits,
+                        col_ptr = in(reg) col_ptr,
+                        t0 = in(reg) T0_LUT.as_ptr(),
+                        t1 = in(reg) T1_LUT.as_ptr(),
+                        t2 = in(reg) T2_LUT.as_ptr(),
+                        t3 = in(reg) T3_LUT.as_ptr(),
+                        t4 = in(reg) T4_LUT.as_ptr(),
+                        dst0 = in(reg) dst0,
+                        dst1 = in(reg) dst1,
+                        dst2 = in(reg) dst2,
+                        dst3 = in(reg) dst3,
+                        dst4 = in(reg) dst4,
+                        options(nostack)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Accumulates `n_planes` (`<= 160`) decoded 32-row planes against `act_ptr[0..n_planes]` into `acc_ptr[0..32]`.
+    ///
+    /// # Safety
+    /// RVV 1.0 (`VLEN >= 128`); `n_planes <= 160`; `buf` has `n_planes * 32` `i8`s; `act_ptr` has `n_planes` `i8`s;
+    /// `acc_ptr` has `32` `i32`s.
+    unsafe fn accumulate_token(buf: *const i8, n_planes: usize, act_ptr: *const i8, acc_ptr: *mut i32) {
+        let avl32: usize = 32;
+        unsafe {
+            core::arch::asm!(
+                ".option push",
+                ".option arch, +v",
+                "vsetvli zero, {avl32}, e32, m8, ta, ma",
+                "vle32.v v24, ({acc_ptr})",
+                "vsetvli zero, {avl32}, e16, m4, ta, ma",
+                "vmv.v.i v16, 0",
+                "vsetvli zero, {avl32}, e8, m2, ta, ma",
+                "beqz {rem}, 2f",
+                "1:",
+                "vle8.v v0, ({buf})",
+                "lb {a}, 0({act})",
+                "vwmacc.vx v16, {a}, v0",
+                "addi {buf}, {buf}, 32",
+                "addi {act}, {act}, 1",
+                "addi {rem}, {rem}, -1",
+                "bnez {rem}, 1b",
+                "2:",
+                "vsetvli zero, {avl32}, e16, m4, ta, ma",
+                "vwadd.wv v24, v24, v16",
+                "vsetvli zero, {avl32}, e32, m8, ta, ma",
+                "vse32.v v24, ({acc_ptr})",
+                ".option pop",
+                avl32 = in(reg) avl32,
+                buf = inout(reg) buf => _,
+                act = inout(reg) act_ptr => _,
+                rem = inout(reg) n_planes => _,
+                acc_ptr = in(reg) acc_ptr,
+                a = out(reg) _,
+                options(nostack)
+            );
+        }
+    }
+
+    /// Computes rows `first .. first + n_rows` (`32` rows) of `job` for all tokens using RVV 1.0.
+    ///
+    /// # Safety
+    /// RVV 1.0 (`VLEN >= 128`); `job` checked, `input` prepared for `BatchKernel::Rvv`, `first` a multiple of 32.
+    pub(super) unsafe fn run_group(job: &Prepared<'_>, input: &Input, tokens: usize, first: usize, n_rows: usize) {
+        debug_assert_eq!(n_rows, 32);
+        let row_bytes = tile_row_bytes(job.cols);
+        let units = row_bytes.div_ceil(UNIT);
+        let token_stride = packed_len(super::BatchKernel::Rvv, job.cols);
+        let offset = (first / job.tile_rows) * job.tile_rows * row_bytes + first % job.tile_rows;
+        let tile = unsafe { job.weights.as_ptr().add(offset) };
+
+        SCRATCH.with_borrow_mut(|(buf, acc)| {
+            let need_buf = SEGMENT_UNITS * 20 * 32;
+            if buf.len() < need_buf {
+                buf.resize(need_buf, 0);
+            }
+            acc.clear();
+            acc.resize(tokens * 32, 0);
+
+            let mut seg = 0usize;
+            while seg < units {
+                let n = SEGMENT_UNITS.min(units - seg);
+                unsafe { decode_units(tile, job.tile_rows, row_bytes, seg, n, buf.as_mut_ptr()) };
+                let n_planes = n * 20;
+                for t in 0..tokens {
+                    let act_ptr = unsafe { input.packed.as_ptr().add(t * token_stride + seg * 20) };
+                    let acc_ptr = unsafe { acc.as_mut_ptr().add(t * 32) };
+                    unsafe { accumulate_token(buf.as_ptr(), n_planes, act_ptr, acc_ptr) };
+                }
+                seg += n;
+            }
+
+            for t in 0..tokens {
+                for r in 0..n_rows {
+                    // SAFETY: `check` guaranteed `tokens * rows` elements in `job.out`.
+                    unsafe { *job.out.0.add(t * job.rows + first + r) = acc[t * 32 + r] as f32 };
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -813,6 +1044,8 @@ mod tests {
         k.push(BatchKernel::Avx512Vnni);
         #[cfg(target_arch = "aarch64")]
         k.push(BatchKernel::NeonDot);
+        #[cfg(target_arch = "riscv64")]
+        k.push(BatchKernel::Rvv);
         k.retain(|k| k.available());
         k
     }
