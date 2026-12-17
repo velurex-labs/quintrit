@@ -75,12 +75,21 @@ A value above 1 means that the quintrit kernel is faster.
 | Neoverse-N2 VM | NEON | 4 | `mad` 121.0 | `mad` | `quintrit` 113.6 | **0.94x** | 39 % / 29 % |
 | Intel Core i7-7700 | AVX2 | 1 | `mad` 46.0 | `mad` | `quintrit` 44.2 | **0.96x** | 47 % / 36 % |
 | Intel Core i7-7700 | AVX2 | 4 | `mad` 97.9 | `mad` | `quintrit` 146.9 | **1.50x** | 71 % / 85 % |
-| AMD EPYC 9V45 | AVX-512 vs. original AVX2 kernels | 1 | `mad` 86.7, `lut` 64.5 | `mad` | `quintrit_512` 184.4 | **2.13x** | 48 % / 83 % |
-| AMD EPYC 9V45 | AVX-512 vs. original AVX2 kernels | 4 | `mad` 186.2, `lut` 155.1 | `mad` | `quintrit_512` 221.6 | **1.19x** | 87 % / 83 % |
-| AMD EPYC 9V45 | AVX-512 vs. AVX-512 port | 1 | `mad512` 130.8 | `mad512` | `quintrit_512` 184.4 | **1.41x** | 73 % / 83 % |
-| AMD EPYC 9V45 | AVX-512 vs. AVX-512 port | 4 | `mad512` 164.2 | `mad512` | `quintrit_512` 221.6 | **1.35x** | 76 % / 83 % |
-| AMD EPYC 9V45 | AVX2 vs. original AVX2 kernels | 1 | `mad` 86.7, `lut` 64.5 | `mad` | `quintrit` 64.3 | 0.74x | 48 % / 29 % |
-| AMD EPYC 9V45 | AVX2 vs. original AVX2 kernels | 4 | `mad` 186.2, `lut` 155.1 | `mad` | `quintrit` 143.9 | 0.77x | 87 % / 54 % |
+| AMD EPYC 9V45 | AVX-512 vs. original AVX2 kernels | 1 | `mad` 91.5, `lut` 70.7 | `mad` | `quintrit_512` 186.6 | **2.04x** | 52 % / 86 % |
+| AMD EPYC 9V45 | AVX-512 vs. original AVX2 kernels | 4 | `mad` 210.6, `lut` 157.9 | `mad` | `quintrit_512` 224.5 | **1.07x** | 105 % / 90 % |
+| AMD EPYC 9V45 | AVX-512 vs. AVX-512 port | 1 | `mad512` 133.3 | `mad512` | `quintrit_512` 186.6 | **1.40x** | 76 % / 86 % |
+| AMD EPYC 9V45 | AVX-512 vs. AVX-512 port | 4 | `mad512` 167.3 | `mad512` | `quintrit_512` 224.5 | **1.34x** | 84 % / 90 % |
+| AMD EPYC 9V45 | AVX2 vs. original AVX2 kernels | 1 | `mad` 91.5, `lut` 70.7 | `mad` | `quintrit` 66.4 | 0.73x | 52 % / 31 % |
+| AMD EPYC 9V45 | AVX2 vs. original AVX2 kernels | 4 | `mad` 210.6, `lut` 157.9 | `mad` | `quintrit` 145.4 | 0.69x | 105 % / 57 % |
+| Intel Xeon Dunlow | AVX-512 vs. original AVX2 kernels | 1 | `mad` 77.0, `lut` 61.4 | `mad` | `quintrit_512` 99.5 | **1.29x** | 58 % / 60 % |
+| Intel Xeon Dunlow | AVX-512 vs. original AVX2 kernels | 4 | `mad` 181.3, `lut` 175.0 | `mad` | `quintrit_512` 275.1 | **1.52x** | 82 % / 99 % |
+| Intel Xeon Dunlow | AVX-512 vs. original AVX2 kernels | 8 | `mad` 253.6, `lut` 293.1 | `lut` | `quintrit_512` 359.1 | **1.23x** | 99 % / 97 % |
+| Intel Xeon Dunlow | AVX-512 vs. AVX-512 port | 1 | `mad512` 56.8 | `mad512` | `quintrit_512` 99.5 | **1.75x** | 42 % / 60 % |
+| Intel Xeon Dunlow | AVX-512 vs. AVX-512 port | 4 | `mad512` 144.3 | `mad512` | `quintrit_512` 275.1 | **1.91x** | 65 % / 99 % |
+| Intel Xeon Dunlow | AVX-512 vs. AVX-512 port | 8 | `mad512` 210.1 | `mad512` | `quintrit_512` 359.1 | **1.71x** | 71 % / 97 % |
+| Intel Xeon Dunlow | AVX2 vs. original AVX2 kernels | 1 | `mad` 77.0, `lut` 61.4 | `mad` | `quintrit` 80.3 | 1.04x | 58 % / 48 % |
+| Intel Xeon Dunlow | AVX2 vs. original AVX2 kernels | 4 | `mad` 181.3, `lut` 175.0 | `mad` | `quintrit` 243.8 | 1.34x | 82 % / 88 % |
+| Intel Xeon Dunlow | AVX2 vs. original AVX2 kernels | 8 | `mad` 253.6, `lut` 293.1 | `lut` | `quintrit` 364.6 | 1.24x | 99 % / 99 % |
 <!-- kernels:end -->
 
 ### Reading the results
@@ -141,6 +150,7 @@ embeddings and the other layers, not measurements.
 | Azure Neoverse-N2 VM (4 vCPU) | 78.31 GB/s | 392 tokens/s | 313 tokens/s |
 | Intel Core i7-7700 | 34.63 GB/s | 173 tokens/s | 139 tokens/s |
 | AMD EPYC 9V45 (Azure VM, 2 cores x 2 threads) | 53.48 GB/s | 267 tokens/s | 214 tokens/s |
+| Intel Xeon Dunlow (8 cores) | 68.93 GB/s | 345 tokens/s | 276 tokens/s |
 <!-- bounds:end -->
 
 The ratio between the two columns is the 25 % more tokens per second that 20 % less traffic allows.
@@ -209,6 +219,23 @@ Ceiling **53.48 GB/s** with 4 threads. Kernel: AVX-512 loads; `-C target-cpu=znv
 | 2 | 52.39 | 51.70 |  |
 | 3 | 50.19 | 49.98 | SMT siblings in use |
 | 4 | 53.48 | 53.02 | SMT siblings in use |
+
+#### Intel Xeon Dunlow (8 cores)
+
+8 physical cores, 24.0 MiB last-level cache, 30.9 GiB RAM.
+
+Ceiling **68.93 GB/s** with 8 threads. Kernel: AVX-512 loads; `-C target-cpu=native`; rustc 1.100.1.
+
+| Threads | Best | Median | Note |
+|---:|---:|---:|---|
+| 1 | 33.24 | 33.12 |  |
+| 2 | 43.48 | 43.13 |  |
+| 3 | 47.45 | 46.85 |  |
+| 4 | 51.83 | 49.10 |  |
+| 5 | 52.56 | 50.72 |  |
+| 6 | 52.30 | 51.47 |  |
+| 7 | 64.72 | 55.30 |  |
+| 8 | 68.93 | 56.53 |  |
 <!-- results:end -->
 
 The benchmark programs write a full report (machine, memory

@@ -738,6 +738,25 @@ mod avx512 {
         out: &mut [f32],
     ) {
         unsafe {
+            if crate::simd::avx512::is_intel_cpu() {
+                dot_rows_inner::<R, 1280>(rows, w_scales, acts, lanes, cols, out);
+            } else {
+                dot_rows_inner::<R, 0>(rows, w_scales, acts, lanes, cols, out);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[allow(clippy::needless_range_loop)]
+    unsafe fn dot_rows_inner<const R: usize, const SCALE_PF: usize>(
+        rows: [&[u8]; R],
+        w_scales: [&[f32]; R],
+        acts: &[i8],
+        lanes: &Lanes,
+        cols: usize,
+        out: &mut [f32],
+    ) {
+        unsafe {
             let t = tables();
             let tz = tables512();
             let n_sub = cols / ACT_BLOCK;
@@ -755,6 +774,9 @@ mod avx512 {
                     let p = rp[r].wrapping_add(block * BLOCK_BYTES_5 + PREFETCH);
                     _mm_prefetch::<_MM_HINT_T0>(p as *const i8);
                     _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64) as *const i8);
+                    if SCALE_PF != 0 {
+                        _mm_prefetch::<_MM_HINT_T0>(wp[r].add(s / 2).cast::<i8>().wrapping_add(SCALE_PF));
+                    }
                 }
                 let wsp: [*const f32; R] = core::array::from_fn(|r| wp[r].add(s / 2));
                 let src: [*const u8; R] = core::array::from_fn(|r| rp[r].add(block * BLOCK_BYTES_5));
@@ -930,7 +952,10 @@ mod avx512 {
             let grouped = n_sub / 4 * 4;
             let pairs = grouped / 2;
             let tables = tables();
+            let tz = tables512();
             let zero = _mm512_setzero_si512();
+            let ones512 = _mm512_set1_epi8(1);
+            let offset512 = _mm512_set1_epi8(-128);
             let empty = DecodedPair { trits: zero, start: zero, scales: _mm512_setzero_ps() };
             let mut dec = vec![empty; CHUNK_ROWS * pairs];
             let empty = DecodedBlock { trits: _mm256_setzero_si256(), start: _mm256_setzero_si256() };
@@ -949,30 +974,74 @@ mod avx512 {
                     let ws = &w_scales[r * sb..(r + 1) * sb];
                     let dst = &mut dec[i * pairs..(i + 1) * pairs];
                     let halves = dst.as_mut_ptr();
-                    for block in 0..n_sub.div_ceil(5) {
+                    let mut s = 0usize;
+                    while s + 20 <= n_sub {
+                        let block = s / 5;
+                        let src = row.as_ptr().add(block * BLOCK_BYTES_5);
+                        _mm_prefetch::<_MM_HINT_T0>(src.wrapping_add(PREFETCH) as *const i8);
+                        _mm_prefetch::<_MM_HINT_T0>(src.wrapping_add(PREFETCH + 64) as *const i8);
+                        let mut dx = decode512(_mm512_loadu_si512(src as *const _), &tz);
+                        let mut dy = decode512(_mm512_loadu_si512(src.add(64) as *const _), &tz);
+                        for p in 0..5 {
+                            dx[p] = _mm512_sub_epi8(dx[p], ones512);
+                            dy[p] = _mm512_sub_epi8(dy[p], ones512);
+                        }
+                        macro_rules! dec_pair {
+                            ($k:literal, $dl:ident, $dh:ident) => {{
+                                const LO: usize = 4 * ($k / 2) + $k % 2;
+                                const HI: usize = LO + 2;
+                                const LP: usize = LO % 5;
+                                const HP: usize = HI % 5;
+                                const IMM: i32 = (if (LO / 5) % 2 == 1 { 0x0e } else { 0x04 })
+                                    | (if (HI / 5) % 2 == 1 { 0xe0 } else { 0x40 });
+                                let kp = s / 2 + $k;
+                                let trits = _mm512_shuffle_i64x2::<IMM>($dl[LP], $dh[HP]);
+                                let start = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, offset512, trits));
+                                let ws_idx = s / 2 + 2 * ($k / 2);
+                                let scales = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
+                                    _mm512_castps_pd(_mm512_set1_ps(ws[ws_idx])),
+                                    _mm256_castps_pd(_mm256_set1_ps(ws[ws_idx + 1])),
+                                ));
+                                dst[kp] = DecodedPair { trits, start, scales };
+                            }};
+                        }
+                        dec_pair!(0, dx, dx);
+                        dec_pair!(1, dx, dx);
+                        dec_pair!(2, dx, dx);
+                        dec_pair!(3, dx, dx);
+                        dec_pair!(4, dx, dy);
+                        dec_pair!(5, dx, dy);
+                        dec_pair!(6, dy, dy);
+                        dec_pair!(7, dy, dy);
+                        dec_pair!(8, dy, dy);
+                        dec_pair!(9, dy, dy);
+                        s += 20;
+                    }
+                    let tail_pair = s / 2;
+                    for block in (s / 5)..n_sub.div_ceil(5) {
                         let src = row.as_ptr().add(block * BLOCK_BYTES_5);
                         _mm_prefetch::<_MM_HINT_T0>(src.wrapping_add(PREFETCH) as *const i8);
                         let planes = decode(_mm256_loadu_si256(src as *const __m256i), &tables);
                         for (p, &codes) in planes.iter().enumerate() {
-                            let s = block * 5 + p;
-                            if s >= n_sub {
+                            let cur_s = block * 5 + p;
+                            if cur_s >= n_sub {
                                 break;
                             }
                             let trits = _mm256_sub_epi8(codes, _mm256_set1_epi8(1));
-                            if s < grouped {
+                            if cur_s < grouped {
                                 // Blocks 0, 1 of a group are the lower halves of its two pairs, blocks 2, 3 the upper.
-                                let k = s / 4 * 2 + s % 2;
+                                let k = cur_s / 4 * 2 + cur_s % 2;
                                 let half = core::ptr::addr_of_mut!((*halves.add(k)).trits) as *mut __m256i;
-                                half.add((s % 4) / 2).write_unaligned(trits);
+                                half.add((cur_s % 4) / 2).write_unaligned(trits);
                             } else {
-                                rest[i * rest_len + s - grouped].trits = trits;
+                                rest[i * rest_len + cur_s - grouped].trits = trits;
                             }
                         }
                     }
-                    let offset = _mm512_set1_epi8(-128);
-                    for (k, d) in dst.iter_mut().enumerate() {
+                    for (idx, d) in dst[tail_pair..].iter_mut().enumerate() {
+                        let k = tail_pair + idx;
                         let lo = 4 * (k / 2) + k % 2;
-                        d.start = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, offset, d.trits));
+                        d.start = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, offset512, d.trits));
                         d.scales = _mm512_castpd_ps(_mm512_insertf64x4::<1>(
                             _mm512_castps_pd(_mm512_set1_ps(ws[lo / 2])),
                             _mm256_castps_pd(_mm256_set1_ps(ws[(lo + 2) / 2])),

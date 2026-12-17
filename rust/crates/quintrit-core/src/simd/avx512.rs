@@ -1104,14 +1104,43 @@ pub fn gemv_lut_64_wide_1xn_avx512(
         return;
     }
     unsafe {
-        gemv_compact_multi::<PRODUCTION_BLOCKS, 4096, { _MM_HINT_T0 }, 0, true>(
-            transformed_weights.as_ptr(),
-            lo.as_ptr(),
-            hi.as_ptr(),
-            rows / 64,
-            bytes_per_row,
-            out.as_mut_ptr(),
-        );
+        if is_intel_cpu() {
+            gemv_compact_multi_mode::<PRODUCTION_BLOCKS, 4096, { _MM_HINT_T0 }, 0, 2>(
+                transformed_weights.as_ptr(),
+                lo.as_ptr(),
+                hi.as_ptr(),
+                rows / 64,
+                bytes_per_row,
+                out.as_mut_ptr(),
+            );
+        } else {
+            gemv_compact_multi_mode::<PRODUCTION_BLOCKS, 4096, { _MM_HINT_T0 }, 0, 1>(
+                transformed_weights.as_ptr(),
+                lo.as_ptr(),
+                hi.as_ptr(),
+                rows / 64,
+                bytes_per_row,
+                out.as_mut_ptr(),
+            );
+        }
+    }
+}
+
+/// Cached check for `"GenuineIntel"` via CPUID leaf 0, used to select the Port-5-relieved
+/// ALU decode on Intel AVX-512 P-cores while keeping 2x `vpermb` on AMD Zen 4/5.
+#[inline]
+pub(crate) fn is_intel_cpu() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static VENDOR: AtomicU8 = AtomicU8::new(0);
+    match VENDOR.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let res = core::arch::x86_64::__cpuid(0);
+            let intel = res.ebx == 0x756e_6547 && res.edx == 0x4965_6e69 && res.ecx == 0x6c65_746e;
+            VENDOR.store(if intel { 2 } else { 1 }, Ordering::Relaxed);
+            intel
+        }
     }
 }
 
@@ -1280,14 +1309,51 @@ static DECODE_M28: [u8; 64] = {
 /// `PERM = true` uses two byte shuffles on `w >> 2` (the upper two bits of every shifted byte are garbage from the
 /// neighbouring byte and are ignored by `vpermb`) and one subtraction; `PERM = false` is the arithmetic decode of
 /// [`decompose_quintrit_avx512`] plus the table offset.
+///
+/// `DECODE` selects:
+/// - `0`: arithmetic decode (`decompose_quintrit_avx512`) + offset
+/// - `1`: two `vpermb` shuffles (`PERM = true`)
+/// - `2`: L85 arithmetic decode (`h34` via avg+shift, `r3 + offset = (w + offset) - mullo_epi16(h34, 28)`)
+/// - `3`: hybrid (`h34` via one `vpermb`, `r3 + offset = (w + offset) - mullo_epi16(h34, 28)`)
+#[inline(always)]
+unsafe fn decode_compact_mode<const DECODE: u8>(w: __m512i, th: __m512i, tm: __m512i) -> (__m512i, __m512i) {
+    match DECODE {
+        1 => {
+            let idx = _mm512_srli_epi16::<2>(w);
+            (_mm512_permutexvar_epi8(idx, th), _mm512_sub_epi8(w, _mm512_permutexvar_epi8(idx, tm)))
+        }
+        2 => {
+            let c_3f = _mm512_set1_epi8(0x3F);
+            let c_1f = _mm512_set1_epi8(0x1F);
+            let c_0f = _mm512_set1_epi8(0x0F);
+            let v11 = _mm512_and_si512(_mm512_srli_epi16::<2>(w), c_3f);
+            let v15 = _mm512_and_si512(_mm512_srli_epi16::<3>(v11), c_1f);
+            let v17 = _mm512_avg_epu8(v11, v15);
+            let h34 = _mm512_and_si512(_mm512_srli_epi16::<2>(v17), c_0f);
+            let h34_x28 = _mm512_mullo_epi16(h34, _mm512_set1_epi16(28));
+            let r3 = _mm512_sub_epi8(_mm512_add_epi8(w, _mm512_set1_epi8(COMPACT_012_OFFSET as i8)), h34_x28);
+            (h34, r3)
+        }
+        3 => {
+            let idx = _mm512_srli_epi16::<2>(w);
+            let h34 = _mm512_permutexvar_epi8(idx, th);
+            let h34_x28 = _mm512_mullo_epi16(h34, _mm512_set1_epi16(28));
+            let r3 = _mm512_sub_epi8(_mm512_add_epi8(w, _mm512_set1_epi8(COMPACT_012_OFFSET as i8)), h34_x28);
+            (h34, r3)
+        }
+        _ => {
+            let (h34, r3) = decompose_quintrit_avx512(w);
+            (h34, _mm512_add_epi8(r3, _mm512_set1_epi8(COMPACT_012_OFFSET as i8)))
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn decode_compact<const PERM: bool>(w: __m512i, th: __m512i, tm: __m512i) -> (__m512i, __m512i) {
     if PERM {
-        let idx = _mm512_srli_epi16::<2>(w);
-        (_mm512_permutexvar_epi8(idx, th), _mm512_sub_epi8(w, _mm512_permutexvar_epi8(idx, tm)))
+        decode_compact_mode::<1>(w, th, tm)
     } else {
-        let (h34, r3) = decompose_quintrit_avx512(w);
-        (h34, _mm512_add_epi8(r3, _mm512_set1_epi8(COMPACT_012_OFFSET as i8)))
+        decode_compact_mode::<0>(w, th, tm)
     }
 }
 
@@ -1523,7 +1589,7 @@ unsafe fn put_block_rows(a0: __m512i, a1: __m512i, b0: __m512i, b1: __m512i, out
 /// and applied to the weights of all `NB` blocks (`block_stride` bytes apart), which also gives `NB` independent
 /// weight streams. `PF` / `HINT` / `PN` as in [`compact_chunk`].
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-unsafe fn compact_multi_block<const NB: usize, const PF: usize, const HINT: i32, const PN: usize, const PERM: bool>(
+unsafe fn compact_multi_block_mode<const NB: usize, const PF: usize, const HINT: i32, const PN: usize, const DECODE: u8>(
     w: *const u8,
     block_stride: usize,
     lo: *const i8,
@@ -1572,7 +1638,7 @@ unsafe fn compact_multi_block<const NB: usize, const PF: usize, const HINT: i32,
                 let t_hi = _mm512_loadu_si512(hi.add(col * 64) as *const __m512i);
                 for blk in 0..NB {
                     let wv = _mm512_loadu_si512(w.add(blk * block_stride + col * 64) as *const __m512i);
-                    let (h34, r3) = decode_compact::<PERM>(wv, th, tm);
+                    let (h34, r3) = decode_compact_mode::<DECODE>(wv, th, tm);
                     let l = _mm512_add_epi8(_mm512_permutexvar_epi8(h34, t_lo), _mm512_permutexvar_epi8(r3, t_lo));
                     let h = _mm512_add_epi8(_mm512_permutexvar_epi8(h34, t_hi), _mm512_permutexvar_epi8(r3, t_hi));
                     if j == 0 {
@@ -1613,14 +1679,30 @@ unsafe fn gemv_compact_multi<const NB: usize, const PF: usize, const HINT: i32, 
     bytes_per_row: usize,
     out: *mut f32,
 ) {
+    if PERM {
+        gemv_compact_multi_mode::<NB, PF, HINT, PN, 1>(weights, lo, hi, nblocks, bytes_per_row, out);
+    } else {
+        gemv_compact_multi_mode::<NB, PF, HINT, PN, 0>(weights, lo, hi, nblocks, bytes_per_row, out);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+unsafe fn gemv_compact_multi_mode<const NB: usize, const PF: usize, const HINT: i32, const PN: usize, const DECODE: u8>(
+    weights: *const u8,
+    lo: *const i8,
+    hi: *const i8,
+    nblocks: usize,
+    bytes_per_row: usize,
+    out: *mut f32,
+) {
     let stride = 64 * bytes_per_row;
     let mut b = 0;
     while b + NB <= nblocks {
-        compact_multi_block::<NB, PF, HINT, PN, PERM>(weights.add(b * stride), stride, lo, hi, bytes_per_row, out.add(b * 64));
+        compact_multi_block_mode::<NB, PF, HINT, PN, DECODE>(weights.add(b * stride), stride, lo, hi, bytes_per_row, out.add(b * 64));
         b += NB;
     }
     while b < nblocks {
-        compact_multi_block::<1, PF, HINT, PN, PERM>(weights.add(b * stride), stride, lo, hi, bytes_per_row, out.add(b * 64));
+        compact_multi_block_mode::<1, PF, HINT, PN, DECODE>(weights.add(b * stride), stride, lo, hi, bytes_per_row, out.add(b * 64));
         b += 1;
     }
 }
@@ -1664,6 +1746,13 @@ pub fn gemv_lut_64_wide_1xn_avx512_multi_variant(
         35 => gemv_compact_multi::<4, 4096, T0, 0, true>,
         36 => gemv_compact_multi::<2, 0, T0, 0, true>,
         37 => gemv_compact_multi::<2, 4096, T0, 0, false>,
+        38 => gemv_compact_multi_mode::<2, 4096, T0, 0, 2>,
+        39 => gemv_compact_multi_mode::<3, 4096, T0, 0, 2>,
+        50 => gemv_compact_multi_mode::<1, 4096, T0, 0, 2>,
+        51 => gemv_compact_multi_mode::<2, 4096, T0, 0, 3>,
+        52 => gemv_compact_multi_mode::<3, 4096, T0, 0, 3>,
+        53 => gemv_compact_multi::<1, 4096, T0, 0, false>,
+        54 => gemv_compact_multi::<3, 4096, T0, 0, false>,
         _ => panic!("unknown AVX-512 multi-block variant {variant}"),
     };
     unsafe { f(transformed_weights.as_ptr(), lo.as_ptr(), hi.as_ptr(), rows / 64, bytes_per_row, out.as_mut_ptr()) };

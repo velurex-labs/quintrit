@@ -20,7 +20,13 @@ Generated tokens per second for the standard prompt (`What is ternary computing?
 
 | Machine | Instruction set and kernel | Threads | Tokens/s (median) | Spread | Runs |
 |---|---|---|---|---|---|
-| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, block-scaled kernel | 4 | 5.81 | 5.77 to 5.86 | 5 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, block-scaled kernel | 1 | 3.62 | 3.62 to 3.63 | 100 % | 3 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, block-scaled kernel | 2 | 5.92 | 5.89 to 5.93 | 82 % | 3 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, block-scaled kernel | 4 | 5.87 | 5.85 to 5.89 | 41 % | 5 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, block-scaled kernel | 1 | 1.77 | 1.74 to 1.78 | 100 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, block-scaled kernel | 2 | 3.64 | 3.63 to 3.64 | 103 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, block-scaled kernel | 4 | 6.75 | 6.75 to 6.76 | 95 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, block-scaled kernel | 8 | 8.48 | 8.47 to 8.51 | 60 % | 5 |
 | Azure Neoverse-N2 (8 cores) | NEON, block-scaled kernel | 8 | 3.18 | 3.17 to 3.18 | 5 |
 | Intel Core i7-7700 (4 cores, 8 threads) | AVX2, block-scaled kernel | 8 | 1.48 | 1.47 to 1.48 | 5 |
 
@@ -41,7 +47,8 @@ The long prompt has 526 tokens. The runtime takes a prompt through the layers in
 
 | Machine | Threads | Tokens/s, standard prompt | Tokens/s, long prompt | Time to first token, long prompt |
 |---|---|---|---|---|
-| EPYC 9V45 | 4 | 5.81 | 5.62 | 63.3 s |
+| EPYC 9V45 | 4 | 5.87 | 5.70 | 60.85 s |
+| Xeon Dunlow | 8 | 8.48 | 8.37 | 23.00 s |
 | Neoverse-N2 | 8 | 3.18 | 3.14 | 79.0 s |
 | i7-7700 | 8 | 1.48 | 1.45 | 342.0 s |
 | RTX 3070 | GPU | 24.71 | 24.51 | 1.09 s |
@@ -56,6 +63,7 @@ The long prompt has 526 tokens. The runtime takes a prompt through the layers in
 | Machine | CPU | Kernel | libc | Rust compiler | `RUSTFLAGS` |
 |---|---|---|---|---|---|
 | AMD EPYC 9V45 (2 cores, 4 threads) | AMD EPYC 9V45 96-Core Processor | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=znver4` |
+| Intel Xeon Dunlow (8 cores) | Intel Xeon Dunlow | Linux 7.0.0-43-generic | 2.43 | rustc 1.100.1 | `-C target-cpu=native` |
 | Azure Neoverse-N2 (8 cores) | Neoverse-N2 | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=neoverse-n2` |
 | Intel Core i7-7700 (4 cores, 8 threads) | Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz | Linux 6.12.115+deb13.1-amd64 | 2.41 | rustc 1.99.1 | `-C target-cpu=x86-64-v3` |
 

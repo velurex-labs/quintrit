@@ -20,9 +20,13 @@ Generated tokens per second for the standard prompt (`What is ternary computing?
 
 | Machine | Instruction set and kernel | Threads | Tokens/s (median) | Spread | Scaling | Runs |
 |---|---|---|---|---|---|---|
-| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 1 | 29.02 | 28.90 to 29.05 | 100 % | 3 |
-| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 2 | 36.96 | 36.91 to 36.97 | 64 % | 3 |
-| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 4 | 37.87 | 37.84 to 37.93 | 33 % | 5 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 1 | 31.18 | 31.17 to 31.24 | 100 % | 3 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 2 | 37.23 | 37.10 to 37.28 | 60 % | 3 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 4 | 38.54 | 38.48 to 38.59 | 31 % | 5 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 1 | 21.19 | 20.05 to 21.20 | 100 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 2 | 30.59 | 30.53 to 31.48 | 72 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 4 | 43.81 | 43.69 to 43.83 | 52 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 8 | 51.90 | 51.84 to 51.99 | 31 % | 5 |
 | Azure Neoverse-N2 (8 cores) | NEON, `quintrit` | 1 | 5.55 | 5.55 to 5.55 | 100 % | 3 |
 | Azure Neoverse-N2 (8 cores) | NEON, `quintrit` | 2 | 10.11 | 10.10 to 10.12 | 91 % | 3 |
 | Azure Neoverse-N2 (8 cores) | NEON, `quintrit` | 4 | 18.20 | 18.19 to 18.23 | 82 % | 3 |
@@ -52,7 +56,8 @@ The long prompt has 526 tokens. The runtime takes a prompt through the layers in
 
 | Machine | Threads | Tokens/s, standard prompt | Tokens/s, long prompt | Time to first token, long prompt |
 |---|---|---|---|---|
-| EPYC 9V45 | 4 | 37.87 | 33.39 | 2.07 s |
+| EPYC 9V45 | 4 | 38.54 | 34.50 | 2.07 s |
+| Xeon Dunlow | 8 | 51.90 | 45.93 | 723 ms |
 | Neoverse-N2 | 8 | 27.73 | 23.66 | 2.85 s |
 | i7-7700 | 8 | 22.55 | 20.35 | 12.8 s |
 | Raspberry Pi 5 | 4 | 9.53 | 8.20 | 8.76 s |
@@ -68,6 +73,7 @@ The long prompt has 526 tokens. The runtime takes a prompt through the layers in
 | Machine | CPU | Kernel | libc | Rust compiler | `RUSTFLAGS` |
 |---|---|---|---|---|---|
 | AMD EPYC 9V45 (2 cores, 4 threads) | AMD EPYC 9V45 96-Core Processor | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=znver4` |
+| Intel Xeon Dunlow (8 cores) | Intel Xeon Dunlow | Linux 7.0.0-43-generic | 2.43 | rustc 1.100.1 | `-C target-cpu=native` |
 | Azure Neoverse-N2 (8 cores) | Neoverse-N2 | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=neoverse-n2` |
 | Intel Core i7-7700 (4 cores, 8 threads) | Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz | Linux 6.12.115+deb13.1-amd64 | 2.41 | rustc 1.99.1 | `-C target-cpu=x86-64-v3` |
 | Raspberry Pi 5 (4 Cortex-A76 cores) | Cortex-A76 | Linux 6.18.50+rpt-rpi-2712 | 2.41 | rustc 1.99.1 | `-C target-cpu=cortex-a76` |

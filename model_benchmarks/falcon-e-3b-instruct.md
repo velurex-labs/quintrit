@@ -18,7 +18,13 @@ Generated tokens per second for the standard prompt (`What is ternary computing?
 
 | Machine | Instruction set and kernel | Threads | Tokens/s (median) | Spread | Runs |
 |---|---|---|---|---|---|
-| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 4 | 50.51 | 50.41 to 50.56 | 5 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 1 | 45.39 | 45.03 to 45.68 | 100 % | 3 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 2 | 50.64 | 49.93 to 50.77 | 56 % | 3 |
+| AMD EPYC 9V45 (2 cores, 4 threads) | AVX-512, `quintrit_512` | 4 | 51.81 | 51.52 to 51.99 | 29 % | 5 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 1 | 29.31 | 26.29 to 30.36 | 100 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 2 | 42.70 | 42.68 to 42.72 | 73 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 4 | 64.56 | 64.13 to 64.71 | 55 % | 3 |
+| Intel Xeon Dunlow (8 cores) | AVX-512, `quintrit_512` | 8 | 67.40 | 67.12 to 67.44 | 29 % | 5 |
 | Azure Neoverse-N2 (8 cores) | NEON, `quintrit` | 8 | 34.17 | 34.11 to 34.27 | 5 |
 | Intel Core i7-7700 (4 cores, 8 threads) | AVX2, `quintrit` | 8 | 29.39 | 29.34 to 29.42 | 5 |
 | Raspberry Pi 5 (4 Cortex-A76 cores) | NEON, `quintrit` | 4 | 12.80 | 12.76 to 12.82 | 5 |
@@ -40,7 +46,8 @@ The long prompt has 544 tokens. The runtime takes a prompt through the layers in
 
 | Machine | Threads | Tokens/s, standard prompt | Tokens/s, long prompt | Time to first token, long prompt |
 |---|---|---|---|---|
-| EPYC 9V45 | 4 | 50.51 | 44.85 | 2.55 s |
+| EPYC 9V45 | 4 | 51.81 | 46.54 | 2.50 s |
+| Xeon Dunlow | 8 | 67.40 | 62.22 | 855 ms |
 | Neoverse-N2 | 8 | 34.17 | 29.28 | 3.42 s |
 | i7-7700 | 8 | 29.39 | 26.30 | 16.7 s |
 | Raspberry Pi 5 | 4 | 12.80 | 11.14 | 10.7 s |
@@ -56,6 +63,7 @@ The long prompt has 544 tokens. The runtime takes a prompt through the layers in
 | Machine | CPU | Kernel | libc | Rust compiler | `RUSTFLAGS` |
 |---|---|---|---|---|---|
 | AMD EPYC 9V45 (2 cores, 4 threads) | AMD EPYC 9V45 96-Core Processor | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=znver4` |
+| Intel Xeon Dunlow (8 cores) | Intel Xeon Dunlow | Linux 7.0.0-43-generic | 2.43 | rustc 1.100.1 | `-C target-cpu=native` |
 | Azure Neoverse-N2 (8 cores) | Neoverse-N2 | Linux 7.0.0-1020-azure | 2.39 | rustc 1.99.1 | `-C target-cpu=neoverse-n2` |
 | Intel Core i7-7700 (4 cores, 8 threads) | Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz | Linux 6.12.115+deb13.1-amd64 | 2.41 | rustc 1.99.1 | `-C target-cpu=x86-64-v3` |
 | Raspberry Pi 5 (4 Cortex-A76 cores) | Cortex-A76 | Linux 6.18.50+rpt-rpi-2712 | 2.41 | rustc 1.99.1 | `-C target-cpu=cortex-a76` |
