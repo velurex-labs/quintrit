@@ -9,7 +9,7 @@ use pyo3::types::{PyBytes, PyDict, PyList};
 use quintrit_format::decoders::get_ternary_decoder;
 use quintrit_format::{
     GgufFile, GgufMetadataValue, GgufTensorInfo, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S,
-    GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ fn type_name(t: u32) -> String {
         GGML_TYPE_F32 => "F32".to_string(),
         GGML_TYPE_F16 => "F16".to_string(),
         GGML_TYPE_Q4_0 => "Q4_0".to_string(),
+        GGML_TYPE_Q4_1 => "Q4_1".to_string(),
         GGML_TYPE_Q8_0 => "Q8_0".to_string(),
         GGML_TYPE_Q6_K => "Q6_K".to_string(),
         GGML_TYPE_BF16 => "BF16".to_string(),
