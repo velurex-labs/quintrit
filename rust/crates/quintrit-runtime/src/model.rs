@@ -90,6 +90,23 @@ impl TransformerBlock {
         let intermediate_size = self.intermediate_size;
 
         // 1. Self-Attention with pre-RMSNorm
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        if crate::spacemit_k3::enabled() {
+            crate::spacemit_k3::rms_norm_fast(
+                &scratchpad.x[..hidden_size],
+                &self.attn_norm,
+                self.rms_norm_eps,
+                &mut scratchpad.x_norm[..hidden_size],
+            );
+        } else {
+            rms_norm(
+                &scratchpad.x[..hidden_size],
+                &self.attn_norm,
+                self.rms_norm_eps,
+                &mut scratchpad.x_norm[..hidden_size],
+            );
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
         rms_norm(
             &scratchpad.x[..hidden_size],
             &self.attn_norm,
@@ -103,6 +120,23 @@ impl TransformerBlock {
         add_residual(&mut scratchpad.x[..hidden_size], &scratchpad.attn_out[..hidden_size]);
 
         // 2. Feed-Forward Network (FFN) with pre-RMSNorm
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        if crate::spacemit_k3::enabled() {
+            crate::spacemit_k3::rms_norm_fast(
+                &scratchpad.x[..hidden_size],
+                &self.ffn_norm,
+                self.rms_norm_eps,
+                &mut scratchpad.x_norm[..hidden_size],
+            );
+        } else {
+            rms_norm(
+                &scratchpad.x[..hidden_size],
+                &self.ffn_norm,
+                self.rms_norm_eps,
+                &mut scratchpad.x_norm[..hidden_size],
+            );
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
         rms_norm(
             &scratchpad.x[..hidden_size],
             &self.ffn_norm,
@@ -234,15 +268,41 @@ impl TransformerBlock {
     /// the projections are quantized to `Q8_0` as llama.cpp does.
     fn ffn_block_scaled(&self, scratchpad: &mut crate::scratchpad::InferenceScratchpad) {
         let (h, n) = (self.hidden_size, self.intermediate_size);
-        quantize_q8_0(&scratchpad.x_norm[..h], &mut scratchpad.q8_qs[..h], &mut scratchpad.q8_d[..h / 32]);
-        self.gate_proj.forward_q8(&scratchpad.q8_qs[..h], &scratchpad.q8_d[..h / 32], &mut scratchpad.gate[..n]);
-        self.up_proj.forward_q8(&scratchpad.q8_qs[..h], &scratchpad.q8_d[..h / 32], &mut scratchpad.up[..n]);
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        let fused_gu = crate::spacemit_k3::try_forward_f32_group(
+            &[&self.gate_proj, &self.up_proj],
+            &mut [&mut scratchpad.gate[..n], &mut scratchpad.up[..n]],
+            &scratchpad.x_norm[..h],
+            &mut scratchpad.q8_qs[..h],
+            &mut scratchpad.q8_d[..h / 32],
+        );
+        #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
+        let fused_gu = false;
+        if !fused_gu {
+            quantize_q8_0(&scratchpad.x_norm[..h], &mut scratchpad.q8_qs[..h], &mut scratchpad.q8_d[..h / 32]);
+            self.gate_proj.forward_q8(&scratchpad.q8_qs[..h], &scratchpad.q8_d[..h / 32], &mut scratchpad.gate[..n]);
+            self.up_proj.forward_q8(&scratchpad.q8_qs[..h], &scratchpad.q8_d[..h / 32], &mut scratchpad.up[..n]);
+        }
         match self.hidden_act {
             ActivationType::Relu2 => {
                 relu2(&scratchpad.gate[..n], &mut scratchpad.act_gate[..n]);
                 elementwise_mul(&scratchpad.act_gate[..n], &scratchpad.up[..n], &mut scratchpad.inter[..n]);
             }
-            ActivationType::Silu => swiglu(&scratchpad.gate[..n], &scratchpad.up[..n], &mut scratchpad.inter[..n]),
+            ActivationType::Silu => {
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if crate::spacemit_k3::enabled() {
+                    crate::spacemit_k3::swiglu_fast(
+                        &scratchpad.gate[..n],
+                        &scratchpad.up[..n],
+                        &mut scratchpad.inter[..n],
+                        self.gate_proj.num_threads(),
+                    );
+                } else {
+                    swiglu(&scratchpad.gate[..n], &scratchpad.up[..n], &mut scratchpad.inter[..n]);
+                }
+                #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
+                swiglu(&scratchpad.gate[..n], &scratchpad.up[..n], &mut scratchpad.inter[..n]);
+            }
         }
         let down_in = if let Some(sub_norm) = &self.ffn_sub_norm {
             rms_norm(&scratchpad.inter[..n], sub_norm, self.rms_norm_eps, &mut scratchpad.ffn_sub_buf[..n]);
@@ -250,8 +310,20 @@ impl TransformerBlock {
         } else {
             &scratchpad.inter[..n]
         };
-        quantize_q8_0(down_in, &mut scratchpad.q8_qs[..n], &mut scratchpad.q8_d[..n / 32]);
-        self.down_proj.forward_q8(&scratchpad.q8_qs[..n], &scratchpad.q8_d[..n / 32], &mut scratchpad.ffn_out[..h]);
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        let k3_down = crate::spacemit_k3::try_forward_f32_group(
+            &[&self.down_proj],
+            &mut [&mut scratchpad.ffn_out[..h]],
+            down_in,
+            &mut scratchpad.q8_qs[..n],
+            &mut scratchpad.q8_d[..n / 32],
+        );
+        #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
+        let k3_down = false;
+        if !k3_down {
+            quantize_q8_0(down_in, &mut scratchpad.q8_qs[..n], &mut scratchpad.q8_d[..n / 32]);
+            self.down_proj.forward_q8(&scratchpad.q8_qs[..n], &scratchpad.q8_d[..n / 32], &mut scratchpad.ffn_out[..h]);
+        }
     }
 
     /// FFN for mixed-precision or dense-quantized projections (`Q8_0`, `Q4_0`, `Q6_K`, `BF16`, `F16`, or mixed
@@ -436,8 +508,20 @@ impl QuintritModel {
         // 4. Compute vocabulary logits
         if let Some(lm_head_layer) = self.lm_head.as_ref().filter(|l| l.is_block_scaled()) {
             let nb = hidden_size / 32;
-            quantize_q8_0(&scratchpad.x_final[..hidden_size], &mut scratchpad.q8_qs[..hidden_size], &mut scratchpad.q8_d[..nb]);
-            lm_head_layer.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], logits);
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            let k3_lm = crate::spacemit_k3::try_forward_f32_group(
+                &[lm_head_layer],
+                &mut [logits],
+                &scratchpad.x_final[..hidden_size],
+                &mut scratchpad.q8_qs[..hidden_size],
+                &mut scratchpad.q8_d[..nb],
+            );
+            #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
+            let k3_lm = false;
+            if !k3_lm {
+                quantize_q8_0(&scratchpad.x_final[..hidden_size], &mut scratchpad.q8_qs[..hidden_size], &mut scratchpad.q8_d[..nb]);
+                lm_head_layer.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], logits);
+            }
         } else if let Some(lm_head_layer) = self.lm_head.as_ref().filter(|l| l.is_dense_quant()) {
             lm_head_layer.forward_f32(&scratchpad.x_final[..hidden_size], logits);
         } else if let Some(lm_head_layer) = &self.lm_head {

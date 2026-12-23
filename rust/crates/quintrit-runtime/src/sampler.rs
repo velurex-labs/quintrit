@@ -71,6 +71,10 @@ impl Sampler {
 
         // 1. Greedy argmax if temperature is zero or top_k is 1
         if self.config.temperature <= 0.0 || self.config.top_k == 1 {
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            if crate::spacemit_k3::enabled() {
+                return crate::spacemit_k3::argmax_fast(logits);
+            }
             let mut max_idx = 0;
             let mut max_val = logits[0];
             for (i, &v) in logits.iter().enumerate().skip(1) {

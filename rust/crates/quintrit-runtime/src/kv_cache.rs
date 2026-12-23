@@ -151,6 +151,16 @@ impl KVCache {
         &self.v_buf[offset..offset + self.head_dim]
     }
 
+    /// Raw base pointers for `(layer, pos=0, kv_head)` and token stride in `u16` elements.
+    #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+    #[inline]
+    pub(crate) fn raw_layer_kv(&self, layer: usize, kv_head: usize) -> (*const u16, *const u16, usize) {
+        let offset = layer * self.layer_stride + kv_head * self.head_stride;
+        unsafe {
+            (self.k_buf.as_ptr().add(offset), self.v_buf.as_ptr().add(offset), self.token_stride)
+        }
+    }
+
     /// Records that position `pos` has been computed, for a runtime whose keys and values live elsewhere (the GPU decoder): the cache then
     /// only keeps the bookkeeping of the sequence length, which the engine uses to reuse the common prefix of two prompts.
     pub fn mark_position(&mut self, pos: usize) {

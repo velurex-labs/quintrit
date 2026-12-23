@@ -5,7 +5,9 @@
 [![Encoding](https://img.shields.io/badge/weights-1.60%20bits-blueviolet.svg)](docs/how-it-works.md)
 
 **Run ternary (1.58-bit) language models fast on ordinary CPUs.** One small program for the command line, and libraries
-for Python, C, C++ and Rust. From a Raspberry Pi to a server, no GPU needed.
+for Python, C, C++ and Rust. From a Raspberry Pi and RISC-V boards to a server, no GPU needed.
+
+> **RISC-V highlight (SpacemiT K3):** On the same SpacemiT K3 Pico-ITX (8 A100 cores, RVV 1.0 + IME2), Quintrit decodes the **ternary (1.58-bit) Qwen3-4B model (`Ternary-Bonsai-4B-Q2_0.gguf`) at 21.96 tok/s**, compared to **10.38 tok/s** for **4-bit `Qwen3-4B-Q4_0.gguf` in SpacemiT `llama.cpp` v0.2.4** (or 5.29–5.45 tok/s when `llama.cpp` is restricted to the A100 cores only). This compares different weight precisions (1.58-bit vs. 4-bit) on the same hardware; details and measurement conditions are in [`model_benchmarks/ternary-bonsai-4b.md`](model_benchmarks/ternary-bonsai-4b.md#decode-speed-on-risc-v-spacemit-k3).
 
 `LLM Inference` &bull; `Ternary Computing` &bull; `1.58-bit Weights` &bull; `SIMD Kernels` &bull; `GGUF` &bull; `Rust / C++ / Python / CUDA`
 
@@ -103,7 +105,7 @@ number, are in [`model_benchmarks/`](model_benchmarks/README.md).
 |---|---|---|
 | Linux x86-64 (AVX2, AVX-512) | yes | yes |
 | Linux ARM64 (NEON; tested on Raspberry Pi 5 and Neoverse-N2) | yes | yes |
-| Linux RISC-V 64 (RVV 1.0) | build from source; verified in QEMU, not yet tested on hardware | build from source; not tested yet |
+| Linux RISC-V 64 (RVV 1.0) | build from source; tested on SpacemiT K3 hardware (RVV 1.0 + IME2) and verified in QEMU | build from source; not tested yet |
 | Windows x86-64 | yes | yes |
 | macOS (Apple silicon, Intel) | build from source; not tested yet | not tested yet |
 | NVIDIA GPU (compute capability 8.0 or newer) | build from source with the CUDA toolkit ([guide](docs/guides/gpu.md)) | build from source |
@@ -138,7 +140,7 @@ Planned, in no particular order:
 
 - macOS and Apple silicon: tests, wheels, program archives and benchmarks.
 - A pre-tiled weight format with direct memory mapping, so that a model loads without conversion.
-- RISC-V (RVV 1.0): verification and benchmarks on real hardware (the inference kernels are implemented and verified in a Docker/QEMU emulator, not yet measured on physical RISC-V silicon).
+- RISC-V (RVV 1.0): expand benchmarks beyond the sample 4B model measured on SpacemiT K3 hardware (`Ternary Bonsai 4B`), plus prebuilt archives and Python wheels.
 - Further GPU backends (Vulkan, Metal, AMD ROCm).
 - Energy per generated token on edge devices.
 - Hardware-level implementations (FPGA prototypes, ASIC designs) that use the division-free decoding.

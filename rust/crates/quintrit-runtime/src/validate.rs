@@ -9,7 +9,7 @@ use crate::config::{ModelArchitecture, ModelConfig};
 use crate::tokenizer::PreTokenizerKind;
 use quintrit_format::{
     GgufFile, GgufMetadataValue, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0,
-    GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 use std::collections::BTreeMap;
 
@@ -18,6 +18,7 @@ fn ggml_type_name(ty: u32) -> &'static str {
         GGML_TYPE_F32 => "F32",
         GGML_TYPE_F16 => "F16",
         GGML_TYPE_Q4_0 => "Q4_0",
+        GGML_TYPE_Q4_1 => "Q4_1",
         GGML_TYPE_Q8_0 => "Q8_0",
         GGML_TYPE_Q2_0 => "Q2_0",
         GGML_TYPE_Q6_K => "Q6_K",
@@ -274,7 +275,7 @@ pub fn validate_gguf_model(g: &GgufFile) -> Result<ModelConfig, String> {
             .get(name)
             .ok_or_else(|| format!("tensor '{name}' is missing"))?;
         let supported = match t.tensor_type {
-            GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_Q2_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q6_K => true,
+            GGML_TYPE_F16 | GGML_TYPE_BF16 | GGML_TYPE_Q2_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q6_K => true,
             GGML_TYPE_I2_S | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0 => allow_ternary,
             _ => false,
         };
@@ -290,7 +291,7 @@ pub fn validate_gguf_model(g: &GgufFile) -> Result<ModelConfig, String> {
             return Err(format!("tensor '{name}' has {} elements, expected {need}", t.num_elements()));
         }
         match t.tensor_type {
-            GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 if !hidden.is_multiple_of(32) => {
+            GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 if !hidden.is_multiple_of(32) => {
                 return Err(format!(
                     "{} tensor '{name}' needs hidden_size ({hidden}) divisible by 32",
                     ggml_type_name(t.tensor_type)
@@ -340,7 +341,7 @@ pub fn validate_gguf_model(g: &GgufFile) -> Result<ModelConfig, String> {
             GGML_TYPE_I2_S if t.shape.len() != 2 || !t.shape[0].is_multiple_of(128) => {
                 return Err(format!("I2_S tensor '{}' needs two dimensions with the first a multiple of 128", t.name));
             }
-            GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 if t.shape.len() < 2 || !t.shape[0].is_multiple_of(32) => {
+            GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q8_0 if t.shape.len() < 2 || !t.shape[0].is_multiple_of(32) => {
                 return Err(format!(
                     "{} tensor '{}' needs at least two dimensions with cols a multiple of 32",
                     ggml_type_name(t.tensor_type),
@@ -397,7 +398,7 @@ const DENSE_BLOCK_PROJECTIONS: [&str; 7] = [
 ];
 
 fn is_dense_quant_type(ty: u32) -> bool {
-    matches!(ty, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q6_K | GGML_TYPE_BF16 | GGML_TYPE_F16)
+    matches!(ty, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q6_K | GGML_TYPE_BF16 | GGML_TYPE_F16)
 }
 
 fn is_ternary_block_type(ty: u32) -> bool {

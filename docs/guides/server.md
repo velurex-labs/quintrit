@@ -71,7 +71,12 @@ Both `POST` endpoints answer with one JSON object, or, with `"stream": true`, wi
 
 | Field | Meaning |
 |---|---|
-| `messages` | Chat only. Objects with a `role` (`system`, `developer` which counts as `system`, `user`, `assistant`) and a `content`: a string, or an array of `{"type": "text", "text": "..."}` parts, which are joined as they are. Other part types (images, audio) are refused. |
+| `messages` | Chat only. Objects with a `role` (`system`, `developer` which counts as `system`, `user`, `assistant`, and `tool` on tool-capable architectures) and a `content`: a string, an array of `{"type": "text", "text": "..."}` parts (joined as they are), or `null` on an `assistant` message that carries `tool_calls`. `assistant` messages may also carry `reasoning_content` and `tool_calls`. Other part types (images, audio) are refused. |
+| `tools` | Chat only, on `Qwen3`, `Qwen3.5`, and `Nemotron-H` models. Array of up to 64 function tool objects (`{"type": "function", "function": {"name", "description"?, "parameters"?}}`). |
+| `tool_choice` | Chat only. `"none"`, `"auto"` (default when `tools` is non-empty), `"required"`, or `{"type": "function", "function": {"name": "..."}}`. |
+| `parallel_tool_calls` | Chat only. Boolean (accepted and validated). |
+| `reasoning_effort` | Chat only. `"none"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`. Controls `<think>...</think>` generation; defaults to off for plain chat and on when active `tools` are supplied. |
+| `chat_template_kwargs.enable_thinking` | Chat only. Boolean override to explicitly enable or disable `<think>...</think>` generation. |
 | `prompt` | Completions only. A string, or an array with exactly one string. Token arrays are refused. |
 | `max_tokens`, `max_completion_tokens` | Token limit of the answer, at least 1; `max_completion_tokens` wins if both are sent. The space left in the context window caps it. |
 | `temperature` | 0 to 100 (default 0.7). 0 is greedy, deterministic decoding. |
@@ -88,9 +93,8 @@ A field with the value `null` counts as absent. Unknown fields are ignored, incl
 completion is not supported.
 
 Fields that would change the structure of the answer are refused with status 400 rather than dropped: `n` other than 1,
-non-empty `tools` or `functions`, messages with the role `tool` or with `tool_calls`, `logprobs`, a `response_format`
-other than `text`, and `echo`. **Tool calling is not supported yet**, so clients that rely on it, such as the agent modes
-of editor extensions, get an error that says so.
+legacy `functions` or `function_call`, `tools` or role `tool` on model architectures without built-in tool calling
+(`BitNet`, `Falcon3`, `Llama`, `Qwen2`), `logprobs`, a `response_format` other than `text`, and `echo`.
 
 ## Responses
 
@@ -114,8 +118,12 @@ A chat answer:
 }
 ```
 
-- `finish_reason` is `stop` when the model produced its end-of-sequence token or a stop sequence appeared, and `length`
-  when the token limit or the end of the context window was reached.
+- `finish_reason` is `stop` when the model produced its end-of-sequence token or a stop sequence appeared, `length`
+  when the token limit or the end of the context window was reached, and `tool_calls` when the assistant emitted one or
+  more tool calls.
+- When thinking is enabled (or emitted), `<think>...</think>` content is separated into `reasoning_content` on
+  `message` and streaming `delta` objects so `content` holds only the final user-facing text (or `null` when the
+  assistant only calls tools).
 - `usage` holds the token counts of the engine. `cached_tokens` are prompt tokens that were taken from the KV cache of
   the previous request instead of being computed.
 - A chat stream starts with a chunk that carries the role, then one chunk per piece of text, a chunk with the
@@ -216,8 +224,7 @@ Then open <http://localhost:3000>. `WEBUI_AUTH=False` switches the login off, wh
 only. With Docker Desktop a server on `127.0.0.1` is reachable from the container; with Docker Engine on Linux let the
 server listen on an address the container can reach (for example `--host 0.0.0.0` together with an API key).
 
-**Switch off the built-in tools of Open WebUI.** It offers its own tools to every model, and the server then answers
-every message with `'tools': tool calling is not supported yet`. The variable `DEFAULT_MODEL_METADATA` above does that
+**Switch off the built-in tools of Open WebUI.** The variable `DEFAULT_MODEL_METADATA` above does that
 for a new installation. In an existing one, open the model in the admin settings (Models, then the edit button), and
 under Features switch off *Builtin Tools*. Do not attach tools to the model or to a chat either. This was tried with
 Open WebUI 0.13.5.
@@ -249,9 +256,8 @@ models:
       maxTokens: 512
 ```
 
-Set `contextLength` to the context window that the server prints when it starts, or to less. Chat and edit work; the
-agent mode needs tool calling, which the server does not support yet. Autocomplete needs fill-in-the-middle completion,
-which the server does not support either.
+Set `contextLength` to the context window that the server prints when it starts, or to less. Chat and edit work. Autocomplete needs fill-in-the-middle completion,
+which the server does not support.
 
 ## From Rust
 

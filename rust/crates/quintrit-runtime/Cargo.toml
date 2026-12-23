@@ -29,6 +29,8 @@ default = []
 bitnet-baseline = ["dep:quintrit-bitnet"]
 # Runs the decoder on an NVIDIA GPU (compute capability 8.0 or newer) with results bit-identical to the CPU path.
 cuda = ["dep:quintrit-cuda"]
+# Optional SpacemiT K3 A100 IME2 2-bit Q2_0 backend (opt-in via QUINTRIT_IME2_2BIT=1 at run time; builds C++ helper with g++ on riscv64).
+spacemit-k3 = []
 
 [[bin]]
 name = "quintrit"

@@ -429,6 +429,148 @@ impl Q4_0Layer {
 }
 
 // ============================================================================
+// Q4_1 (32 weights/block: 2-byte f16 d + 2-byte f16 m + 16 nibble bytes = 20 bytes)
+// ============================================================================
+
+/// Scalar dot product of a `Q4_1` weight row (packed unsigned nibbles `w`, block scales `wd`, block mins `wm`)
+/// with `Q8_0` activations (`a`, `ad`, per-block activation sums `a_sum`).
+///
+/// For each 32-element block `b`:
+/// `sum_b = (wd[b] * ad[b]) * sum_k(q[k] * a[k]) + (wm[b] * ad[b]) * sum_k(a[k])`.
+/// Matches the 8-lane `hsum_float_8` reduction order of [`dot_q4_0_q8_0_scalar`].
+pub fn dot_q4_1_q8_0_scalar(w: &[u8], wd: &[f32], wm: &[f32], a: &[i8], ad: &[f32], a_sum: &[i32]) -> f32 {
+    assert!(
+        a.len().is_multiple_of(QK_8_0)
+            && w.len() == a.len() / 2
+            && wd.len() >= a.len() / QK_8_0
+            && wm.len() >= a.len() / QK_8_0
+            && ad.len() >= a.len() / QK_8_0
+            && a_sum.len() >= a.len() / QK_8_0
+    );
+    let mut acc = [0.0f32; 8];
+    let mut min_sum = 0.0f32;
+    for (b, (wb, ab)) in w.chunks_exact(16).zip(a.chunks_exact(32)).enumerate() {
+        let d = wd[b] * ad[b];
+        min_sum = (wm[b] * ad[b]).mul_add(a_sum[b] as f32, min_sum);
+        for j in 0..4 {
+            let p: i32 = (4 * j..4 * j + 4)
+                .map(|k| ((wb[k] & 0x0F) as i32) * (ab[k] as i32))
+                .sum();
+            acc[j] = d.mul_add(p as f32, acc[j]);
+        }
+        for j in 0..4 {
+            let p: i32 = (4 * j..4 * j + 4)
+                .map(|k| ((wb[k] >> 4) as i32) * (ab[16 + k] as i32))
+                .sum();
+            acc[4 + j] = d.mul_add(p as f32, acc[4 + j]);
+        }
+    }
+    hsum_float_8(&acc) + min_sum
+}
+
+/// A `Q4_1` matrix (`rows x cols`), stored as 4-bit unsigned nibble pairs with one `f32` scale and one `f32` min
+/// per 32 weights.
+#[derive(Clone)]
+pub struct Q4_1Layer {
+    qs: Arc<Vec<u8>>,
+    d: Arc<Vec<f32>>,
+    m: Arc<Vec<f32>>,
+    rows: usize,
+    cols: usize,
+    num_threads: usize,
+}
+
+impl Q4_1Layer {
+    /// Parses a raw GGUF `Q4_1` tensor payload of `rows x cols` weights (`cols % 32 == 0`).
+    pub fn from_q4_1(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(QK_8_0) {
+            return Err(format!("Q4_1 tensor ({rows} x {cols}) needs non-zero dimensions with cols a multiple of {QK_8_0}"));
+        }
+        let expected_bytes = (rows * cols / QK_8_0) * 20;
+        if data.len() != expected_bytes {
+            return Err(format!("Q4_1 tensor ({rows} x {cols}) needs {expected_bytes} bytes, got {}", data.len()));
+        }
+        let mut qs = Vec::with_capacity(rows * cols / 2);
+        let mut d = Vec::with_capacity(rows * cols / QK_8_0);
+        let mut m = Vec::with_capacity(rows * cols / QK_8_0);
+        for b in data.chunks_exact(20) {
+            d.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+            m.push(f16_to_f32(u16::from_le_bytes([b[2], b[3]])));
+            qs.extend_from_slice(&b[4..]);
+        }
+        Ok(Self {
+            qs: Arc::new(qs),
+            d: Arc::new(d),
+            m: Arc::new(m),
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+        })
+    }
+
+    pub fn set_num_threads(&mut self, threads: usize) {
+        self.num_threads = threads.max(1);
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.qs.len() + (self.d.len() + self.m.len()) * std::mem::size_of::<f32>()
+    }
+
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Writes the dequantized row `r` into `out` (`cols` values), matching `ggml` `dequantize_row_q4_1`.
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.cols);
+        let nb = self.cols / QK_8_0;
+        let row_q = &self.qs[r * (self.cols / 2)..(r + 1) * (self.cols / 2)];
+        let row_d = &self.d[r * nb..(r + 1) * nb];
+        let row_m = &self.m[r * nb..(r + 1) * nb];
+        for b in 0..nb {
+            let d = row_d[b];
+            let m = row_m[b];
+            let q = &row_q[b * 16..(b + 1) * 16];
+            let y = &mut out[b * QK_8_0..(b + 1) * QK_8_0];
+            for j in 0..16 {
+                y[j] = ((q[j] & 0x0F) as f32) * d + m;
+                y[16 + j] = ((q[j] >> 4) as f32) * d + m;
+            }
+        }
+    }
+
+    /// Computes `out = W * x`, quantizing `x` to `Q8_0` on the fly.
+    pub fn forward_f32(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(out.len(), self.rows);
+        let nb = self.cols / QK_8_0;
+        let mut aq = vec![0i8; self.cols];
+        let mut ad = vec![0.0f32; nb];
+        quantize_q8_0(x, &mut aq, &mut ad);
+        let mut a_sum = vec![0i32; nb];
+        for (b, ab) in aq.chunks_exact(QK_8_0).enumerate() {
+            a_sum[b] = ab.iter().map(|&v| v as i32).sum();
+        }
+        let (qs, d, m, cols) = (&self.qs[..], &self.d[..], &self.m[..], self.cols);
+        let half_cols = cols / 2;
+        parallel_rows(self.num_threads, self.rows, out, |r| {
+            dot_q4_1_q8_0_scalar(
+                &qs[r * half_cols..(r + 1) * half_cols],
+                &d[r * nb..(r + 1) * nb],
+                &m[r * nb..(r + 1) * nb],
+                &aq,
+                &ad,
+                &a_sum,
+            )
+        });
+    }
+}
+
+// ============================================================================
 // Q6_K (256 weights/super-block: ql[128] + qh[64] + scales[16] + f16 d = 210 bytes)
 // ============================================================================
 
@@ -1076,5 +1218,48 @@ mod tests {
             assert_eq!(r4, dot_q4_0_q8_0_scalar(&w4, &wd8, &a8, &ad8).to_bits());
             assert_eq!(r6, dot_q6_k_q8_k_scalar(&w_ql, &w_qh, &w_sc, &w_dk, &aq, &bsums, &adk).to_bits());
         });
+    }
+
+    #[test]
+    fn q4_1_matches_dequantized_oracle() {
+        let rows = 3usize;
+        let cols = 64usize;
+        let nb = cols / QK_8_0;
+        let mut raw = Vec::with_capacity(rows * nb * 20);
+        for r in 0..rows {
+            for b in 0..nb {
+                let d_bits = crate::ops::f32_to_f16(0.05 * ((r * nb + b + 1) as f32));
+                let m_bits = crate::ops::f32_to_f16(-0.3 + 0.1 * ((r + b) as f32));
+                raw.extend_from_slice(&d_bits.to_le_bytes());
+                raw.extend_from_slice(&m_bits.to_le_bytes());
+                for j in 0..16 {
+                    let lo = ((r * 7 + b * 3 + j) & 0x0F) as u8;
+                    let hi = ((r * 5 + b * 11 + j * 2) & 0x0F) as u8;
+                    raw.push(lo | (hi << 4));
+                }
+            }
+        }
+        let layer = Q4_1Layer::from_q4_1(&raw, rows, cols, 1).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.17).cos() * 2.0).collect();
+        let mut out = vec![0.0f32; rows];
+        layer.forward_f32(&x, &mut out);
+
+        let mut aq = vec![0i8; cols];
+        let mut ad = vec![0.0f32; nb];
+        quantize_q8_0(&x, &mut aq, &mut ad);
+        let mut deq_x = vec![0.0f32; cols];
+        for b in 0..nb {
+            for k in 0..QK_8_0 {
+                deq_x[b * QK_8_0 + k] = (aq[b * QK_8_0 + k] as f32) * ad[b];
+            }
+        }
+
+        for r in 0..rows {
+            let mut w_row = vec![0.0f32; cols];
+            layer.dequantize_row(r, &mut w_row);
+            let oracle: f64 = w_row.iter().zip(deq_x.iter()).map(|(&w, &a)| (w as f64) * (a as f64)).sum();
+            let err = (out[r] as f64 - oracle).abs();
+            assert!(err < 1e-4, "row {r}: got {}, oracle {oracle}, err {err}", out[r]);
+        }
     }
 }

@@ -35,6 +35,8 @@ pub mod ops;
 pub mod quant;
 pub mod sampler;
 pub mod scratchpad;
+#[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+pub(crate) mod spacemit_k3;
 pub mod tokenizer;
 pub mod validate;
 pub mod verbosity;

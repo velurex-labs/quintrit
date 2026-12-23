@@ -250,17 +250,19 @@ pub enum Seen {
 
 /// One token per byte; a generation waits for the commands of the test.
 struct Scripted {
+    arch: ModelArchitecture,
+    context: usize,
     commands: Receiver<Command>,
     seen: Sender<Seen>,
 }
 
 impl Backend for Scripted {
     fn architecture(&self) -> ModelArchitecture {
-        ModelArchitecture::BitNet
+        self.arch
     }
 
     fn context_length(&self) -> usize {
-        SCRIPTED_CONTEXT
+        self.context
     }
 
     fn prompt_token_count(&self, prompt: &str) -> usize {
@@ -320,9 +322,23 @@ pub struct Script {
 
 impl Script {
     pub fn server(config: ServerConfig) -> (TestServer, Script) {
+        Self::server_with_arch_and_context(config, ModelArchitecture::BitNet, SCRIPTED_CONTEXT)
+    }
+
+    pub fn server_with_arch(config: ServerConfig, arch: ModelArchitecture) -> (TestServer, Script) {
+        Self::server_with_arch_and_context(config, arch, 4096)
+    }
+
+    pub fn server_with_arch_and_context(
+        config: ServerConfig,
+        arch: ModelArchitecture,
+        context: usize,
+    ) -> (TestServer, Script) {
         let (commands, command_receiver) = channel();
         let (seen_sender, seen) = channel();
-        let server = TestServer::new(config, move || Ok(Scripted { commands: command_receiver, seen: seen_sender }));
+        let server = TestServer::new(config, move || {
+            Ok(Scripted { arch, context, commands: command_receiver, seen: seen_sender })
+        });
         (server, Script { commands, seen })
     }
 

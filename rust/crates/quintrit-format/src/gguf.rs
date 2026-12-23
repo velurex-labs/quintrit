@@ -49,6 +49,7 @@ const MIN_TENSOR_ENTRY_BYTES: usize = 32;
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
+pub const GGML_TYPE_Q4_1: u32 = 3;
 pub const GGML_TYPE_Q8_0: u32 = 8;
 pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_BF16: u32 = 30;
@@ -166,6 +167,7 @@ impl GgufTensorInfo {
             GGML_TYPE_F32 => n.checked_mul(size_of::<f32>()),
             GGML_TYPE_F16 | GGML_TYPE_BF16 => n.checked_mul(size_of::<u16>()),
             GGML_TYPE_Q4_0 if n.is_multiple_of(32) => (n / 32).checked_mul(18),
+            GGML_TYPE_Q4_1 if n.is_multiple_of(32) => (n / 32).checked_mul(20),
             GGML_TYPE_Q8_0 if n.is_multiple_of(32) => (n / 32).checked_mul(34),
             GGML_TYPE_Q6_K if n.is_multiple_of(256) => (n / 256).checked_mul(210),
             GGML_TYPE_I2_S => Some(n.div_ceil(4)),
@@ -330,6 +332,7 @@ impl GgufFile {
                 | GGML_TYPE_F16
                 | GGML_TYPE_BF16
                 | GGML_TYPE_Q4_0
+                | GGML_TYPE_Q4_1
                 | GGML_TYPE_Q8_0
                 | GGML_TYPE_Q6_K
                 | GGML_TYPE_I2_S

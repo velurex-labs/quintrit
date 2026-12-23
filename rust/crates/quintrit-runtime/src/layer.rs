@@ -422,7 +422,9 @@ pub struct BlockScaledLayer {
     scales: Vec<f32>,
     rows: usize,
     cols: usize,
-    num_threads: usize,
+    pub(crate) num_threads: usize,
+    #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+    k3_ime2: Option<crate::spacemit_k3::K3Q2Weights>,
 }
 
 impl BlockScaledLayer {
@@ -447,6 +449,8 @@ impl BlockScaledLayer {
             rows,
             cols,
             num_threads: num_threads.max(1),
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            k3_ime2: None,
         })
     }
 
@@ -461,15 +465,36 @@ impl BlockScaledLayer {
             ));
         }
         let (packed, scales) = quintrit_format::decode_q2_0_packed(data, rows, cols, block_size)?;
-        Ok(Self { packed, scales, rows, cols, num_threads: num_threads.max(1) })
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        let k3_ime2 = crate::spacemit_k3::enabled()
+            .then(|| crate::spacemit_k3::K3Q2Weights::from_q2_0(data, rows, cols, block_size));
+        Ok(Self {
+            packed,
+            scales,
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            k3_ime2,
+        })
     }
 
     pub fn set_num_threads(&mut self, threads: usize) {
         self.num_threads = threads.max(1);
     }
 
+    #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+    pub(crate) fn k3_ime2_weights(&self) -> Option<&crate::spacemit_k3::K3Q2Weights> {
+        self.k3_ime2.as_ref()
+    }
+
     /// `out = W x` for an input quantized by [`crate::ops::quantize_q8_0`] into `qs` (codes) and `d` (block scales).
     pub fn forward_q8(&self, qs: &[i8], d: &[f32], out: &mut [f32]) {
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        if let Some(ref w) = self.k3_ime2 {
+            w.forward_q8(qs, d, self.rows, self.cols, self.num_threads, out);
+            return;
+        }
         quintrit_core::block_scaled::gemv_block_scaled_parallel(
             &self.packed,
             &self.scales,
@@ -547,6 +572,8 @@ pub enum LinearLayer {
     Q8_0(crate::quant::Q8Layer),
     /// Dense `Q4_0` weights (4-bit nibbles, one F16 scale per 32 weights, fed with `Q8_0` activations).
     Q4_0(crate::quant::Q4_0Layer),
+    /// Dense `Q4_1` weights (4-bit unsigned nibbles, one F16 scale and min per 32 weights, fed with `Q8_0` activations).
+    Q4_1(crate::quant::Q4_1Layer),
     /// Dense `Q6_K` weights (6-bit super-blocks of 256 weights, fed with `Q8_K` activations).
     Q6K(crate::quant::Q6KLayer),
     /// Dense `BF16` weights (`ggml_vec_dot_bf16`).
@@ -578,7 +605,7 @@ impl LinearLayer {
     pub fn is_dense_quant(&self) -> bool {
         matches!(
             self,
-            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_)
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_)
         )
     }
 
@@ -592,6 +619,7 @@ impl LinearLayer {
             Self::BlockScaled(_) => "QuintritBlockScaled",
             Self::Q8_0(_) => "Q8_0",
             Self::Q4_0(_) => "Q4_0",
+            Self::Q4_1(_) => "Q4_1",
             Self::Q6K(_) => "Q6_K",
             Self::Bf16(_) => "BF16",
             Self::F16(_) => "F16",
@@ -605,6 +633,7 @@ impl LinearLayer {
             Self::BlockScaled(l) => l.dequantize_row(row, out),
             Self::Q8_0(l) => l.dequantize_row(row, out),
             Self::Q4_0(l) => l.dequantize_row(row, out),
+            Self::Q4_1(l) => l.dequantize_row(row, out),
             Self::Q6K(l) => l.dequantize_row(row, out),
             Self::Bf16(l) => l.dequantize_row(row, out),
             Self::F16(l) => l.dequantize_row(row, out),
@@ -617,6 +646,7 @@ impl LinearLayer {
         match self {
             Self::Q8_0(l) => l.forward_f32(x, out),
             Self::Q4_0(l) => l.forward_f32(x, out),
+            Self::Q4_1(l) => l.forward_f32(x, out),
             Self::Q6K(l) => l.forward_f32(x, out),
             Self::Bf16(l) => l.forward_f32(x, out),
             Self::F16(l) => l.forward_f32(x, out),
@@ -670,7 +700,7 @@ impl LinearLayer {
             Self::QuintritAVX512(layer) => layer.kernel_type(),
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.kernel_type(),
-            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => {
+            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => {
                 TernaryKernelType::QuintritBlockScaled
             }
         }
@@ -687,6 +717,7 @@ impl LinearLayer {
             Self::BlockScaled(layer) => layer.memory_bytes(),
             Self::Q8_0(layer) => layer.memory_bytes(),
             Self::Q4_0(layer) => layer.memory_bytes(),
+            Self::Q4_1(layer) => layer.memory_bytes(),
             Self::Q6K(layer) => layer.memory_bytes(),
             Self::Bf16(layer) => layer.memory_bytes(),
             Self::F16(layer) => layer.memory_bytes(),
@@ -704,6 +735,7 @@ impl LinearLayer {
             Self::BlockScaled(layer) => layer.shape(),
             Self::Q8_0(layer) => layer.shape(),
             Self::Q4_0(layer) => layer.shape(),
+            Self::Q4_1(layer) => layer.shape(),
             Self::Q6K(layer) => layer.shape(),
             Self::Bf16(layer) => layer.shape(),
             Self::F16(layer) => layer.shape(),
@@ -718,7 +750,7 @@ impl LinearLayer {
             Self::QuintritAVX512(layer) => layer.weight_scale(),
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.weight_scale(),
-            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => 1.0,
+            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => 1.0,
         }
     }
 
@@ -733,6 +765,7 @@ impl LinearLayer {
             Self::BlockScaled(l) => l.num_threads,
             Self::Q8_0(l) => l.num_threads(),
             Self::Q4_0(l) => l.num_threads(),
+            Self::Q4_1(l) => l.num_threads(),
             Self::Q6K(l) => l.num_threads(),
             Self::Bf16(l) => l.num_threads(),
             Self::F16(l) => l.num_threads(),
@@ -777,6 +810,7 @@ impl LinearLayer {
             Self::BlockScaled(l) => l.set_num_threads(t),
             Self::Q8_0(l) => l.set_num_threads(t),
             Self::Q4_0(l) => l.set_num_threads(t),
+            Self::Q4_1(l) => l.set_num_threads(t),
             Self::Q6K(l) => l.set_num_threads(t),
             Self::Bf16(l) => l.set_num_threads(t),
             Self::F16(l) => l.set_num_threads(t),
@@ -795,7 +829,7 @@ impl LinearLayer {
             Self::Quintrit(_) | Self::QuintritAVX512(_) | Self::BlockScaled(_) => true,
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(_) => false,
-            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => false,
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => false,
         }
     }
 

@@ -26,6 +26,10 @@ Generated tokens per second (median), standard prompt (`What is ternary computin
 | [Ternary Bonsai 8B](./ternary-bonsai-8b.md) | 8B | 5.29 | 18.73 | 28.09 | 3.41 | 11.24 | 94.71 | 94.86 |
 | [Ternary Bonsai 27B](./ternary-bonsai-27b.md) | 27B | 1.48 | 5.87 | 8.48 | - | 3.18 | 24.71 | 30.69 |
 
+### RISC-V (SpacemiT K3)
+
+The 4B Qwen3-based model [`Ternary Bonsai 4B`](./ternary-bonsai-4b.md#decode-speed-on-risc-v-spacemit-k3) has also been measured on real RISC-V hardware (SpacemiT K3 Pico-ITX, 8 A100 cores, RVV 1.0 + IME2): **21.96 tok/s** median (128 greedy tokens) compared to **10.38 tok/s** for 4-bit `Qwen3-4B-Q4_0.gguf` in SpacemiT `llama.cpp` v0.2.4 on the same board (other models have not yet been measured on K3; BitNet does not run on RISC-V).
+
 ## Method in short
 
 - One warm-up run and 5 measured runs of 256 tokens per configuration (on a CPU 3 for the long prompt and for the thread sweeps), inside one process; the table shows the median.

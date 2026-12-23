@@ -11,6 +11,7 @@ use crate::backend::Backend;
 use crate::error::ApiError;
 use crate::queue::{work, Event, Queue, Ticket};
 use crate::request::{self, Defaults, GenerationRequest};
+use crate::tools::{parse_output, StreamParser, StreamPiece, ToolDialect, ToolSpec};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
@@ -322,6 +323,9 @@ async fn generate(app: Arc<App>, api: Api, body: Result<Json<Value>, JsonRejecti
         Api::Completion => request::completion(&body, defaults)?,
     };
     let (stream, include_usage) = (request.stream, request.include_usage);
+    let thinking_open = request.thinking_open;
+    let tool_dialect = request.tool_dialect;
+    let tools = request.tools.clone();
 
     // The ticket lives as long as somebody waits: this future, or the stream of the response. Both are dropped when the
     // client disconnects.
@@ -335,8 +339,9 @@ async fn generate(app: Arc<App>, api: Api, body: Result<Json<Value>, JsonRejecti
         Api::Chat => "chatcmpl",
         Api::Completion => "cmpl",
     };
+    let request_hash = mix(app.run ^ number.rotate_left(32));
     let header = Header {
-        id: format!("{prefix}-{:016x}", mix(app.run ^ number.rotate_left(32))),
+        id: format!("{prefix}-{request_hash:016x}"),
         object: match (api, stream) {
             (Api::Chat, false) => "chat.completion",
             (Api::Chat, true) => "chat.completion.chunk",
@@ -347,11 +352,15 @@ async fn generate(app: Arc<App>, api: Api, body: Result<Json<Value>, JsonRejecti
     };
 
     if stream {
-        return Ok(stream_response(AnswerStream::new(api, header, include_usage, ticket, events)));
+        let parser = (api == Api::Chat && (thinking_open || tool_dialect.is_some()))
+            .then(|| StreamParser::new(thinking_open, tool_dialect, tools));
+        return Ok(stream_response(AnswerStream::new(api, header, request_hash, include_usage, parser, ticket, events)));
     }
     loop {
         match events.recv().await {
-            Some(Event::Finished(outcome)) => return whole_response(api, header, outcome),
+            Some(Event::Finished(outcome)) => {
+                return whole_response(api, header, request_hash, outcome, thinking_open, tool_dialect, &tools);
+            }
             Some(Event::Failed(error)) => return Err(error),
             Some(Event::Started | Event::Text(_)) => {}
             None => return Err(ApiError::internal("the inference worker has stopped")),
@@ -364,13 +373,57 @@ fn finish_reason(outcome: &GenerationOutcome) -> Result<ApiFinishReason, ApiErro
         .ok_or_else(|| ApiError::internal("the generation was cancelled"))
 }
 
+fn tool_call_id(request_hash: u64, index: usize) -> String {
+    format!("call_{:016x}", mix(request_hash ^ (index as u64).wrapping_add(1)))
+}
+
 /// The answer of a request without streaming.
-fn whole_response(api: Api, header: Header, outcome: GenerationOutcome) -> Result<Response, ApiError> {
-    let finish_reason = finish_reason(&outcome)?;
+fn whole_response(
+    api: Api,
+    header: Header,
+    request_hash: u64,
+    outcome: GenerationOutcome,
+    thinking_open: bool,
+    tool_dialect: Option<ToolDialect>,
+    tools: &[ToolSpec],
+) -> Result<Response, ApiError> {
+    let mut finish_reason = finish_reason(&outcome)?;
     let usage = Some(Some(outcome.stats.into()));
     Ok(match api {
         Api::Chat => {
-            let message = AssistantMessage { role: "assistant", content: outcome.text };
+            let message = if thinking_open || tool_dialect.is_some() {
+                let parsed = parse_output(&outcome.text, outcome.finish_reason, thinking_open, tool_dialect, tools);
+                let tool_calls = if parsed.tool_calls.is_empty() {
+                    None
+                } else {
+                    finish_reason = ApiFinishReason::ToolCalls;
+                    Some(
+                        parsed
+                            .tool_calls
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, tc)| ApiToolCall {
+                                id: tool_call_id(request_hash, i),
+                                kind: "function",
+                                function: ApiToolCallFunction { name: tc.name, arguments: tc.arguments },
+                            })
+                            .collect(),
+                    )
+                };
+                AssistantMessage {
+                    role: "assistant",
+                    content: parsed.content,
+                    reasoning_content: parsed.reasoning_content,
+                    tool_calls,
+                }
+            } else {
+                AssistantMessage {
+                    role: "assistant",
+                    content: Some(outcome.text),
+                    reasoning_content: None,
+                    tool_calls: None,
+                }
+            };
             let choice = ChatChoice { index: 0, message, logprobs: None, finish_reason };
             Json(Envelope { header, choices: vec![choice], usage }).into_response()
         }
@@ -385,7 +438,10 @@ fn whole_response(api: Api, header: Header, outcome: GenerationOutcome) -> Resul
 struct AnswerStream {
     api: Api,
     header: Header,
+    request_hash: u64,
     include_usage: bool,
+    parser: Option<StreamParser>,
+    next_tool_index: usize,
     /// `None` once the last event has been queued.
     events: Option<UnboundedReceiver<Event>>,
     queued: VecDeque<SseEvent>,
@@ -393,12 +449,29 @@ struct AnswerStream {
 }
 
 impl AnswerStream {
-    fn new(api: Api, header: Header, include_usage: bool, ticket: Ticket, events: UnboundedReceiver<Event>) -> Self {
-        let mut stream =
-            Self { api, header, include_usage, events: Some(events), queued: VecDeque::new(), _ticket: ticket };
+    fn new(
+        api: Api,
+        header: Header,
+        request_hash: u64,
+        include_usage: bool,
+        parser: Option<StreamParser>,
+        ticket: Ticket,
+        events: UnboundedReceiver<Event>,
+    ) -> Self {
+        let mut stream = Self {
+            api,
+            header,
+            request_hash,
+            include_usage,
+            parser,
+            next_tool_index: 0,
+            events: Some(events),
+            queued: VecDeque::new(),
+            _ticket: ticket,
+        };
         // A chat stream opens with the role of the answer.
         if api == Api::Chat {
-            let delta = Delta { role: Some("assistant"), content: Some(String::new()) };
+            let delta = Delta { role: Some("assistant"), content: Some(String::new()), ..Delta::default() };
             stream.queue_chat_chunk(delta, None);
         }
         stream
@@ -425,11 +498,40 @@ impl AnswerStream {
         self.queue_chunk(vec![choice], self.no_usage_yet());
     }
 
+    fn queue_stream_piece(&mut self, piece: StreamPiece) {
+        match piece {
+            StreamPiece::Reasoning(reasoning) => {
+                self.queue_chat_chunk(Delta { reasoning_content: Some(reasoning), ..Delta::default() }, None);
+            }
+            StreamPiece::Content(content) => {
+                self.queue_chat_chunk(Delta { content: Some(content), ..Delta::default() }, None);
+            }
+            StreamPiece::ToolCall(tc) => {
+                let index = self.next_tool_index;
+                self.next_tool_index += 1;
+                let delta = ApiToolCallDelta {
+                    index,
+                    id: Some(tool_call_id(self.request_hash, index)),
+                    kind: Some("function"),
+                    function: ApiToolCallFunctionDelta { name: Some(tc.name), arguments: String::new() },
+                };
+                self.queue_chat_chunk(Delta { tool_calls: Some(vec![delta]), ..Delta::default() }, None);
+                let args_delta = ApiToolCallDelta {
+                    index,
+                    id: None,
+                    kind: None,
+                    function: ApiToolCallFunctionDelta { name: None, arguments: tc.arguments },
+                };
+                self.queue_chat_chunk(Delta { tool_calls: Some(vec![args_delta]), ..Delta::default() }, None);
+            }
+        }
+    }
+
     fn queue_piece(&mut self, text: String, finish_reason: Option<ApiFinishReason>) {
         match self.api {
             Api::Chat => {
                 let content = finish_reason.is_none().then_some(text);
-                self.queue_chat_chunk(Delta { role: None, content }, finish_reason);
+                self.queue_chat_chunk(Delta { content, ..Delta::default() }, finish_reason);
             }
             Api::Completion => {
                 let choice = TextChoice { index: 0, text, logprobs: None, finish_reason };
@@ -442,9 +544,28 @@ impl AnswerStream {
     fn take(&mut self, event: Option<Event>) {
         let failure = match event {
             Some(Event::Started) => return,
-            Some(Event::Text(text)) => return self.queue_piece(text, None),
+            Some(Event::Text(text)) => {
+                if let Some(parser) = &mut self.parser {
+                    let pieces = parser.push(&text);
+                    for piece in pieces {
+                        self.queue_stream_piece(piece);
+                    }
+                    return;
+                }
+                return self.queue_piece(text, None);
+            }
             Some(Event::Finished(outcome)) => match finish_reason(&outcome) {
-                Ok(reason) => {
+                Ok(mut reason) => {
+                    if let Some(parser) = &mut self.parser {
+                        let pieces = parser.finish(outcome.finish_reason);
+                        let saw_tool_call = parser.saw_tool_call();
+                        for piece in pieces {
+                            self.queue_stream_piece(piece);
+                        }
+                        if saw_tool_call {
+                            reason = ApiFinishReason::ToolCalls;
+                        }
+                    }
                     self.queue_piece(String::new(), Some(reason));
                     if self.include_usage {
                         let usage = Some(Some(outcome.stats.into()));

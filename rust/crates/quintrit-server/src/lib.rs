@@ -32,6 +32,7 @@ mod prompt;
 mod queue;
 mod request;
 mod server;
+mod tools;
 
 pub use backend::Backend;
 pub use request::{MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_BYTES};

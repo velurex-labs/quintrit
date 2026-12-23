@@ -702,6 +702,7 @@ impl InferenceEngine {
                             quintrit_format::GGML_TYPE_Q2_0
                             | quintrit_format::GGML_TYPE_Q8_0
                             | quintrit_format::GGML_TYPE_Q4_0
+                            | quintrit_format::GGML_TYPE_Q4_1
                             | quintrit_format::GGML_TYPE_Q6_K
                             | quintrit_format::GGML_TYPE_BF16,
                         ) => {
@@ -774,6 +775,7 @@ impl InferenceEngine {
                     quintrit_format::GGML_TYPE_Q2_0
                     | quintrit_format::GGML_TYPE_Q8_0
                     | quintrit_format::GGML_TYPE_Q4_0
+                    | quintrit_format::GGML_TYPE_Q4_1
                     | quintrit_format::GGML_TYPE_Q6_K
                     | quintrit_format::GGML_TYPE_BF16,
                 ) => (
@@ -877,6 +879,7 @@ impl InferenceEngine {
                     quintrit_format::GGML_TYPE_Q2_0
                     | quintrit_format::GGML_TYPE_Q8_0
                     | quintrit_format::GGML_TYPE_Q4_0
+                    | quintrit_format::GGML_TYPE_Q4_1
                     | quintrit_format::GGML_TYPE_Q6_K
                     | quintrit_format::GGML_TYPE_BF16
                     | quintrit_format::GGML_TYPE_I2_S
@@ -1441,6 +1444,11 @@ pub(crate) fn load_projection(
             let layer = crate::quant::Q4_0Layer::from_q4_0(data, rows, cols, num_threads)
                 .map_err(|e| format!("{name}: {e}"))?;
             return Ok(crate::layer::LinearLayer::Q4_0(layer));
+        }
+        quintrit_format::GGML_TYPE_Q4_1 => {
+            let layer = crate::quant::Q4_1Layer::from_q4_1(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Q4_1(layer));
         }
         quintrit_format::GGML_TYPE_Q6_K => {
             let layer = crate::quant::Q6KLayer::from_q6_k(data, rows, cols, num_threads)

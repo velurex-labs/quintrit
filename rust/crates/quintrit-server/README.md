@@ -9,8 +9,7 @@ An HTTP server that serves one ternary GGUF model with a subset of the OpenAI AP
 - a request is cancelled when its client disconnects
 - the KV cache of the previous request is reused for the common prefix of the prompts
 - on the CPU, or on an NVIDIA GPU with the cargo feature `cuda`
-
-Tool calling is not supported yet.
+- OpenAI-compatible tool calling (`tools`, `tool_choice`, `tool_calls`, role `tool`) and reasoning (`reasoning_content`) for `Qwen3`, `Qwen3.5`, and `Nemotron-H` models
 
 ## Install and run
 
@@ -64,23 +63,29 @@ cargo build --release -p quintrit-server --features cuda
 
 ## API
 
-**Taken from a request:** `messages` (roles `system`, `developer`, `user`, `assistant`; content as a string or text
-parts), `prompt` (a string or an array with one string), `max_tokens`, `max_completion_tokens`, `temperature` (0 to 100,
-default 0.7), `top_p` (0 to 1, default 0.9), `top_k` (default 40, 0 disables it), `seed`, `stop` (at most 16 strings of
-at most 256 bytes), `stream`, `stream_options.include_usage`.
+**Taken from a request:** `messages` (roles `system`, `developer`, `user`, `assistant`, and `tool` on tool-capable
+architectures; content as a string or text parts; `assistant` messages may carry `tool_calls` and `reasoning_content`),
+`tools` (function tools, on `Qwen3`, `Qwen3.5`, and `Nemotron-H` models), `tool_choice` (`none`, `auto`, `required`, or
+a named function), `parallel_tool_calls`, `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`),
+`chat_template_kwargs.enable_thinking`, `prompt` (a string or an array with one string), `max_tokens`,
+`max_completion_tokens`, `temperature` (0 to 100, default 0.7), `top_p` (0 to 1, default 0.9), `top_k` (default 40, 0
+disables it), `seed`, `stop` (at most 16 strings of at most 256 bytes), `stream`, `stream_options.include_usage`.
 
 **Ignored:** `model`, `frequency_penalty`, `presence_penalty` (the sampler has no penalties), and unknown fields,
 including `suffix`.
 
-**Refused with status 400:** `n` other than 1, non-empty `tools` or `functions`, messages with the role `tool` or with
-`tool_calls`, `logprobs`, a `response_format` other than `text`, `echo`, content parts other than text, token arrays as
-prompts, and a prompt that does not fit into the context window.
+**Refused with status 400:** `n` other than 1, legacy `functions` or `function_call`, `tools` or role `tool` on model
+architectures without built-in tool calling (`BitNet`, `Falcon3`, `Llama`, `Qwen2`), `logprobs`, a `response_format`
+other than `text`, `echo`, content parts other than text, token arrays as prompts, and a prompt that does not fit into
+the context window.
 
-**Responses** follow the OpenAI API. `finish_reason` is `stop` (end-of-sequence token or stop sequence) or `length`
-(token limit or full context window). `usage` holds the token counts of the engine, with
-`prompt_tokens_details.cached_tokens` for the prompt tokens taken from the KV cache. Errors have the shape
-`{"error": {"message", "type", "code"}}` with status 400, 401, 404, 429 (queue full) or 500. A stream that fails ends
-with an event that holds such an object.
+**Responses** follow the OpenAI API. `finish_reason` is `stop` (end-of-sequence token or stop sequence), `length`
+(token limit or full context window), or `tool_calls` (the assistant emitted one or more tool calls). Reasoning blocks
+(`<think>...</think>`) are returned separately in `reasoning_content` on `message` and streaming `delta` objects.
+When thinking is not explicitly configured, it stays off for plain chat requests and turns on automatically when active
+`tools` are supplied. `usage` holds the token counts of the engine, with `prompt_tokens_details.cached_tokens` for the
+prompt tokens taken from the KV cache. Errors have the shape `{"error": {"message", "type", "code"}}` with status 400,
+401, 404, 429 (queue full) or 500. A stream that fails ends with an event that holds such an object.
 
 A chat is formatted with the format that the runtime has built in for the family of the model, not with the template
 stored in the file.

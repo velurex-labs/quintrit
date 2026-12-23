@@ -5,7 +5,11 @@
 //! asked for.
 
 use crate::error::ApiError;
-use crate::prompt::chat_prompt;
+use crate::prompt::{chat_prompt, ChatOptions};
+use crate::tools::{
+    parse_reasoning_effort, parse_tool_choice, parse_tools, resolve_thinking, tool_dialect, ToolChoice, ToolDialect,
+    ToolSpec,
+};
 use quintrit_runtime::{ModelArchitecture, SamplingConfig};
 use serde_json::{Map, Value};
 
@@ -27,6 +31,12 @@ pub(crate) struct GenerationRequest {
     pub(crate) stream: bool,
     /// Whether a stream ends with a chunk that reports the token counts.
     pub(crate) include_usage: bool,
+    /// Whether the chat prompt opened an unclosed `<think>\n` block.
+    pub(crate) thinking_open: bool,
+    /// Tool-call syntax expected from the model, if tool parsing is active.
+    pub(crate) tool_dialect: Option<ToolDialect>,
+    /// Declared tools for schema-aware XML parameter coercion.
+    pub(crate) tools: Vec<ToolSpec>,
 }
 
 /// What a request takes from the server.
@@ -40,9 +50,25 @@ pub(crate) struct Defaults {
 /// A request of `/v1/chat/completions`.
 pub(crate) fn chat(body: &Value, arch: ModelArchitecture, defaults: Defaults) -> Result<GenerationRequest, ApiError> {
     let fields = object(body)?;
-    // The parameters come first: a request with tools should hear about the tools, not about the messages they led to.
-    let parameters = parameters(fields, defaults)?;
-    let chat = chat_prompt(fields.get("messages"), arch)?;
+    let parameters = parameters(fields, defaults, true)?;
+    let has_tools = present(fields, "tools").is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty));
+    if has_tools && tool_dialect(arch).is_none() {
+        return Err(ApiError::unsupported("'tools': tool calling is not supported for this model architecture"));
+    }
+    let tools = parse_tools(fields.get("tools"))?;
+    let tool_choice = parse_tool_choice(fields.get("tool_choice"), &tools)?;
+    if let Some(parallel) = present(fields, "parallel_tool_calls")
+        && !parallel.is_boolean()
+    {
+        return Err(ApiError::invalid("'parallel_tool_calls' must be true or false"));
+    }
+    let effort = parse_reasoning_effort(fields.get("reasoning_effort"))?;
+    let enable_thinking = parse_enable_thinking(fields)?;
+    let tools_active = !tools.is_empty() && tool_choice != ToolChoice::None;
+    let (thinking_open, reasoning_effort) = resolve_thinking(effort, enable_thinking, tools_active);
+    let thinking_open = thinking_open && tool_dialect(arch).is_some();
+    let options = ChatOptions { tools: &tools, tool_choice: &tool_choice, thinking_open, reasoning_effort };
+    let chat = chat_prompt(fields.get("messages"), arch, &options)?;
     let mut stops = chat.stops;
     stops.extend(parameters.stops);
     Ok(GenerationRequest {
@@ -52,13 +78,16 @@ pub(crate) fn chat(body: &Value, arch: ModelArchitecture, defaults: Defaults) ->
         stops,
         stream: parameters.stream,
         include_usage: parameters.include_usage,
+        thinking_open: chat.thinking_open,
+        tool_dialect: chat.tool_dialect,
+        tools,
     })
 }
 
 /// A request of `/v1/completions`: the prompt is continued as it is.
 pub(crate) fn completion(body: &Value, defaults: Defaults) -> Result<GenerationRequest, ApiError> {
     let fields = object(body)?;
-    let parameters = parameters(fields, defaults)?;
+    let parameters = parameters(fields, defaults, false)?;
     let prompt = match present(fields, "prompt") {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(items)) => match items.as_slice() {
@@ -79,7 +108,24 @@ pub(crate) fn completion(body: &Value, defaults: Defaults) -> Result<GenerationR
         stops: parameters.stops,
         stream: parameters.stream,
         include_usage: parameters.include_usage,
+        thinking_open: false,
+        tool_dialect: None,
+        tools: Vec::new(),
     })
+}
+
+fn parse_enable_thinking(fields: &Map<String, Value>) -> Result<Option<bool>, ApiError> {
+    let Some(kwargs) = present(fields, "chat_template_kwargs") else {
+        return Ok(None);
+    };
+    let Some(obj) = kwargs.as_object() else {
+        return Err(ApiError::invalid("'chat_template_kwargs' must be an object"));
+    };
+    match present(obj, "enable_thinking") {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(ApiError::invalid("'chat_template_kwargs.enable_thinking' must be true or false")),
+    }
 }
 
 struct Parameters {
@@ -90,8 +136,8 @@ struct Parameters {
     include_usage: bool,
 }
 
-fn parameters(fields: &Map<String, Value>, defaults: Defaults) -> Result<Parameters, ApiError> {
-    refuse_unsupported(fields)?;
+fn parameters(fields: &Map<String, Value>, defaults: Defaults, allow_tools: bool) -> Result<Parameters, ApiError> {
+    refuse_unsupported(fields, allow_tools)?;
     let standard = SamplingConfig::default();
     let temperature = number(fields, "temperature", 0.0, MAX_TEMPERATURE)?.map_or(standard.temperature, |v| v as f32);
     let top_p = number(fields, "top_p", 0.0, 1.0)?.map_or(standard.top_p, |v| v as f32);
@@ -122,15 +168,22 @@ fn parameters(fields: &Map<String, Value>, defaults: Defaults) -> Result<Paramet
     })
 }
 
-fn refuse_unsupported(fields: &Map<String, Value>) -> Result<(), ApiError> {
+fn refuse_unsupported(fields: &Map<String, Value>, allow_tools: bool) -> Result<(), ApiError> {
     if present(fields, "n").is_some_and(|n| n.as_u64() != Some(1)) {
         return Err(ApiError::unsupported("only one choice per request is supported ('n' must be 1)"));
     }
-    for name in ["tools", "functions"] {
-        let empty = present(fields, name).is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+    if !allow_tools {
+        let empty = present(fields, "tools").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
         if !empty {
-            return Err(ApiError::unsupported(format!("'{name}': tool calling is not supported yet")));
+            return Err(ApiError::unsupported("'tools' is only supported on /v1/chat/completions"));
         }
+    }
+    let functions_empty = present(fields, "functions").is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
+    if !functions_empty {
+        return Err(ApiError::unsupported("legacy 'functions' is not supported: use 'tools' instead"));
+    }
+    if present(fields, "function_call").is_some() {
+        return Err(ApiError::unsupported("legacy 'function_call' is not supported: use 'tool_choice' instead"));
     }
     // `logprobs` is a flag in the chat API and a count in the completions API.
     let logprobs = present(fields, "logprobs").is_some_and(|v| v != &Value::Bool(false));

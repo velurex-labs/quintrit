@@ -241,14 +241,26 @@ impl AttentionBlock {
         apply_bias(&mut scratchpad.v[..kv_dim], self.v_bias.as_deref());
         if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
             let hd = self.head_dim;
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            let use_k3_norm = crate::spacemit_k3::enabled();
             for h in 0..self.num_q_heads {
                 let head = &mut scratchpad.q[h * hd..(h + 1) * hd];
                 scratchpad.head_acc[..hd].copy_from_slice(head);
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if use_k3_norm {
+                    crate::spacemit_k3::rms_norm_fast(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
+                    continue;
+                }
                 rms_norm(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
             }
             for h in 0..self.num_kv_heads {
                 let head = &mut scratchpad.k[h * hd..(h + 1) * hd];
                 scratchpad.head_acc[..hd].copy_from_slice(head);
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if use_k3_norm {
+                    crate::spacemit_k3::rms_norm_fast(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
+                    continue;
+                }
                 rms_norm(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
             }
         }
@@ -336,24 +348,48 @@ impl AttentionBlock {
         let kv_dim = self.num_kv_heads * self.head_dim;
         let nb = hidden_size / 32;
 
-        quantize_q8_0(&scratchpad.x_norm[..hidden_size], &mut scratchpad.q8_qs[..hidden_size], &mut scratchpad.q8_d[..nb]);
-        self.q_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.q[..q_dim]);
-        self.k_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.k[..kv_dim]);
-        self.v_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.v[..kv_dim]);
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        let fused_qkv = crate::spacemit_k3::try_forward_f32_group(
+            &[&self.q_proj, &self.k_proj, &self.v_proj],
+            &mut [&mut scratchpad.q[..q_dim], &mut scratchpad.k[..kv_dim], &mut scratchpad.v[..kv_dim]],
+            &scratchpad.x_norm[..hidden_size],
+            &mut scratchpad.q8_qs[..hidden_size],
+            &mut scratchpad.q8_d[..nb],
+        );
+        #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
+        let fused_qkv = false;
+        if !fused_qkv {
+            quantize_q8_0(&scratchpad.x_norm[..hidden_size], &mut scratchpad.q8_qs[..hidden_size], &mut scratchpad.q8_d[..nb]);
+            self.q_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.q[..q_dim]);
+            self.k_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.k[..kv_dim]);
+            self.v_proj.forward_q8(&scratchpad.q8_qs[..hidden_size], &scratchpad.q8_d[..nb], &mut scratchpad.v[..kv_dim]);
+        }
         apply_bias(&mut scratchpad.q[..q_dim], self.q_bias.as_deref());
         apply_bias(&mut scratchpad.k[..kv_dim], self.k_bias.as_deref());
         apply_bias(&mut scratchpad.v[..kv_dim], self.v_bias.as_deref());
 
         if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
             let hd = self.head_dim;
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            let use_k3_norm = crate::spacemit_k3::enabled();
             for h in 0..self.num_q_heads {
                 let head = &mut scratchpad.q[h * hd..(h + 1) * hd];
                 scratchpad.head_acc[..hd].copy_from_slice(head);
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if use_k3_norm {
+                    crate::spacemit_k3::rms_norm_fast(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
+                    continue;
+                }
                 rms_norm(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
             }
             for h in 0..self.num_kv_heads {
                 let head = &mut scratchpad.k[h * hd..(h + 1) * hd];
                 scratchpad.head_acc[..hd].copy_from_slice(head);
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if use_k3_norm {
+                    crate::spacemit_k3::rms_norm_fast(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
+                    continue;
+                }
                 rms_norm(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
             }
         }
@@ -382,6 +418,31 @@ impl AttentionBlock {
             &scratchpad.attn_out[..q_dim]
         };
         let nq = q_dim / 32;
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        {
+            if crate::spacemit_k3::enabled() {
+                let mut a_sum = [0i16; 512];
+                crate::spacemit_k3::quantize_q8_0_and_neg_sum(
+                    o_in,
+                    &mut scratchpad.q8_qs[..q_dim],
+                    &mut a_sum[..nq],
+                    &mut scratchpad.q8_d[..nq],
+                );
+                if crate::spacemit_k3::try_forward_q8_precomputed(
+                    &self.o_proj,
+                    &scratchpad.q8_qs[..q_dim],
+                    &a_sum[..nq],
+                    &scratchpad.q8_d[..nq],
+                    &mut scratchpad.attn_out[..hidden_size],
+                ) {
+                    apply_bias(&mut scratchpad.attn_out[..hidden_size], self.o_bias.as_deref());
+                    return;
+                }
+            } else {
+                quantize_q8_0(o_in, &mut scratchpad.q8_qs[..q_dim], &mut scratchpad.q8_d[..nq]);
+            }
+        }
+        #[cfg(not(all(target_arch = "riscv64", feature = "spacemit-k3")))]
         quantize_q8_0(o_in, &mut scratchpad.q8_qs[..q_dim], &mut scratchpad.q8_d[..nq]);
         self.o_proj.forward_q8(&scratchpad.q8_qs[..q_dim], &scratchpad.q8_d[..nq], &mut scratchpad.attn_out[..hidden_size]);
         apply_bias(&mut scratchpad.attn_out[..hidden_size], self.o_bias.as_deref());
@@ -409,14 +470,26 @@ impl AttentionBlock {
 
         if let (Some(qn), Some(kn)) = (&self.q_norm, &self.k_norm) {
             let hd = self.head_dim;
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            let use_k3_norm = crate::spacemit_k3::enabled();
             for h in 0..self.num_q_heads {
                 let head = &mut scratchpad.q[h * hd..(h + 1) * hd];
                 scratchpad.head_acc[..hd].copy_from_slice(head);
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if use_k3_norm {
+                    crate::spacemit_k3::rms_norm_fast(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
+                    continue;
+                }
                 rms_norm(&scratchpad.head_acc[..hd], qn, self.rms_norm_eps, head);
             }
             for h in 0..self.num_kv_heads {
                 let head = &mut scratchpad.k[h * hd..(h + 1) * hd];
                 scratchpad.head_acc[..hd].copy_from_slice(head);
+                #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+                if use_k3_norm {
+                    crate::spacemit_k3::rms_norm_fast(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
+                    continue;
+                }
                 rms_norm(&scratchpad.head_acc[..hd], kn, self.rms_norm_eps, head);
             }
         }
@@ -745,6 +818,14 @@ pub fn attend_heads_with(
 ) {
     use rayon::prelude::*;
     let hd = layout.head_dim;
+    #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+    if parallel && crate::spacemit_k3::enabled() {
+        if !(layout.f32_values && hd == 128 && layout.gqa_ratio == 4) {
+            f32_to_f16_slice(q, q16);
+        }
+        crate::spacemit_k3::attend_heads_on_pool(layout, q16, q, kv_cache, vkq16, acc, out, threads);
+        return;
+    }
     f32_to_f16_slice(q, q16);
     let q16 = &*q16;
     let one_head = |h: usize, vkq16: &mut [u16], acc: &mut [f32], out: &mut [f32]| {

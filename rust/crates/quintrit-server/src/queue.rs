@@ -243,6 +243,9 @@ mod tests {
             stops: Vec::new(),
             stream: false,
             include_usage: false,
+            thinking_open: false,
+            tool_dialect: None,
+            tools: Vec::new(),
         }
     }
 

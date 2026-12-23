@@ -40,6 +40,20 @@ Generated tokens per second for the same prompt (greedy sampling and the copy of
 | NVIDIA GeForce RTX 3070 (8 GiB) | 165.68 | 164.76 to 166.70 | 5 | 1.85 GiB |
 | NVIDIA GeForce RTX 4060 Ti (16 GiB) | 174.70 | 174.38 to 174.79 | 5 | 1.81 GiB |
 
+## Decode speed on RISC-V (SpacemiT K3)
+
+Measured on real RISC-V hardware: a **SpacemiT K3 Pico-ITX** (Linux `6.18.3-generic`, 32 GiB RAM, Bianbu 4.0.3) using its 8 A100 cores (CPUs 8–15, RVV 1.0 with `vlen=128` and IME2). BitNet is not included on this platform because it does not run on RISC-V.
+
+| Runtime & model | Format & size | Execution placement | Tokens/s (median) | Runs |
+|---|---|---|---|---|
+| Quintrit (`QUINTRIT_IME2_2BIT=1`, compact `K128` IME2) — `Ternary-Bonsai-4B-Q2_0.gguf` | Ternary 1.58-bit `Q2_0` (1.07 GB) | 8 A100 cores (zero X100) | **21.96** | 21.96, 21.99, 21.96 (128 greedy tokens) |
+| SpacemiT `llama.cpp` v0.2.4 (`build_commit` `8cecd3d24`) — `Qwen3-4B-Q4_0.gguf` | 4-bit `Q4_0` (2.38 GB) | Main thread on X100 + 8 A100 workers (`release-all.json`) | 10.38 | 10.37, 10.38, 10.40 (TG128) |
+| SpacemiT `llama.cpp` v0.2.4 (`build_commit` `8cecd3d24`) — `Qwen3-4B-Q4_0.gguf` | 4-bit `Q4_0` (2.38 GB) | A100-only (`AllowedCPUs=8-15`, 8 workers) | 5.29–5.45 | barrier contention on A100 |
+
+- **What is compared:** this compares the **ternary (1.58-bit) Qwen3-based 4B model (`Ternary-Bonsai-4B-Q2_0.gguf`) in Quintrit** against the **4-bit `Qwen3-4B-Q4_0.gguf` in SpacemiT `llama.cpp` v0.2.4** on the same K3 hardware. It is not an apples-to-apples comparison of the same weight precision.
+- **Additional K3 metrics (Quintrit):** TTFT `265.49 ms` (prompt pass), `21.62 GB/s` effective bandwidth; quality verified against the exact CPU path over 110 teacher-forcing steps (`mean_KL=1.698e-4`, `min_cos=0.999938`, `top1=100.00%`, `top5=4.95/5`, `dPPL=0.2730%`).
+- **Additional K3 metrics (`llama.cpp` v0.2.4):** PP128 `216.21 tok/s` (`220.78, 206.72, 221.12`). `Qwen3-4B-Q4_0.gguf` SHA-256: `92f4a83cdfe691b216a949f915e47f35f0ed85b833aa03490c719160ac5cdf7a`.
+
 ## Long prompt
 
 The long prompt has 523 tokens. The runtime takes a prompt through the layers in chunks of tokens on an NVIDIA GPU and on a CPU with AVX-512 VNNI or the Arm NEON dot product (here the EPYC 9V45, the Neoverse-N2 and the Raspberry Pi 5), and one token at a time on other CPUs (here the i7-7700, AVX2). It computes the output head only for the last prompt token. The time to first token is measured from the start of the prompt pass to the logits of the last prompt token; tokenization is not part of it.

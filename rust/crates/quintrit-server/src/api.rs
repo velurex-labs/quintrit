@@ -11,6 +11,8 @@ pub(crate) enum ApiFinishReason {
     Stop,
     /// The token limit or a full context window.
     Length,
+    /// The assistant emitted one or more tool calls.
+    ToolCalls,
 }
 
 impl ApiFinishReason {
@@ -69,11 +71,50 @@ pub(crate) struct Envelope<C> {
     pub(crate) usage: Option<Option<Usage>>,
 }
 
-/// The answer of the assistant. Further kinds of answer, such as tool calls, become further fields.
+/// A function call made by the assistant.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ApiToolCallFunction {
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+}
+
+/// A tool call entry inside an [`AssistantMessage`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ApiToolCall {
+    pub(crate) id: String,
+    #[serde(rename = "type")]
+    pub(crate) kind: &'static str,
+    pub(crate) function: ApiToolCallFunction,
+}
+
+/// Incremental function call data inside a streaming [`ApiToolCallDelta`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ApiToolCallFunctionDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    pub(crate) arguments: String,
+}
+
+/// Incremental tool call entry inside a streaming [`Delta`].
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ApiToolCallDelta {
+    pub(crate) index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub(crate) kind: Option<&'static str>,
+    pub(crate) function: ApiToolCallFunctionDelta,
+}
+
+/// The answer of the assistant.
 #[derive(Debug, Serialize)]
 pub(crate) struct AssistantMessage {
     pub(crate) role: &'static str,
-    pub(crate) content: String,
+    pub(crate) content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_calls: Option<Vec<ApiToolCall>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +132,10 @@ pub(crate) struct Delta {
     pub(crate) role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tool_calls: Option<Vec<ApiToolCallDelta>>,
 }
 
 #[derive(Debug, Serialize)]
