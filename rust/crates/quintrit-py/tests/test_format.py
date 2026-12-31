@@ -188,11 +188,11 @@ def test_tensor_data_outside_the_file(tmp_path):
 
 
 def test_unreadable_tensor_type(tmp_path):
-    # Type 12 is a layout the reader does not know (`Q4_0`, `Q4_1`, `Q6_K`, and `Q8_0` are readable).
-    path = write_gguf(tmp_path / "unknown_12.gguf", {"general.architecture": "llama"}, [("w", [32, 2], 12, bytes(40))])
+    # Type 99 is a layout the reader does not know (`Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, and `Q8_0` are readable).
+    path = write_gguf(tmp_path / "unknown_99.gguf", {"general.architecture": "llama"}, [("w", [32, 2], 99, bytes(40))])
     with quintrit.GgufFile(path) as f:
         info = f.tensor("w")
-        assert info.dtype == "UNKNOWN(12)" and info.nbytes is None
+        assert info.dtype == "UNKNOWN(99)" and info.nbytes is None
         with pytest.raises(quintrit.FormatError):
             f.read_raw("w")
         with pytest.raises(quintrit.FormatError, match="cannot decode"):
@@ -200,9 +200,9 @@ def test_unreadable_tensor_type(tmp_path):
 
 
 def test_unknown_tensor_type_name(tmp_path):
-    path = write_gguf(tmp_path / "odd.gguf", {"general.architecture": "llama"}, [("w", [32], 12, bytes(32))])
+    path = write_gguf(tmp_path / "odd.gguf", {"general.architecture": "llama"}, [("w", [32], 99, bytes(32))])
     with quintrit.GgufFile(path) as f:
-        assert f.tensor("w").dtype == "UNKNOWN(12)"
+        assert f.tensor("w").dtype == "UNKNOWN(99)"
 
 
 def test_q2_0_q8_0_and_bf16_metadata_and_raw(tmp_path):

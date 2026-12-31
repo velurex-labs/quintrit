@@ -91,7 +91,7 @@ impl TensorInfo {
         self.ggml_type
     }
 
-    /// GGML type name, for example `"I2_S"`, `"F16"` or `"UNKNOWN(12)"`.
+    /// GGML type name, for example `"I2_S"`, `"F16"` or `"UNKNOWN(99)"`.
     #[getter]
     fn dtype(&self) -> String {
         if self.is_sasori_tq3p {
