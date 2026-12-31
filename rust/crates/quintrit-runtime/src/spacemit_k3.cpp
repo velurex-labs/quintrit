@@ -538,6 +538,7 @@ extern "C" void quintrit_k3_rms_norm(
     float eps,
     float* __restrict__ out,
     size_t n) {
+    if (n == 0) return;
     float sum_sq = 0.0f;
     size_t rem = n;
     const float* xp = x;
@@ -545,7 +546,7 @@ extern "C" void quintrit_k3_rms_norm(
         "vsetvli zero, %[n], e32, m1, ta, ma\n\t"
         "vmv.v.i v2, 0\n\t"
         "1:\n\t"
-        "vsetvli t0, %[rem], e32, m1, ta, ma\n\t"
+        "vsetvli t0, %[rem], e32, m1, tu, ma\n\t"
         "vle32.v v1, (%[xp])\n\t"
         "vfmacc.vv v2, v1, v1\n\t"
         "slli t1, t0, 2\n\t"
@@ -556,9 +557,9 @@ extern "C" void quintrit_k3_rms_norm(
         "vmv.s.x v3, zero\n\t"
         "vfredusum.vs v3, v2, v3\n\t"
         "vfmv.f.s %[sum], v3\n\t"
-        : [xp] "+r"(xp), [rem] "+r"(rem), [sum] "=f"(sum_sq)
+        : [xp] "+&r"(xp), [rem] "+&r"(rem), [sum] "=f"(sum_sq)
         : [n] "r"(n)
-        : "t0", "t1");
+        : "t0", "t1", "v1", "v2", "v3", "memory");
     float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(n) + eps);
     rem = n;
     xp = x;
@@ -575,7 +576,7 @@ extern "C" void quintrit_k3_rms_norm(
             "vse32.v v0, (%[op])\n\t"
             : [vl] "=r"(vl)
             : [rem] "r"(rem), [xp] "r"(xp), [wp] "r"(wp), [op] "r"(op), [inv] "f"(inv_rms)
-            : "memory");
+            : "v0", "v1", "v2", "v3", "memory");
         rem -= vl;
         xp += vl;
         wp += vl;
