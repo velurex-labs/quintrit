@@ -37,7 +37,6 @@ struct K3GemvTask {
 }
 
 unsafe extern "C" {
-    fn quintrit_k3_ensure_a100_pinned();
     fn quintrit_k3_alloc_huge(bytes: usize) -> *mut u8;
     fn quintrit_k3_free_huge(ptr: *mut u8);
     fn quintrit_k3_gemv_q2_2bit_group(
@@ -91,22 +90,19 @@ unsafe extern "C" {
 }
 
 /// Returns `true` when `QUINTRIT_IME2_2BIT=1` is set and the host exposes SpacemiT A100 cores.
+///
+/// This is a pure feature probe and does not modify thread CPU affinity; individual A100 RVV/IME2
+/// execution entry points pin the calling thread to CPU 8 on first use.
 pub(crate) fn enabled() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
-    let active = *ACTIVE.get_or_init(|| {
+    *ACTIVE.get_or_init(|| {
         if std::env::var("QUINTRIT_IME2_2BIT").as_deref() != Ok("1") {
             return false;
         }
         std::fs::read_to_string("/proc/cpuinfo")
             .map(|info| info.contains(A100_MARCHID))
             .unwrap_or(false)
-    });
-    if active {
-        // Pin the calling thread (thread_local fast-path) to A100 (CPU 8, vlenb=128) so even
-        // multi-threaded callers (e.g. `cargo test`) never run RVV/IME2 instructions on X100.
-        unsafe { quintrit_k3_ensure_a100_pinned() };
-    }
-    active
+    })
 }
 
 /// 2 MiB huge-page-backed byte buffer for K3 weight tiles.

@@ -324,6 +324,8 @@ extern "C" struct K3GemvTask {
 
 using K3ForEachFn = void (*)(size_t idx, void* ctx);
 
+static thread_local bool g_a100_pinned = false;
+
 namespace {
 struct Ime2Pool {
     int n_threads = 0;
@@ -354,10 +356,16 @@ struct Ime2Pool {
         sched_setaffinity(0, sizeof(set0), &set0);
         for (int t = 1; t < nth; ++t) {
             workers.emplace_back([this, t]() {
+                FILE* wf = fopen("/proc/set_ai_thread", "w");
+                if (wf) {
+                    fprintf(wf, "%ld\n", static_cast<long>(syscall(SYS_gettid)));
+                    fclose(wf);
+                }
                 cpu_set_t set;
                 CPU_ZERO(&set);
                 CPU_SET(8 + t, &set);
                 sched_setaffinity(0, sizeof(set), &set);
+                g_a100_pinned = true;
                 uint64_t seen = 0;
                 while (true) {
                     uint64_t cur;
@@ -531,6 +539,23 @@ extern "C" void quintrit_k3_quantize_q8_0_and_neg_sum(
     }
 }
 
+extern "C" void quintrit_k3_ensure_a100_pinned() {
+    // Register the calling thread TID (not just process PID) with /proc/set_ai_thread and pin
+    // it to CPU 8 (A100, vlenb=128) BEFORE any e32,m1 RVV or IME2 instruction executes.
+    if (__builtin_expect(!g_a100_pinned, 0)) {
+        g_a100_pinned = true;
+        FILE* f = fopen("/proc/set_ai_thread", "w");
+        if (f) {
+            fprintf(f, "%ld\n", static_cast<long>(syscall(SYS_gettid)));
+            fclose(f);
+        }
+        cpu_set_t set0;
+        CPU_ZERO(&set0);
+        CPU_SET(8, &set0);
+        sched_setaffinity(0, sizeof(set0), &set0);
+    }
+}
+
 // Fast A100 RVV RMSNorm (single-pass vector sum-of-squares + scale).
 extern "C" void quintrit_k3_rms_norm(
     const float* __restrict__ x,
@@ -539,6 +564,7 @@ extern "C" void quintrit_k3_rms_norm(
     float* __restrict__ out,
     size_t n) {
     if (n == 0) return;
+    quintrit_k3_ensure_a100_pinned();
     float sum_sq = 0.0f;
     size_t rem = n;
     const float* xp = x;
@@ -731,6 +757,7 @@ extern "C" int quintrit_k3_attend_kv_group_f32_hd128(
     float* __restrict__ out_group,
     size_t head_dim) {
     if (head_dim != 128 || gqa_ratio != 4 || seq_len == 0) return 0;
+    quintrit_k3_ensure_a100_pinned();
     constexpr size_t avl32 = 32;
     const float zero = 0.0f;
 
@@ -888,24 +915,6 @@ extern "C" int quintrit_k3_attend_kv_group_f32_hd128(
     return 1;
 }
 
-extern "C" void quintrit_k3_ensure_a100_pinned() {
-    // Register the calling thread TID (not just process PID) with /proc/set_ai_thread and pin
-    // it to CPU 8 (A100, vlenb=128) BEFORE any e32,m1 RVV or IME2 instruction executes.
-    static thread_local bool pinned = false;
-    if (!pinned) {
-        pinned = true;
-        FILE* f = fopen("/proc/set_ai_thread", "w");
-        if (f) {
-            fprintf(f, "%ld\n", static_cast<long>(syscall(SYS_gettid)));
-            fclose(f);
-        }
-        cpu_set_t set0;
-        CPU_ZERO(&set0);
-        CPU_SET(8, &set0);
-        sched_setaffinity(0, sizeof(set0), &set0);
-    }
-}
-
 extern "C" void quintrit_k3_gemv_q2_2bit_group(
     const K3GemvTask* tasks,
     size_t n_tasks,
@@ -914,6 +923,7 @@ extern "C" void quintrit_k3_gemv_q2_2bit_group(
     const float* a_scale,
     size_t num_threads) {
     if (n_tasks == 0) return;
+    quintrit_k3_ensure_a100_pinned();
     if (num_threads <= 1) {
         for (size_t i = 0; i < n_tasks; ++i) {
             if (tasks[i].is_k128) {
@@ -932,6 +942,7 @@ extern "C" void quintrit_k3_pool_for_each(
     K3ForEachFn fn,
     void* ctx,
     size_t num_threads) {
+    quintrit_k3_ensure_a100_pinned();
     if (num_threads <= 1 || count <= 1) {
         for (size_t i = 0; i < count; ++i) fn(i, ctx);
         return;
@@ -941,6 +952,7 @@ extern "C" void quintrit_k3_pool_for_each(
 
 extern "C" uint32_t quintrit_k3_argmax(const float* __restrict__ logits, size_t n) {
     if (n == 0) return 0;
+    quintrit_k3_ensure_a100_pinned();
     float max_val = logits[0];
     size_t i = 0;
     if (n >= 128) {
@@ -979,6 +991,7 @@ extern "C" void quintrit_k3_swiglu_parallel(
     float* __restrict__ out,
     size_t n,
     size_t num_threads) {
+    quintrit_k3_ensure_a100_pinned();
     if (num_threads <= 1 || n < 4096) {
         quintrit_k3_swiglu(gate, up, out, n);
         return;
@@ -1001,6 +1014,7 @@ extern "C" void quintrit_k3_quantize_q8_0_and_neg_sum_parallel(
     float* __restrict__ d,
     size_t n,
     size_t num_threads) {
+    quintrit_k3_ensure_a100_pinned();
     if (num_threads <= 1 || n < 4096) {
         quintrit_k3_quantize_q8_0_and_neg_sum(x, qs, a_sum, d, n);
         return;

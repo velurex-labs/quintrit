@@ -129,7 +129,14 @@ impl QuintritModel {
     /// product), or a hybrid model on a CPU with the batched block-scaled kernel.
     /// `QUINTRIT_CPU_BATCH_PREFILL=0` in the environment turns the batched pass off.
     pub fn batched_prefill_supported(&self) -> bool {
-        if std::env::var("QUINTRIT_CPU_BATCH_PREFILL").is_ok_and(|v| v == "0") {
+        let env_override = std::env::var("QUINTRIT_CPU_BATCH_PREFILL").ok();
+        if env_override.as_deref() == Some("0") {
+            return false;
+        }
+        #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+        if crate::spacemit_k3::enabled() && env_override.as_deref() != Some("1") {
+            // Token-by-token IME2 prefill on the 8 A100 cores is ~15-20x faster than the RVV
+            // batched kernel and avoids spawning Rayon workers that contend with Ime2Pool.
             return false;
         }
         if let Some(hybrid) = &self.hybrid {
