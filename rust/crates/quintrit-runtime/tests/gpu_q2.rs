@@ -348,7 +348,7 @@ fn attention_with_f32_accumulator_matches_the_cpu_including_the_split_kv_axis() 
         let out = g.device.alloc_zeroed::<f32>(q_heads * hd).unwrap();
         let pos_dev = g.device.alloc_zeroed::<i32>(1).unwrap();
         let scale = 1.0 / (hd as f32).sqrt();
-        let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len: cache_len };
+        let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len: cache_len, sliding_window: 0 };
         let ws = AttentionWorkspace::new(&g.device, q_heads, hd).unwrap();
         for &len in contexts.iter().filter(|&&l| l <= fill) {
             pos_dev.copy_from_host(&[(len - 1) as i32]).unwrap();
@@ -1000,4 +1000,198 @@ fn gpu_new_dense_features_match_cpu_bit_for_bit() {
     );
     verify_cpu_vs_gpu(&p3, "Q2_0_Qwen3_TiedF16");
     let _ = std::fs::remove_file(&p3);
+
+    // Case 4: Q2_0 + Gemma3 (embedding sqrt(hidden) scaling, GeGLU, QK-Norm, post_attention_norm, post_ffw_norm,
+    // sliding_window=2, dual RoPE: 10000.0 on SWA layers and rope_theta on layer 5) + tied F16 token_embd.weight
+    let mut g3_tensors = vec![
+        SynTensor { name: "token_embd.weight".into(), shape: vec![hidden as u64, vocab as u64], ty: GGML_TYPE_F16, data: make_f16(vocab * hidden, 0.2) },
+        SynTensor { name: "output_norm.weight".into(), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) },
+    ];
+    for l in 0..6usize {
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_norm.weight"), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.ffn_norm.weight"), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.0) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.post_attention_norm.weight"), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 0.95) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.post_ffw_norm.weight"), shape: vec![hidden as u64], ty: GGML_TYPE_F32, data: make_f32(hidden, 1.05) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_q_norm.weight"), shape: vec![head_dim as u64], ty: GGML_TYPE_F32, data: make_f32(head_dim, 0.9) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_k_norm.weight"), shape: vec![head_dim as u64], ty: GGML_TYPE_F32, data: make_f32(head_dim, 1.1) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_q.weight"), shape: vec![hidden as u64, q_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(q_dim, hidden) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_k.weight"), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(kv_dim, hidden) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_v.weight"), shape: vec![hidden as u64, kv_dim as u64], ty: GGML_TYPE_Q2_0, data: make_q2(kv_dim, hidden) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.attn_output.weight"), shape: vec![q_dim as u64, hidden as u64], ty: GGML_TYPE_Q2_0, data: make_q2(hidden, q_dim) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.ffn_gate.weight"), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_Q2_0, data: make_q2(inter, hidden) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.ffn_up.weight"), shape: vec![hidden as u64, inter as u64], ty: GGML_TYPE_Q2_0, data: make_q2(inter, hidden) });
+        g3_tensors.push(SynTensor { name: format!("blk.{l}.ffn_down.weight"), shape: vec![inter as u64, hidden as u64], ty: GGML_TYPE_Q2_0, data: make_q2(hidden, inter) });
+    }
+    let p4 = write_gguf(
+        "gpu_q2_gemma3_tiedf16",
+        &[
+            ("general.architecture", SynMeta::Str("gemma3")),
+            ("gemma3.vocab_size", SynMeta::U32(vocab as u32)),
+            ("gemma3.embedding_length", SynMeta::U32(hidden as u32)),
+            ("gemma3.feed_forward_length", SynMeta::U32(inter as u32)),
+            ("gemma3.block_count", SynMeta::U32(6)),
+            ("gemma3.attention.head_count", SynMeta::U32(heads as u32)),
+            ("gemma3.attention.head_count_kv", SynMeta::U32(kv_heads as u32)),
+            ("gemma3.attention.sliding_window", SynMeta::U32(2)),
+            ("gemma3.context_length", SynMeta::U32(64)),
+            ("gemma3.rope.freq_base", SynMeta::F32(1000000.0)),
+            ("tokenizer.ggml.model", SynMeta::Str("gpt2")),
+            ("tokenizer.ggml.tokens", SynMeta::StrArr(&toks)),
+        ],
+        &g3_tensors,
+    );
+    verify_cpu_vs_gpu(&p4, "Q2_0_Gemma3_SWA_PostNorm_GeGLU_TiedF16");
+    // Also exercise Gemma3 batched GPU prefill in Fast mode (act_mode = 3 + post norms + SWA + dual RoPE).
+    let mut g3_fast = InferenceEngine::load_from_gguf_on_gpu_with_mode(&p4, 0, Some(64), quintrit_runtime::GpuMode::Fast).unwrap();
+    assert!(g3_fast.batched_prefill(), "Gemma3 Q2 batched GPU prefill should be enabled");
+    let mut got_fast_seq = vec![0.0f32; vocab];
+    for (p, &t) in prompt.iter().enumerate() {
+        if p + 1 == prompt.len() {
+            g3_fast.forward_token(t, p, &mut got_fast_seq).unwrap();
+        } else {
+            g3_fast.prefill_token(t, p).unwrap();
+        }
+    }
+    g3_fast.kv_cache.reset();
+    let mut got_fast_batch = vec![0.0f32; vocab];
+    g3_fast.prefill_tokens(&prompt[..3], 0).unwrap();
+    g3_fast.forward_token(prompt[3], 3, &mut got_fast_batch).unwrap();
+    for (i, (&a, &b)) in got_fast_batch.iter().zip(&got_fast_seq).enumerate() {
+        assert!((a - b).abs() < 1e-2, "Gemma3 Fast batch vs seq mismatch at {i}: {a} vs {b}");
+    }
+    let _ = std::fs::remove_file(&p4);
+}
+
+#[test]
+fn kquant_raw_and_scatter_kept_logits_match_cpu_bit_for_bit() {
+    use quintrit_cuda::{Device, QuantKernels};
+    use quintrit_runtime::ops::f32_to_f16;
+    use quintrit_runtime::quant::{
+        dot_q2_k_blocks_q8_k_scalar, dot_q3_k_blocks_q8_k_scalar, dot_q4_k_q8_k_scalar,
+        quantize_q8_k, Q6KLayer,
+    };
+
+    let Ok(device) = Device::open(0) else {
+        eprintln!("skipping kquant_raw_and_scatter_kept_logits_match_cpu_bit_for_bit: no supported CUDA GPU");
+        return;
+    };
+    let stream = device.create_stream().unwrap();
+    let quant = QuantKernels::new(&device).unwrap();
+
+    let (rows, cols) = (5usize, 512usize);
+    let nb = cols / 256;
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_u8 = || -> u8 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u8
+    };
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.17).sin()) * 1.5).collect();
+    let mut a_qs = vec![0i8; cols];
+    let mut a_bsums = vec![0i16; nb * 16];
+    let mut a_d = vec![0.0f32; nb];
+    quantize_q8_k(&x, &mut a_qs, &mut a_bsums, &mut a_d);
+
+    let dx = device.upload(&x).unwrap();
+    let dqs = device.alloc_zeroed::<i8>(cols).unwrap();
+    let dbs = device.alloc_zeroed::<i16>(nb * 16).unwrap();
+    let dd = device.alloc_zeroed::<f32>(nb).unwrap();
+    let dout = device.alloc_zeroed::<f32>(2).unwrap();
+    quant.q8_k_quant(&stream, &dx, &dqs, &dbs, &dd, cols).unwrap();
+
+    let row_off = 2usize;
+    let sub_rows = 2usize;
+
+    // Q2_K (84 bytes/block)
+    let mut w_q2 = vec![0u8; rows * nb * 84];
+    for b in 0..rows * nb {
+        let blk = &mut w_q2[b * 84..(b + 1) * 84];
+        for v in &mut blk[..80] { *v = next_u8(); }
+        blk[80..82].copy_from_slice(&f32_to_f16(0.05).to_le_bytes());
+        blk[82..84].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+    }
+    let dw = device.upload(&w_q2).unwrap();
+    quant.gemv_q2_k(&stream, &dw, sub_rows, cols, row_off, &dqs, &dbs, &dd, &dout).unwrap();
+    stream.synchronize().unwrap();
+    let got = dout.to_vec().unwrap();
+    for r in 0..sub_rows {
+        let want = dot_q2_k_blocks_q8_k_scalar(&w_q2[(row_off + r) * nb * 84..(row_off + r + 1) * nb * 84], &a_qs, &a_bsums, &a_d);
+        assert_eq!(got[r].to_bits(), want.to_bits(), "Q2_K row {r} mismatch: got {} vs want {want}", got[r]);
+    }
+
+    // Q3_K (110 bytes/block)
+    let mut w_q3 = vec![0u8; rows * nb * 110];
+    for b in 0..rows * nb {
+        let blk = &mut w_q3[b * 110..(b + 1) * 110];
+        for v in &mut blk[..108] { *v = next_u8(); }
+        blk[108..110].copy_from_slice(&f32_to_f16(0.03).to_le_bytes());
+    }
+    let dw = device.upload(&w_q3).unwrap();
+    quant.gemv_q3_k(&stream, &dw, sub_rows, cols, row_off, &dqs, &dd, &dout).unwrap();
+    stream.synchronize().unwrap();
+    let got = dout.to_vec().unwrap();
+    for r in 0..sub_rows {
+        let want = dot_q3_k_blocks_q8_k_scalar(&w_q3[(row_off + r) * nb * 110..(row_off + r + 1) * nb * 110], &a_qs, &a_d);
+        assert_eq!(got[r].to_bits(), want.to_bits(), "Q3_K row {r} mismatch: got {} vs want {want}", got[r]);
+    }
+
+    // Q4_K (144 bytes/block)
+    let mut w_q4 = vec![0u8; rows * nb * 144];
+    for b in 0..rows * nb {
+        let blk = &mut w_q4[b * 144..(b + 1) * 144];
+        blk[0..2].copy_from_slice(&f32_to_f16(0.04).to_le_bytes());
+        blk[2..4].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
+        for v in &mut blk[4..144] { *v = next_u8(); }
+    }
+    let dw = device.upload(&w_q4).unwrap();
+    quant.gemv_q4_k(&stream, &dw, sub_rows, cols, row_off, &dqs, &dbs, &dd, &dout).unwrap();
+    stream.synchronize().unwrap();
+    let got = dout.to_vec().unwrap();
+    for r in 0..sub_rows {
+        let mut qs = Vec::with_capacity(nb * 128);
+        let mut sc = Vec::with_capacity(nb * 12);
+        let mut wd = Vec::with_capacity(nb);
+        let mut wdmin = Vec::with_capacity(nb);
+        for i in 0..nb {
+            let blk = &w_q4[((row_off + r) * nb + i) * 144..((row_off + r) * nb + i + 1) * 144];
+            wd.push(quintrit_runtime::ops::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])));
+            wdmin.push(quintrit_runtime::ops::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])));
+            sc.extend_from_slice(&blk[4..16]);
+            qs.extend_from_slice(&blk[16..144]);
+        }
+        let want = dot_q4_k_q8_k_scalar(&qs, &sc, &wd, &wdmin, &a_qs, &a_bsums, &a_d);
+        assert_eq!(got[r].to_bits(), want.to_bits(), "Q4_K row {r} mismatch: got {} vs want {want}", got[r]);
+    }
+
+    // Q6_K raw (210 bytes/block)
+    let mut w_q6 = vec![0u8; rows * nb * 210];
+    for b in 0..rows * nb {
+        let blk = &mut w_q6[b * 210..(b + 1) * 210];
+        for v in &mut blk[..208] { *v = next_u8(); }
+        blk[208..210].copy_from_slice(&f32_to_f16(0.02).to_le_bytes());
+    }
+    let dw = device.upload(&w_q6).unwrap();
+    quant.gemv_q6_k_raw(&stream, &dw, sub_rows, cols, row_off, &dqs, &dbs, &dd, &dout).unwrap();
+    stream.synchronize().unwrap();
+    let got = dout.to_vec().unwrap();
+    let q6_cpu = Q6KLayer::from_q6_k(&w_q6, rows, cols, 1).unwrap();
+    let mut want_all = vec![0.0f32; rows];
+    q6_cpu.forward_f32(&x, &mut want_all);
+    for r in 0..sub_rows {
+        let want = want_all[row_off + r];
+        assert!((got[r] - want).abs() <= 1e-4 * want.abs().max(1.0), "Q6_K_raw row {r} mismatch: got {} vs want {want}", got[r]);
+    }
+
+    // Vortiax scatter_kept_logits
+    let logits = device.alloc_zeroed::<f32>(10).unwrap();
+    let kept_vals = device.upload(&[1.25f32, -0.5, 3.0]).unwrap();
+    let kept_ids = device.upload(&[1i32, 4, 8]).unwrap();
+    quant.scatter_kept_logits(&stream, &logits, 10, &kept_vals, &kept_ids, 3).unwrap();
+    stream.synchronize().unwrap();
+    let out = logits.to_vec().unwrap();
+    assert_eq!(out[1], 1.25);
+    assert_eq!(out[4], -0.5);
+    assert_eq!(out[8], 3.0);
+    for i in [0, 2, 3, 5, 6, 7, 9] {
+        assert_eq!(out[i], f32::NEG_INFINITY, "pruned index {i} should be -inf");
+    }
 }

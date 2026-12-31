@@ -299,12 +299,15 @@ fn constants_match_the_header() {
                     "F16" => quintrit_format::GGML_TYPE_F16 as i128,
                     "Q4_0" => quintrit_format::GGML_TYPE_Q4_0 as i128,
                     "Q8_0" => quintrit_format::GGML_TYPE_Q8_0 as i128,
+                    "Q4_K" => quintrit_format::GGML_TYPE_Q4_K as i128,
+                    "Q5_K" => quintrit_format::GGML_TYPE_Q5_K as i128,
                     "Q6_K" => quintrit_format::GGML_TYPE_Q6_K as i128,
                     "BF16" => quintrit_format::GGML_TYPE_BF16 as i128,
                     "TQ1_0" => quintrit_format::GGML_TYPE_TQ1_0 as i128,
                     "TQ2_0" => quintrit_format::GGML_TYPE_TQ2_0 as i128,
                     "I2_S" => quintrit_format::GGML_TYPE_I2_S as i128,
                     "Q2_0" => quintrit_format::GGML_TYPE_Q2_0 as i128,
+                    "PTQ1_0" => quintrit_format::GGML_TYPE_PTQ1_0 as i128,
                     other => panic!("unknown GGML constant {other}"),
                 }
             }

@@ -418,12 +418,14 @@ extern "C" __global__ void moe_route_fast(const float* __restrict__ logits, cons
 }
 
 // Block-scaled projection of the selected experts, one grid row per slot: the expert of slot y is chosen[y]; its matrix starts chosen[y] * (rows * row_words) words /
-// chosen[y] * (rows * cols / 64) scales after the start of the stacked experts. The input of slot y starts at qs + y * qs_stride (codes) and ad + y * ad_stride
+// chosen[y] * (rows * cols / scale block size) scales after the start of the stacked experts. The input of slot y starts at qs + y * qs_stride (codes) and ad + y * ad_stride
 // (scales), the output at out + y * out_stride. Otherwise exactly gemv_q2 (q2.cu).
 
-extern "C" __global__ void __launch_bounds__(256) gemv_q2_moe(const uint32_t* __restrict__ w, const __half* __restrict__ wsc, const int8_t* __restrict__ qs,
-                                                              const float* __restrict__ ad, float* __restrict__ out, const int* __restrict__ chosen, int rows,
-                                                              int cols, int qs_stride, int ad_stride, int out_stride) {
+template<int SCALE_SHIFT>
+__device__ __forceinline__ void expert_gemv(
+    const uint32_t* __restrict__ w, const __half* __restrict__ wsc, const int8_t* __restrict__ qs,
+    const float* __restrict__ ad, float* __restrict__ out, const int* __restrict__ chosen,
+    int rows, int cols, int qs_stride, int ad_stride, int out_stride) {
     __shared__ uint32_t tab[256];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) tab[i] = digits_word_q2(i);
     __syncthreads();
@@ -431,7 +433,7 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q2_moe(const uint32_t* __
     const int lane = threadIdx.x & 31, j = lane & 7;
     const int row = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 4 + (lane >> 3);
     const int rc = min(row, rows - 1);
-    const int blocks_per_row = (cols + 159) / 160, nb32 = cols / 32, sb = cols / 64;
+    const int blocks_per_row = (cols + 159) / 160, nb32 = cols / 32, sb = cols >> SCALE_SHIFT;
     const int groups = (blocks_per_row + 3) >> 2, full_groups = blocks_per_row >> 2, tail = blocks_per_row & 3;
     const size_t expert = static_cast<size_t>(chosen[slot]);
     const uint32_t* wr = w + (expert * rows + rc) * blocks_per_row * 8;  // the regrouped layout of q2_words.cuh
@@ -462,7 +464,7 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q2_moe(const uint32_t* __
                     }
                     const int aw = *reinterpret_cast<const int*>(q + s * 32 + 4 * j);
                     const int lane_sum = __dp4a(static_cast<int>(dig), aw, 0);
-                    const float dd = __fmul_rn(__half2float(sc[s >> 1]), d[s]);
+                    const float dd = __fmul_rn(__half2float(sc[s >> (SCALE_SHIFT - 5)]), d[s]);
                     if ((s >> 1) & 1) acc1 = __fmaf_rn(dd, __int2float_rn(lane_sum), acc1);
                     else acc0 = __fmaf_rn(dd, __int2float_rn(lane_sum), acc0);
                 }
@@ -474,6 +476,20 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q2_moe(const uint32_t* __
     const float y = __fadd_rn(r, __shfl_down_sync(0xffffffffu, r, 2, 8));
     const float z = __fadd_rn(y, __shfl_down_sync(0xffffffffu, y, 1, 8));
     if (j == 0 && row < rows) out[(size_t)slot * out_stride + row] = z;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_q2_moe(
+    const uint32_t* __restrict__ w, const __half* __restrict__ wsc, const int8_t* __restrict__ qs,
+    const float* __restrict__ ad, float* __restrict__ out, const int* __restrict__ chosen,
+    int rows, int cols, int qs_stride, int ad_stride, int out_stride) {
+    expert_gemv<6>(w, wsc, qs, ad, out, chosen, rows, cols, qs_stride, ad_stride, out_stride);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_ptq1_0_moe(
+    const uint32_t* __restrict__ w, const __half* __restrict__ wsc, const int8_t* __restrict__ qs,
+    const float* __restrict__ ad, float* __restrict__ out, const int* __restrict__ chosen,
+    int rows, int cols, int qs_stride, int ad_stride, int out_stride) {
+    expert_gemv<7>(w, wsc, qs, ad, out, chosen, rows, cols, qs_stride, ad_stride, out_stride);
 }
 
 // x[i] = max(x[i], 0)^2 for the n values (relu_sqr of hybrid.rs).

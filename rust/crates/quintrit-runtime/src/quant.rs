@@ -1,4 +1,4 @@
-//! Non-ternary quantized projection and embedding layers (`Q8_0`, `Q4_0`, `Q6_K`, `BF16`, `F16`).
+//! Non-ternary quantized projection and embedding layers (`Q8_0`, `Q4_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `BF16`, `F16`).
 //!
 //! These formats are used for token embeddings, `lm_head` projections, and optional mixed-precision
 //! transformer projections. Every dot product and quantization routine reproduces upstream
@@ -1042,6 +1042,1219 @@ impl Q6KLayer {
 }
 
 // ============================================================================
+// Q2_K (256 weights/super-block: scales[16] + qs[64] + f16 d + f16 dmin = 84 bytes)
+// ============================================================================
+
+/// Scalar dot product of one `Q2_K` weight row with a `Q8_K` activation row,
+/// matching `llama.cpp`'s `ggml_vec_dot_q2_K_q8_K_generic`.
+pub fn dot_q2_k_q8_k_scalar(
+    scales: &[u8],
+    qs: &[u8],
+    wd: &[f32],
+    wdmin: &[f32],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    let nb = wd.len();
+    debug_assert_eq!(scales.len(), nb * 16);
+    debug_assert_eq!(qs.len(), nb * 64);
+    debug_assert_eq!(wdmin.len(), nb);
+    debug_assert_eq!(a_qs.len(), nb * QK_K);
+    debug_assert_eq!(a_bsums.len(), nb * 16);
+    debug_assert_eq!(a_d.len(), nb);
+
+    let mut sumf = 0.0f32;
+    for i in 0..nb {
+        let sc = &scales[i * 16..(i + 1) * 16];
+        let mut q2 = &qs[i * 64..(i + 1) * 64];
+        let mut q8 = &a_qs[i * QK_K..(i + 1) * QK_K];
+        let bsums = &a_bsums[i * 16..(i + 1) * 16];
+
+        let mut summs = 0i32;
+        for j in 0..16 {
+            summs += bsums[j] as i32 * (sc[j] >> 4) as i32;
+        }
+
+        let dall = a_d[i] * wd[i];
+        let dmin = a_d[i] * wdmin[i];
+
+        let mut isum = 0i32;
+        let mut is = 0usize;
+        for _k in 0..QK_K / 128 {
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let d0 = (sc[is] & 0x0F) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 0..16 {
+                    isuml += q8[l] as i32 * ((q2[l] >> shift) & 3) as i32;
+                }
+                isum += d0 * isuml;
+
+                let d1 = (sc[is] & 0x0F) as i32;
+                is += 1;
+                isuml = 0;
+                for l in 16..32 {
+                    isuml += q8[l] as i32 * ((q2[l] >> shift) & 3) as i32;
+                }
+                isum += d1 * isuml;
+
+                shift += 2;
+                q8 = &q8[32..];
+            }
+            q2 = &q2[32..];
+        }
+        sumf += dall * (isum as f32) - dmin * (summs as f32);
+    }
+    sumf
+}
+
+/// Backing storage for contiguous GGUF super-blocks: either an owned buffer or a zero-copy mmap slice.
+#[derive(Clone)]
+enum BlockBytes {
+    Owned(Arc<Vec<u8>>),
+    Mapped(quintrit_format::MappedTensor),
+}
+
+impl BlockBytes {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped(m) => m.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// Dispatched dot product of contiguous 84-byte `Q2_K` super-blocks with a `Q8_K` activation row,
+/// bit-identical to [`dot_q2_k_blocks_q8_k_scalar`].
+pub fn dot_q2_k_blocks_q8_k(blocks: &[u8], a_qs: &[i8], a_bsums: &[i16], a_d: &[f32]) -> f32 {
+    let nb = a_d.len();
+    assert!(blocks.len() == nb * 84 && a_qs.len() >= nb * QK_K && a_bsums.len() >= nb * 16);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vnni")
+            && is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the features are available; the lengths are checked above.
+            return unsafe { dot_q2_k_blocks_q8_k_avx512(blocks, a_qs, a_bsums, a_d) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: the dot-product extension is available; the lengths are checked above.
+            return unsafe { dot_q2_k_blocks_q8_k_neon(blocks, a_qs, a_bsums, a_d) };
+        }
+    }
+    dot_q2_k_blocks_q8_k_scalar(blocks, a_qs, a_bsums, a_d)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn dot_q2_k_blocks_q8_k_avx512(blocks: &[u8], a_qs: &[i8], a_bsums: &[i16], a_d: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let m3 = _mm256_set1_epi8(3);
+        let zero = _mm256_setzero_si256();
+        let mut sumf = 0.0f32;
+        for i in 0..a_d.len() {
+            let blk = blocks.as_ptr().add(i * 84);
+            let sc = blk;
+            let mut q2_ptr = blk.add(16);
+            let wd = f16_to_f32(u16::from_le_bytes([*blk.add(80), *blk.add(81)]));
+            let wdmin = f16_to_f32(u16::from_le_bytes([*blk.add(82), *blk.add(83)]));
+            let mut q8_ptr = a_qs.as_ptr().add(i * QK_K);
+            let bs_ptr = a_bsums.as_ptr().add(i * 16);
+
+            let mut summs = 0i32;
+            for j in 0..16 {
+                summs += (*bs_ptr.add(j) as i32) * ((*sc.add(j) >> 4) as i32);
+            }
+
+            let ad = *a_d.get_unchecked(i);
+            let dall = ad * wd;
+            let dmin = ad * wdmin;
+
+            let mut isum_v = zero;
+            let mut is = 0usize;
+            for _k in 0..QK_K / 128 {
+                let q2_v = _mm256_loadu_si256(q2_ptr as *const __m256i);
+                macro_rules! step_shift {
+                    ($sh:expr) => {{
+                        let w = _mm256_and_si256(_mm256_srli_epi16(q2_v, $sh), m3);
+                        let a = _mm256_loadu_si256(q8_ptr as *const __m256i);
+                        let p = _mm256_dpbusd_epi32(zero, w, a);
+                        let d0 = (*sc.add(is) & 0x0F) as i32;
+                        let d1 = (*sc.add(is + 1) & 0x0F) as i32;
+                        is += 2;
+                        let dv = _mm256_set_epi32(d1, d1, d1, d1, d0, d0, d0, d0);
+                        isum_v = _mm256_add_epi32(isum_v, _mm256_mullo_epi32(p, dv));
+                        q8_ptr = q8_ptr.add(32);
+                    }};
+                }
+                step_shift!(0);
+                step_shift!(2);
+                step_shift!(4);
+                step_shift!(6);
+                q2_ptr = q2_ptr.add(32);
+            }
+            let hi = _mm256_extracti128_si256(isum_v, 1);
+            let lo = _mm256_castsi256_si128(isum_v);
+            let s4 = _mm_add_epi32(lo, hi);
+            let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+            let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
+            let isum = _mm_cvtsi128_si32(s1);
+            sumf += dall * (isum as f32) - dmin * (summs as f32);
+        }
+        sumf
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q2_k_blocks_q8_k_neon(blocks: &[u8], a_qs: &[i8], a_bsums: &[i16], a_d: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    unsafe {
+        let m3 = vdupq_n_u8(3);
+        let zero = vdupq_n_s32(0);
+        let mut sumf = 0.0f32;
+        for i in 0..a_d.len() {
+            let blk = blocks.as_ptr().add(i * 84);
+            let sc = blk;
+            let mut q2_ptr = blk.add(16);
+            let wd = f16_to_f32(u16::from_le_bytes([*blk.add(80), *blk.add(81)]));
+            let wdmin = f16_to_f32(u16::from_le_bytes([*blk.add(82), *blk.add(83)]));
+            let mut q8_ptr = a_qs.as_ptr().add(i * QK_K);
+            let bs_ptr = a_bsums.as_ptr().add(i * 16);
+
+            let mut summs = 0i32;
+            for j in 0..16 {
+                summs += (*bs_ptr.add(j) as i32) * ((*sc.add(j) >> 4) as i32);
+            }
+
+            let ad = *a_d.get_unchecked(i);
+            let dall = ad * wd;
+            let dmin = ad * wdmin;
+
+            let mut isum_v = zero;
+            let mut is = 0usize;
+            for _k in 0..QK_K / 128 {
+                let q2_lo = vld1q_u8(q2_ptr);
+                let q2_hi = vld1q_u8(q2_ptr.add(16));
+                macro_rules! step_vec {
+                    ($w_lo:expr, $w_hi:expr) => {{
+                        let p_lo = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8($w_lo, m3)), vld1q_s8(q8_ptr));
+                        let p_hi = vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8($w_hi, m3)), vld1q_s8(q8_ptr.add(16)));
+                        let d0 = (*sc.add(is) & 0x0F) as i32;
+                        let d1 = (*sc.add(is + 1) & 0x0F) as i32;
+                        is += 2;
+                        isum_v = vaddq_s32(isum_v, vaddq_s32(vmulq_n_s32(p_lo, d0), vmulq_n_s32(p_hi, d1)));
+                        q8_ptr = q8_ptr.add(32);
+                    }};
+                }
+                step_vec!(q2_lo, q2_hi);
+                step_vec!(vshrq_n_u8::<2>(q2_lo), vshrq_n_u8::<2>(q2_hi));
+                step_vec!(vshrq_n_u8::<4>(q2_lo), vshrq_n_u8::<4>(q2_hi));
+                step_vec!(vshrq_n_u8::<6>(q2_lo), vshrq_n_u8::<6>(q2_hi));
+                q2_ptr = q2_ptr.add(32);
+            }
+            let isum = vaddvq_s32(isum_v);
+            sumf += dall * (isum as f32) - dmin * (summs as f32);
+        }
+        sumf
+    }
+}
+
+/// Scalar dot product of contiguous 84-byte `Q2_K` super-blocks with a `Q8_K` activation row,
+/// matching `llama.cpp`'s `ggml_vec_dot_q2_K_q8_K_generic`.
+pub fn dot_q2_k_blocks_q8_k_scalar(
+    blocks: &[u8],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    let nb = a_d.len();
+    debug_assert_eq!(blocks.len(), nb * 84);
+    let mut sumf = 0.0f32;
+    for i in 0..nb {
+        let blk = &blocks[i * 84..(i + 1) * 84];
+        let sc = &blk[0..16];
+        let mut q2 = &blk[16..80];
+        let wd = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+        let wdmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+        let mut q8 = &a_qs[i * QK_K..(i + 1) * QK_K];
+        let bsums = &a_bsums[i * 16..(i + 1) * 16];
+
+        let mut summs = 0i32;
+        for j in 0..16 {
+            summs += bsums[j] as i32 * (sc[j] >> 4) as i32;
+        }
+
+        let dall = a_d[i] * wd;
+        let dmin = a_d[i] * wdmin;
+
+        let mut isum = 0i32;
+        let mut is = 0usize;
+        for _k in 0..QK_K / 128 {
+            let mut shift = 0u32;
+            for _j in 0..4 {
+                let d0 = (sc[is] & 0x0F) as i32;
+                is += 1;
+                let mut isuml = 0i32;
+                for l in 0..16 {
+                    isuml += q8[l] as i32 * ((q2[l] >> shift) & 3) as i32;
+                }
+                isum += d0 * isuml;
+
+                let d1 = (sc[is] & 0x0F) as i32;
+                is += 1;
+                isuml = 0;
+                for l in 16..32 {
+                    isuml += q8[l] as i32 * ((q2[l] >> shift) & 3) as i32;
+                }
+                isum += d1 * isuml;
+
+                shift += 2;
+                q8 = &q8[32..];
+            }
+            q2 = &q2[32..];
+        }
+        sumf += dall * (isum as f32) - dmin * (summs as f32);
+    }
+    sumf
+}
+
+/// A `Q2_K` matrix (`rows x cols`), stored as contiguous 84-byte super-blocks (256 weights each).
+#[derive(Clone)]
+pub struct Q2KLayer {
+    blocks: BlockBytes,
+    rows: usize,
+    cols: usize,
+    num_threads: usize,
+}
+
+impl Q2KLayer {
+    /// Parses a raw GGUF `Q2_K` tensor payload of `rows x cols` weights (`cols % 256 == 0`).
+    pub fn from_q2_k(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        let expected_bytes = Self::validate_shape(data.len(), rows, cols)?;
+        debug_assert_eq!(data.len(), expected_bytes);
+        Ok(Self {
+            blocks: BlockBytes::Owned(Arc::new(data.to_vec())),
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+        })
+    }
+
+    /// Creates a zero-copy `Q2_K` layer directly over a memory-mapped tensor slice.
+    pub fn from_q2_k_mapped(
+        mapped: quintrit_format::MappedTensor,
+        rows: usize,
+        cols: usize,
+        num_threads: usize,
+    ) -> Result<Self, String> {
+        Self::validate_shape(mapped.as_ref().len(), rows, cols)?;
+        Ok(Self {
+            blocks: BlockBytes::Mapped(mapped),
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+        })
+    }
+
+    fn validate_shape(len: usize, rows: usize, cols: usize) -> Result<usize, String> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(QK_K) {
+            return Err(format!("Q2_K tensor ({rows} x {cols}) needs non-zero dimensions with cols a multiple of {QK_K}"));
+        }
+        let nb_total = rows.checked_mul(cols / QK_K).ok_or("Q2_K dimensions overflow")?;
+        let expected_bytes = nb_total.checked_mul(84).ok_or("Q2_K size overflows")?;
+        if len != expected_bytes {
+            return Err(format!("Q2_K tensor ({rows} x {cols}) needs {expected_bytes} bytes, got {len}"));
+        }
+        Ok(expected_bytes)
+    }
+
+    pub fn set_num_threads(&mut self, threads: usize) {
+        self.num_threads = threads.max(1);
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Writes the dequantized row `r` into `out` (`cols` values), matching `ggml` `dequantize_row_q2_K`.
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.cols);
+        let nb = self.cols / QK_K;
+        let data = self.blocks.as_slice();
+        let row_bytes = nb * 84;
+        let row_slice = &data[r * row_bytes..(r + 1) * row_bytes];
+        for i in 0..nb {
+            let blk = &row_slice[i * 84..(i + 1) * 84];
+            let sc = &blk[0..16];
+            let mut q = &blk[16..80];
+            let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+            let min = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+            let mut y = &mut out[i * QK_K..(i + 1) * QK_K];
+            let mut is = 0usize;
+            for _n in 0..QK_K / 128 {
+                let mut shift = 0u32;
+                for _j in 0..4 {
+                    let s0 = sc[is];
+                    is += 1;
+                    let dl0 = d * (s0 & 0x0F) as f32;
+                    let ml0 = min * (s0 >> 4) as f32;
+                    for l in 0..16 {
+                        y[l] = dl0 * ((q[l] >> shift) & 3) as f32 - ml0;
+                    }
+                    y = &mut y[16..];
+
+                    let s1 = sc[is];
+                    is += 1;
+                    let dl1 = d * (s1 & 0x0F) as f32;
+                    let ml1 = min * (s1 >> 4) as f32;
+                    for l in 0..16 {
+                        y[l] = dl1 * ((q[l + 16] >> shift) & 3) as f32 - ml1;
+                    }
+                    y = &mut y[16..];
+
+                    shift += 2;
+                }
+                q = &q[32..];
+            }
+        }
+    }
+
+    /// Computes `out = W * x`, quantizing `x` to `Q8_K` on the fly.
+    pub fn forward_f32(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(out.len(), self.rows);
+        let nb = self.cols / QK_K;
+        let row_bytes = nb * 84;
+        let data = self.blocks.as_slice();
+        let mut a_qs = vec![0i8; self.cols];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(x, &mut a_qs, &mut a_bsums, &mut a_d);
+        parallel_rows(self.num_threads, self.rows, out, |r| {
+            let row_slice = &data[r * row_bytes..(r + 1) * row_bytes];
+            dot_q2_k_blocks_q8_k(row_slice, &a_qs, &a_bsums, &a_d)
+        });
+    }
+}
+
+// ============================================================================
+// Q3_K (256 weights/super-block: hmask[32] + qs[64] + scales[12] + f16 d = 110 bytes)
+// ============================================================================
+
+/// Unpacks the 16 6-bit biased scales (`0..63`, bias `-32`) from a `Q3_K` 12-byte scale field,
+/// matching `llama.cpp`.
+#[inline]
+fn unpack_q3_k_scales(raw: &[u8]) -> [i8; 16] {
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0F0F_0F0F;
+    let a0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let a1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let tmp = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let u0 = (a0 & KMASK2) | ((tmp & KMASK1) << 4);
+    let u1 = (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4);
+    let u2 = ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4);
+    let u3 = ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4);
+    let mut out = [0i8; 16];
+    for (k, word) in [u0, u1, u2, u3].into_iter().enumerate() {
+        for (j, b) in word.to_le_bytes().into_iter().enumerate() {
+            out[k * 4 + j] = b as i8;
+        }
+    }
+    out
+}
+
+/// Scalar dot product of one `Q3_K` weight row with a `Q8_K` activation row,
+/// matching `llama.cpp`'s `ggml_vec_dot_q3_K_q8_K_generic`.
+pub fn dot_q3_k_q8_k_scalar(
+    hmask: &[u8],
+    qs: &[u8],
+    scales: &[u8],
+    wd: &[f32],
+    a_qs: &[i8],
+    a_d: &[f32],
+) -> f32 {
+    let nb = wd.len();
+    debug_assert_eq!(hmask.len(), nb * 32);
+    debug_assert_eq!(qs.len(), nb * 64);
+    debug_assert_eq!(scales.len(), nb * 12);
+    debug_assert_eq!(a_qs.len(), nb * QK_K);
+    debug_assert_eq!(a_d.len(), nb);
+
+    let mut sums = [0.0f32; 8];
+    let mut aux8 = [0i8; QK_K];
+    for i in 0..nb {
+        let mut q3 = &qs[i * 64..(i + 1) * 64];
+        let hm = &hmask[i * 32..(i + 1) * 32];
+        let mut q8 = &a_qs[i * QK_K..(i + 1) * QK_K];
+
+        let mut aux32 = [0i32; 8];
+        let mut a_off = 0usize;
+        let mut m = 1u8;
+        for _j in (0..QK_K).step_by(128) {
+            for shift in [0u32, 2, 4, 6] {
+                for l in 0..32 {
+                    let v = ((q3[l] >> shift) & 3) as i8;
+                    aux8[a_off + l] = v - if (hm[l] & m) != 0 { 0 } else { 4 };
+                }
+                a_off += 32;
+                m <<= 1;
+            }
+            q3 = &q3[32..];
+        }
+
+        let sc = unpack_q3_k_scales(&scales[i * 12..(i + 1) * 12]);
+        let mut a = &aux8[..];
+        for &sc_j in &sc {
+            let s = sc_j as i32 - 32;
+            for l in 0..8 {
+                let prod = (q8[l] as i16) * (a[l] as i16);
+                aux32[l] += s * (prod as i32);
+            }
+            q8 = &q8[8..];
+            a = &a[8..];
+            for l in 0..8 {
+                let prod = (q8[l] as i16) * (a[l] as i16);
+                aux32[l] += s * (prod as i32);
+            }
+            q8 = &q8[8..];
+            a = &a[8..];
+        }
+
+        let d = wd[i] * a_d[i];
+        for l in 0..8 {
+            sums[l] += d * (aux32[l] as f32);
+        }
+    }
+    let mut sumf = 0.0f32;
+    for l in 0..8 {
+        sumf += sums[l];
+    }
+    sumf
+}
+
+/// Dispatched dot product of contiguous 110-byte `Q3_K` super-blocks with a `Q8_K` activation row,
+/// bit-identical to [`dot_q3_k_blocks_q8_k_scalar`].
+pub fn dot_q3_k_blocks_q8_k(blocks: &[u8], a_qs: &[i8], a_d: &[f32]) -> f32 {
+    let nb = a_d.len();
+    assert!(blocks.len() == nb * 110 && a_qs.len() >= nb * QK_K);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the features are available; the lengths are checked above.
+            return unsafe { dot_q3_k_blocks_q8_k_avx512(blocks, a_qs, a_d) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: NEON is available; the lengths are checked above.
+            return unsafe { dot_q3_k_blocks_q8_k_neon(blocks, a_qs, a_d) };
+        }
+    }
+    dot_q3_k_blocks_q8_k_scalar(blocks, a_qs, a_d)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512bw")]
+unsafe fn dot_q3_k_blocks_q8_k_avx512(blocks: &[u8], a_qs: &[i8], a_d: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut sums = _mm256_setzero_ps();
+        let mut aux8 = [0i8; QK_K];
+        for i in 0..a_d.len() {
+            let blk = blocks.as_ptr().add(i * 110);
+            let hm = core::slice::from_raw_parts(blk, 32);
+            let mut q3 = core::slice::from_raw_parts(blk.add(32), 64);
+            let sc = unpack_q3_k_scales(core::slice::from_raw_parts(blk.add(96), 12));
+            let wd = f16_to_f32(u16::from_le_bytes([*blk.add(108), *blk.add(109)]));
+
+            let mut a_off = 0usize;
+            let mut m = 1u8;
+            for _j in (0..QK_K).step_by(128) {
+                for shift in [0u32, 2, 4, 6] {
+                    for l in 0..32 {
+                        let v = ((q3[l] >> shift) & 3) as i8;
+                        aux8[a_off + l] = v - if (hm[l] & m) != 0 { 0 } else { 4 };
+                    }
+                    a_off += 32;
+                    m <<= 1;
+                }
+                q3 = &q3[32..];
+            }
+
+            let mut aux32 = _mm256_setzero_si256();
+            let mut q8_ptr = a_qs.as_ptr().add(i * QK_K);
+            let mut a_ptr = aux8.as_ptr();
+            for &sc_j in &sc {
+                let s_v = _mm256_set1_epi32(sc_j as i32 - 32);
+                let q0 = _mm256_cvtepi8_epi16(_mm_loadl_epi64(q8_ptr as *const __m128i));
+                let a0 = _mm256_cvtepi8_epi16(_mm_loadl_epi64(a_ptr as *const __m128i));
+                let p0 = _mm256_cvtepi16_epi32(_mm_mullo_epi16(_mm256_castsi256_si128(q0), _mm256_castsi256_si128(a0)));
+                aux32 = _mm256_add_epi32(aux32, _mm256_mullo_epi32(p0, s_v));
+
+                let q1 = _mm256_cvtepi8_epi16(_mm_loadl_epi64(q8_ptr.add(8) as *const __m128i));
+                let a1 = _mm256_cvtepi8_epi16(_mm_loadl_epi64(a_ptr.add(8) as *const __m128i));
+                let p1 = _mm256_cvtepi16_epi32(_mm_mullo_epi16(_mm256_castsi256_si128(q1), _mm256_castsi256_si128(a1)));
+                aux32 = _mm256_add_epi32(aux32, _mm256_mullo_epi32(p1, s_v));
+
+                q8_ptr = q8_ptr.add(16);
+                a_ptr = a_ptr.add(16);
+            }
+
+            let d_v = _mm256_set1_ps(wd * *a_d.get_unchecked(i));
+            sums = _mm256_add_ps(sums, _mm256_mul_ps(d_v, _mm256_cvtepi32_ps(aux32)));
+        }
+        let mut out = [0.0f32; 8];
+        _mm256_storeu_ps(out.as_mut_ptr(), sums);
+        let mut sumf = 0.0f32;
+        for v in out {
+            sumf += v;
+        }
+        sumf
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_q3_k_blocks_q8_k_neon(blocks: &[u8], a_qs: &[i8], a_d: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    unsafe {
+        let mut sums_lo = vdupq_n_f32(0.0);
+        let mut sums_hi = vdupq_n_f32(0.0);
+        let mut aux8 = [0i8; QK_K];
+        for i in 0..a_d.len() {
+            let blk = blocks.as_ptr().add(i * 110);
+            let hm = core::slice::from_raw_parts(blk, 32);
+            let mut q3 = core::slice::from_raw_parts(blk.add(32), 64);
+            let sc = unpack_q3_k_scales(core::slice::from_raw_parts(blk.add(96), 12));
+            let wd = f16_to_f32(u16::from_le_bytes([*blk.add(108), *blk.add(109)]));
+
+            let mut a_off = 0usize;
+            let mut m = 1u8;
+            for _j in (0..QK_K).step_by(128) {
+                for shift in [0u32, 2, 4, 6] {
+                    for l in 0..32 {
+                        let v = ((q3[l] >> shift) & 3) as i8;
+                        aux8[a_off + l] = v - if (hm[l] & m) != 0 { 0 } else { 4 };
+                    }
+                    a_off += 32;
+                    m <<= 1;
+                }
+                q3 = &q3[32..];
+            }
+
+            let mut aux32_lo = vdupq_n_s32(0);
+            let mut aux32_hi = vdupq_n_s32(0);
+            let mut q8_ptr = a_qs.as_ptr().add(i * QK_K);
+            let mut a_ptr = aux8.as_ptr();
+            for &sc_j in &sc {
+                let s = (sc_j as i32 - 32) as i16;
+                let s_v = vdup_n_s16(s);
+
+                let p0 = vmull_s8(vld1_s8(q8_ptr), vld1_s8(a_ptr));
+                aux32_lo = vmlal_s16(aux32_lo, vget_low_s16(p0), s_v);
+                aux32_hi = vmlal_s16(aux32_hi, vget_high_s16(p0), s_v);
+
+                let p1 = vmull_s8(vld1_s8(q8_ptr.add(8)), vld1_s8(a_ptr.add(8)));
+                aux32_lo = vmlal_s16(aux32_lo, vget_low_s16(p1), s_v);
+                aux32_hi = vmlal_s16(aux32_hi, vget_high_s16(p1), s_v);
+
+                q8_ptr = q8_ptr.add(16);
+                a_ptr = a_ptr.add(16);
+            }
+
+            let d_v = vdupq_n_f32(wd * *a_d.get_unchecked(i));
+            sums_lo = vaddq_f32(sums_lo, vmulq_f32(d_v, vcvtq_f32_s32(aux32_lo)));
+            sums_hi = vaddq_f32(sums_hi, vmulq_f32(d_v, vcvtq_f32_s32(aux32_hi)));
+        }
+        let mut out = [0.0f32; 8];
+        vst1q_f32(out.as_mut_ptr(), sums_lo);
+        vst1q_f32(out.as_mut_ptr().add(4), sums_hi);
+        let mut sumf = 0.0f32;
+        for v in out {
+            sumf += v;
+        }
+        sumf
+    }
+}
+
+/// Scalar dot product of contiguous 110-byte `Q3_K` super-blocks with a `Q8_K` activation row,
+/// matching `llama.cpp`'s `ggml_vec_dot_q3_K_q8_K_generic`.
+pub fn dot_q3_k_blocks_q8_k_scalar(blocks: &[u8], a_qs: &[i8], a_d: &[f32]) -> f32 {
+    let nb = a_d.len();
+    debug_assert_eq!(blocks.len(), nb * 110);
+    let mut sums = [0.0f32; 8];
+    let mut aux8 = [0i8; QK_K];
+    for i in 0..nb {
+        let blk = &blocks[i * 110..(i + 1) * 110];
+        let hm = &blk[0..32];
+        let mut q3 = &blk[32..96];
+        let sc = unpack_q3_k_scales(&blk[96..108]);
+        let wd = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut q8 = &a_qs[i * QK_K..(i + 1) * QK_K];
+
+        let mut aux32 = [0i32; 8];
+        let mut a_off = 0usize;
+        let mut m = 1u8;
+        for _j in (0..QK_K).step_by(128) {
+            for shift in [0u32, 2, 4, 6] {
+                for l in 0..32 {
+                    let v = ((q3[l] >> shift) & 3) as i8;
+                    aux8[a_off + l] = v - if (hm[l] & m) != 0 { 0 } else { 4 };
+                }
+                a_off += 32;
+                m <<= 1;
+            }
+            q3 = &q3[32..];
+        }
+
+        let mut a = &aux8[..];
+        for &sc_j in &sc {
+            let s = sc_j as i32 - 32;
+            for l in 0..8 {
+                let prod = (q8[l] as i16) * (a[l] as i16);
+                aux32[l] += s * (prod as i32);
+            }
+            q8 = &q8[8..];
+            a = &a[8..];
+            for l in 0..8 {
+                let prod = (q8[l] as i16) * (a[l] as i16);
+                aux32[l] += s * (prod as i32);
+            }
+            q8 = &q8[8..];
+            a = &a[8..];
+        }
+
+        let d = wd * a_d[i];
+        for l in 0..8 {
+            sums[l] += d * (aux32[l] as f32);
+        }
+    }
+    let mut sumf = 0.0f32;
+    for l in 0..8 {
+        sumf += sums[l];
+    }
+    sumf
+}
+
+/// A `Q3_K` matrix (`rows x cols`), stored as contiguous 110-byte super-blocks (256 weights each).
+#[derive(Clone)]
+pub struct Q3KLayer {
+    blocks: BlockBytes,
+    rows: usize,
+    cols: usize,
+    num_threads: usize,
+}
+
+impl Q3KLayer {
+    /// Parses a raw GGUF `Q3_K` tensor payload of `rows x cols` weights (`cols % 256 == 0`).
+    pub fn from_q3_k(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        Self::validate_shape(data.len(), rows, cols)?;
+        Ok(Self {
+            blocks: BlockBytes::Owned(Arc::new(data.to_vec())),
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+        })
+    }
+
+    /// Creates a zero-copy `Q3_K` layer directly over a memory-mapped tensor slice.
+    pub fn from_q3_k_mapped(
+        mapped: quintrit_format::MappedTensor,
+        rows: usize,
+        cols: usize,
+        num_threads: usize,
+    ) -> Result<Self, String> {
+        Self::validate_shape(mapped.as_ref().len(), rows, cols)?;
+        Ok(Self {
+            blocks: BlockBytes::Mapped(mapped),
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+        })
+    }
+
+    fn validate_shape(len: usize, rows: usize, cols: usize) -> Result<usize, String> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(QK_K) {
+            return Err(format!("Q3_K tensor ({rows} x {cols}) needs non-zero dimensions with cols a multiple of {QK_K}"));
+        }
+        let nb_total = rows.checked_mul(cols / QK_K).ok_or("Q3_K dimensions overflow")?;
+        let expected_bytes = nb_total.checked_mul(110).ok_or("Q3_K size overflows")?;
+        if len != expected_bytes {
+            return Err(format!("Q3_K tensor ({rows} x {cols}) needs {expected_bytes} bytes, got {len}"));
+        }
+        Ok(expected_bytes)
+    }
+
+    pub fn set_num_threads(&mut self, threads: usize) {
+        self.num_threads = threads.max(1);
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Writes the dequantized row `r` into `out` (`cols` values), matching `ggml` `dequantize_row_q3_K`.
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.cols);
+        let nb = self.cols / QK_K;
+        let data = self.blocks.as_slice();
+        let row_bytes = nb * 110;
+        let row_slice = &data[r * row_bytes..(r + 1) * row_bytes];
+        for i in 0..nb {
+            let blk = &row_slice[i * 110..(i + 1) * 110];
+            let hm = &blk[0..32];
+            let mut q = &blk[32..96];
+            let sc = unpack_q3_k_scales(&blk[96..108]);
+            let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+            let mut y = &mut out[i * QK_K..(i + 1) * QK_K];
+            let mut is = 0usize;
+            let mut m = 1u8;
+            for _n in 0..QK_K / 128 {
+                let mut shift = 0u32;
+                for _j in 0..4 {
+                    let dl0 = d_all * (sc[is] as f32 - 32.0);
+                    is += 1;
+                    for l in 0..16 {
+                        let v = ((q[l] >> shift) & 3) as i8 - if (hm[l] & m) != 0 { 0 } else { 4 };
+                        y[l] = dl0 * (v as f32);
+                    }
+                    y = &mut y[16..];
+
+                    let dl1 = d_all * (sc[is] as f32 - 32.0);
+                    is += 1;
+                    for l in 0..16 {
+                        let v = ((q[l + 16] >> shift) & 3) as i8 - if (hm[l + 16] & m) != 0 { 0 } else { 4 };
+                        y[l] = dl1 * (v as f32);
+                    }
+                    y = &mut y[16..];
+
+                    shift += 2;
+                    m <<= 1;
+                }
+                q = &q[32..];
+            }
+        }
+    }
+
+    /// Computes `out = W * x`, quantizing `x` to `Q8_K` on the fly.
+    pub fn forward_f32(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(out.len(), self.rows);
+        let nb = self.cols / QK_K;
+        let row_bytes = nb * 110;
+        let data = self.blocks.as_slice();
+        let mut a_qs = vec![0i8; self.cols];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(x, &mut a_qs, &mut a_bsums, &mut a_d);
+        parallel_rows(self.num_threads, self.rows, out, |r| {
+            let row_slice = &data[r * row_bytes..(r + 1) * row_bytes];
+            dot_q3_k_blocks_q8_k(row_slice, &a_qs, &a_d)
+        });
+    }
+}
+
+// ============================================================================
+// Q4_K (256 weights/super-block: f16 d + f16 dmin + scales[12] + qs[128] = 144 bytes)
+// ============================================================================
+
+/// Extracts the 6-bit scale and 6-bit min for sub-block `j` (`0..8`) of a `Q4_K` super-block,
+/// matching `llama.cpp`'s `get_scale_min_k4`.
+#[inline]
+fn get_scale_min_k4(j: usize, scales: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        (
+            (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
+            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+        )
+    }
+}
+
+/// Dispatched dot product of one `Q4_K` weight row with a `Q8_K` activation row,
+/// bit-identical to [`dot_q4_k_q8_k_scalar`].
+pub fn dot_q4_k_q8_k(
+    qs: &[u8],
+    scales: &[u8],
+    wd: &[f32],
+    wdmin: &[f32],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    let nb = wd.len();
+    assert!(
+        qs.len() == nb * 128
+            && scales.len() == nb * 12
+            && wdmin.len() == nb
+            && a_qs.len() >= nb * QK_K
+            && a_bsums.len() >= nb * 16
+            && a_d.len() >= nb
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512vnni")
+            && is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the features are available; the lengths are checked above.
+            return unsafe { dot_q4_k_q8_k_avx512(qs, scales, wd, wdmin, a_qs, a_bsums, a_d) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: the dot-product extension is available; the lengths are checked above.
+            return unsafe { dot_q4_k_q8_k_neon(qs, scales, wd, wdmin, a_qs, a_bsums, a_d) };
+        }
+    }
+    dot_q4_k_q8_k_scalar(qs, scales, wd, wdmin, a_qs, a_bsums, a_d)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn dot_q4_k_q8_k_avx512(
+    qs: &[u8],
+    scales: &[u8],
+    wd: &[f32],
+    wdmin: &[f32],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let m15 = _mm256_set1_epi8(0x0F);
+        let zero = _mm256_setzero_si256();
+        let mut sumf = 0.0f32;
+        for i in 0..wd.len() {
+            let ad = *a_d.get_unchecked(i);
+            let d = ad * *wd.get_unchecked(i);
+            let dmin = ad * *wdmin.get_unchecked(i);
+            let sc_bytes = &scales[i * 12..(i + 1) * 12];
+            let mut sc = [0u8; 8];
+            let mut mins = [0u8; 8];
+            for j in 0..8 {
+                let (s, m) = get_scale_min_k4(j, sc_bytes);
+                sc[j] = s;
+                mins[j] = m;
+            }
+            let mut sum_m = 0i32;
+            for j in 0..8 {
+                let bsum32 = a_bsums[i * 16 + 2 * j] as i32 + a_bsums[i * 16 + 2 * j + 1] as i32;
+                sum_m += mins[j] as i32 * bsum32;
+            }
+            let mut sum_q_v = zero;
+            for g in 0..4 {
+                let q4_v = _mm256_loadu_si256(qs.as_ptr().add(i * 128 + g * 32) as *const __m256i);
+                let lo = _mm256_and_si256(q4_v, m15);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(q4_v, 4), m15);
+                let a0 = _mm256_loadu_si256(a_qs.as_ptr().add(i * QK_K + g * 64) as *const __m256i);
+                let a1 = _mm256_loadu_si256(a_qs.as_ptr().add(i * QK_K + g * 64 + 32) as *const __m256i);
+                let p0 = _mm256_dpbusd_epi32(zero, lo, a0);
+                let p1 = _mm256_dpbusd_epi32(zero, hi, a1);
+                sum_q_v = _mm256_add_epi32(sum_q_v, _mm256_mullo_epi32(p0, _mm256_set1_epi32(sc[2 * g] as i32)));
+                sum_q_v = _mm256_add_epi32(sum_q_v, _mm256_mullo_epi32(p1, _mm256_set1_epi32(sc[2 * g + 1] as i32)));
+            }
+            let hi = _mm256_extracti128_si256(sum_q_v, 1);
+            let lo = _mm256_castsi256_si128(sum_q_v);
+            let s4 = _mm_add_epi32(lo, hi);
+            let s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+            let s1 = _mm_add_epi32(s2, _mm_srli_si128(s2, 4));
+            let sum_q = _mm_cvtsi128_si32(s1);
+            sumf += d * (sum_q as f32) - dmin * (sum_m as f32);
+        }
+        sumf
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_q4_k_q8_k_neon(
+    qs: &[u8],
+    scales: &[u8],
+    wd: &[f32],
+    wdmin: &[f32],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    use core::arch::aarch64::*;
+    unsafe {
+        let m15 = vdupq_n_u8(0x0F);
+        let zero = vdupq_n_s32(0);
+        let mut sumf = 0.0f32;
+        for i in 0..wd.len() {
+            let ad = *a_d.get_unchecked(i);
+            let d = ad * *wd.get_unchecked(i);
+            let dmin = ad * *wdmin.get_unchecked(i);
+            let sc_bytes = &scales[i * 12..(i + 1) * 12];
+            let mut sc = [0u8; 8];
+            let mut mins = [0u8; 8];
+            for j in 0..8 {
+                let (s, m) = get_scale_min_k4(j, sc_bytes);
+                sc[j] = s;
+                mins[j] = m;
+            }
+            let mut sum_m = 0i32;
+            for j in 0..8 {
+                let bsum32 = a_bsums[i * 16 + 2 * j] as i32 + a_bsums[i * 16 + 2 * j + 1] as i32;
+                sum_m += mins[j] as i32 * bsum32;
+            }
+            let mut sum_q_v = zero;
+            for g in 0..4 {
+                let q4_ptr = qs.as_ptr().add(i * 128 + g * 32);
+                let q8_ptr = a_qs.as_ptr().add(i * QK_K + g * 64);
+                let q0 = vld1q_u8(q4_ptr);
+                let q1 = vld1q_u8(q4_ptr.add(16));
+                let p_lo = vaddq_s32(
+                    vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q0, m15)), vld1q_s8(q8_ptr)),
+                    vdotq_s32(zero, vreinterpretq_s8_u8(vandq_u8(q1, m15)), vld1q_s8(q8_ptr.add(16))),
+                );
+                let p_hi = vaddq_s32(
+                    vdotq_s32(zero, vreinterpretq_s8_u8(vshrq_n_u8::<4>(q0)), vld1q_s8(q8_ptr.add(32))),
+                    vdotq_s32(zero, vreinterpretq_s8_u8(vshrq_n_u8::<4>(q1)), vld1q_s8(q8_ptr.add(48))),
+                );
+                sum_q_v = vaddq_s32(sum_q_v, vmulq_n_s32(p_lo, sc[2 * g] as i32));
+                sum_q_v = vaddq_s32(sum_q_v, vmulq_n_s32(p_hi, sc[2 * g + 1] as i32));
+            }
+            let sum_q = vaddvq_s32(sum_q_v);
+            sumf += d * (sum_q as f32) - dmin * (sum_m as f32);
+        }
+        sumf
+    }
+}
+
+/// Scalar dot product of one `Q4_K` weight row with a `Q8_K` activation row.
+pub fn dot_q4_k_q8_k_scalar(
+    qs: &[u8],
+    scales: &[u8],
+    wd: &[f32],
+    wdmin: &[f32],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    dot_qk_q8_k_scalar::<false>(qs, &[], scales, wd, wdmin, a_qs, a_bsums, a_d)
+}
+
+fn dot_qk_q8_k_scalar<const Q5: bool>(
+    qs: &[u8],
+    high_bits: &[u8],
+    scales: &[u8],
+    wd: &[f32],
+    wdmin: &[f32],
+    a_qs: &[i8],
+    a_bsums: &[i16],
+    a_d: &[f32],
+) -> f32 {
+    let nb = wd.len();
+    let mut sumf = 0.0f32;
+    for i in 0..nb {
+        let d = a_d[i] * wd[i];
+        let dmin = a_d[i] * wdmin[i];
+        let sc_bytes = &scales[i * 12..(i + 1) * 12];
+        let mut sc = [0u8; 8];
+        let mut mins = [0u8; 8];
+        for j in 0..8 {
+            let (s, m) = get_scale_min_k4(j, sc_bytes);
+            sc[j] = s;
+            mins[j] = m;
+        }
+        let mut sum_m = 0i32;
+        for j in 0..8 {
+            let bsum32 = a_bsums[i * 16 + 2 * j] as i32 + a_bsums[i * 16 + 2 * j + 1] as i32;
+            sum_m += mins[j] as i32 * bsum32;
+        }
+        let mut sum_q = 0i32;
+        for g in 0..4 {
+            let q4 = &qs[i * 128 + g * 32..i * 128 + (g + 1) * 32];
+            let q8 = &a_qs[i * QK_K + g * 64..i * QK_K + (g + 1) * 64];
+            let mut s1 = 0i32;
+            let mut s2 = 0i32;
+            for l in 0..32 {
+                let high = if Q5 { high_bits[i * 32 + l] >> (2 * g) } else { 0 };
+                s1 += ((q4[l] & 0x0F) | ((high & 1) << 4)) as i32 * q8[l] as i32;
+                s2 += ((q4[l] >> 4) | ((high & 2) << 3)) as i32 * q8[32 + l] as i32;
+            }
+            sum_q += sc[2 * g] as i32 * s1 + sc[2 * g + 1] as i32 * s2;
+        }
+        sumf += d * (sum_q as f32) - dmin * (sum_m as f32);
+    }
+    sumf
+}
+
+/// A `Q4_K` or `Q5_K` matrix stored as 256-weight super-blocks.
+#[derive(Clone)]
+pub struct K45Layer {
+    qs: Arc<Vec<u8>>,
+    high_bits: Arc<Vec<u8>>,
+    scales: Arc<Vec<u8>>,
+    d: Arc<Vec<f32>>,
+    dmin: Arc<Vec<f32>>,
+    rows: usize,
+    cols: usize,
+    num_threads: usize,
+}
+
+/// Compatibility name for the existing Q4_K matrix API.
+pub type Q4KLayer = K45Layer;
+
+impl K45Layer {
+    /// Parses a raw GGUF `Q4_K` tensor payload of `rows x cols` weights (`cols % 256 == 0`).
+    pub fn from_q4_k(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        Self::from_bytes(data, rows, cols, num_threads, 0)
+    }
+
+    /// Parses GGUF `Q5_K` blocks with a 32-byte fifth-bit plane.
+    pub fn from_q5_k(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        Self::from_bytes(data, rows, cols, num_threads, 32)
+    }
+
+    fn from_bytes(data: &[u8], rows: usize, cols: usize, num_threads: usize, high_bytes: usize) -> Result<Self, String> {
+        let kind = if high_bytes == 0 { "Q4_K" } else { "Q5_K" };
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(QK_K) {
+            return Err(format!("{kind} tensor ({rows} x {cols}) needs non-zero dimensions with cols a multiple of {QK_K}"));
+        }
+        let block_bytes = 144 + high_bytes;
+        let nb_total = rows.checked_mul(cols / QK_K).ok_or("K-quant dimensions overflow")?;
+        let expected_bytes = nb_total.checked_mul(block_bytes).ok_or("K-quant size overflows")?;
+        if data.len() != expected_bytes {
+            return Err(format!("{kind} tensor ({rows} x {cols}) needs {expected_bytes} bytes, got {}", data.len()));
+        }
+        let mut d = Vec::with_capacity(nb_total);
+        let mut dmin = Vec::with_capacity(nb_total);
+        let mut scales = Vec::with_capacity(nb_total * 12);
+        let mut qs = Vec::with_capacity(nb_total * 128);
+        let mut high_bits = Vec::with_capacity(nb_total * high_bytes);
+        for b in data.chunks_exact(block_bytes) {
+            d.push(f16_to_f32(u16::from_le_bytes([b[0], b[1]])));
+            dmin.push(f16_to_f32(u16::from_le_bytes([b[2], b[3]])));
+            scales.extend_from_slice(&b[4..16]);
+            high_bits.extend_from_slice(&b[16..16 + high_bytes]);
+            qs.extend_from_slice(&b[16 + high_bytes..]);
+        }
+        Ok(Self {
+            qs: Arc::new(qs),
+            high_bits: Arc::new(high_bits),
+            scales: Arc::new(scales),
+            d: Arc::new(d),
+            dmin: Arc::new(dmin),
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+        })
+    }
+
+    pub fn set_num_threads(&mut self, threads: usize) {
+        self.num_threads = threads.max(1);
+    }
+
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.qs.len() + self.high_bits.len() + self.scales.len() + (self.d.len() + self.dmin.len()) * std::mem::size_of::<f32>()
+    }
+
+    pub fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Writes the dequantized row `r` into `out` (`cols` values).
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) {
+        assert_eq!(out.len(), self.cols);
+        let nb = self.cols / QK_K;
+        let row_b = r * nb;
+        for i in 0..nb {
+            let d = self.d[row_b + i];
+            let min = self.dmin[row_b + i];
+            let sc_bytes = &self.scales[(row_b + i) * 12..(row_b + i + 1) * 12];
+            let qs = &self.qs[(row_b + i) * 128..(row_b + i + 1) * 128];
+            let y = &mut out[i * QK_K..(i + 1) * QK_K];
+            for g in 0..4 {
+                let (sc1, m1) = get_scale_min_k4(2 * g, sc_bytes);
+                let (sc2, m2) = get_scale_min_k4(2 * g + 1, sc_bytes);
+                let d1 = d * (sc1 as f32);
+                let min1 = min * (m1 as f32);
+                let d2 = d * (sc2 as f32);
+                let min2 = min * (m2 as f32);
+                let q = &qs[g * 32..(g + 1) * 32];
+                let dst = &mut y[g * 64..(g + 1) * 64];
+                for l in 0..32 {
+                    let high = if self.high_bits.is_empty() { 0 } else { self.high_bits[(row_b + i) * 32 + l] >> (2 * g) };
+                    dst[l] = d1 * (((q[l] & 0x0F) | ((high & 1) << 4)) as f32) - min1;
+                    dst[32 + l] = d2 * (((q[l] >> 4) | ((high & 2) << 3)) as f32) - min2;
+                }
+            }
+        }
+    }
+
+    /// Computes `out = W * x`, quantizing `x` to `Q8_K` on the fly.
+    pub fn forward_f32(&self, x: &[f32], out: &mut [f32]) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(out.len(), self.rows);
+        let nb = self.cols / QK_K;
+        let mut a_qs = vec![0i8; self.cols];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(x, &mut a_qs, &mut a_bsums, &mut a_d);
+        parallel_rows(self.num_threads, self.rows, out, |r| {
+            let b0 = r * nb;
+            let qs = &self.qs[b0 * 128..(b0 + nb) * 128];
+            let sc = &self.scales[b0 * 12..(b0 + nb) * 12];
+            let d = &self.d[b0..b0 + nb];
+            let dmin = &self.dmin[b0..b0 + nb];
+            if self.high_bits.is_empty() {
+                dot_q4_k_q8_k(qs, sc, d, dmin, &a_qs, &a_bsums, &a_d)
+            } else {
+                let high = &self.high_bits[b0 * 32..(b0 + nb) * 32];
+                dot_qk_q8_k_scalar::<true>(qs, high, sc, d, dmin, &a_qs, &a_bsums, &a_d)
+            }
+        });
+    }
+}
+
+// ============================================================================
 // BF16 / F16 dense matrices
 // ============================================================================
 
@@ -1260,6 +2473,209 @@ mod tests {
             let oracle: f64 = w_row.iter().zip(deq_x.iter()).map(|(&w, &a)| (w as f64) * (a as f64)).sum();
             let err = (out[r] as f64 - oracle).abs();
             assert!(err < 1e-4, "row {r}: got {}, oracle {oracle}, err {err}", out[r]);
+        }
+    }
+
+    #[test]
+    fn q5_k_uses_all_fifth_bit_planes() {
+        let mut block = [0u8; 176];
+        block[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
+        block[2..4].copy_from_slice(&crate::ops::f32_to_f16(0.5).to_le_bytes());
+        block[4..8].fill(1);
+        block[8..12].fill(2);
+        block[12..16].fill(0x21);
+        for (i, high) in block[16..48].iter_mut().enumerate() {
+            *high = 1 << (i % 8);
+        }
+        block[48..].fill(0x73);
+        let layer = K45Layer::from_q5_k(&block, 1, 256, 1).unwrap();
+        let mut row = [0.0; 256];
+        layer.dequantize_row(0, &mut row);
+        for group in 0..8 {
+            for i in 0..32 {
+                let low = if group % 2 == 0 { 3.0 } else { 7.0 };
+                let high = if group == i % 8 { 16.0 } else { 0.0 };
+                assert_eq!(row[group * 32 + i], low + high - 1.0);
+            }
+        }
+        let mut out = [0.0];
+        layer.forward_f32(&[1.0; 256], &mut out);
+        assert!((out[0] - row.iter().sum::<f32>()).abs() < 0.0002);
+        assert!(K45Layer::from_q5_k(&block[..175], 1, 256, 1).is_err());
+    }
+
+    #[test]
+    fn q4_k_matches_dequantized_oracle() {
+        let rows = 3usize;
+        let cols = 512usize;
+        let nb = cols / QK_K;
+        let mut raw = Vec::with_capacity(rows * nb * 144);
+        for r in 0..rows {
+            for b in 0..nb {
+                let d_bits = crate::ops::f32_to_f16(0.015 * ((r * nb + b + 1) as f32));
+                let dmin_bits = crate::ops::f32_to_f16(0.01 * ((r + b + 1) as f32));
+                raw.extend_from_slice(&d_bits.to_le_bytes());
+                raw.extend_from_slice(&dmin_bits.to_le_bytes());
+                for j in 0..12 {
+                    raw.push(((r * 37 + b * 19 + j * 13 + 7) & 0xFF) as u8);
+                }
+                for j in 0..128 {
+                    let lo = ((r * 7 + b * 3 + j) & 0x0F) as u8;
+                    let hi = ((r * 5 + b * 11 + j * 3) & 0x0F) as u8;
+                    raw.push(lo | (hi << 4));
+                }
+            }
+        }
+        let layer = Q4KLayer::from_q4_k(&raw, rows, cols, 1).unwrap();
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.13).sin() * 2.5).collect();
+        let mut out = vec![0.0f32; rows];
+        layer.forward_f32(&x, &mut out);
+
+        let mut a_qs = vec![0i8; cols];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(&x, &mut a_qs, &mut a_bsums, &mut a_d);
+        let mut deq_x = vec![0.0f32; cols];
+        for b in 0..nb {
+            for k in 0..QK_K {
+                deq_x[b * QK_K + k] = (a_qs[b * QK_K + k] as f32) * a_d[b];
+            }
+        }
+
+        for r in 0..rows {
+            let mut w_row = vec![0.0f32; cols];
+            layer.dequantize_row(r, &mut w_row);
+            let oracle: f64 = w_row.iter().zip(deq_x.iter()).map(|(&w, &a)| (w as f64) * (a as f64)).sum();
+            let err = (out[r] as f64 - oracle).abs();
+            assert!(err < 1e-3, "row {r}: got {}, oracle {oracle}, err {err}", out[r]);
+
+            let b0 = r * nb;
+            let got = dot_q4_k_q8_k(
+                &layer.qs[b0 * 128..(b0 + nb) * 128],
+                &layer.scales[b0 * 12..(b0 + nb) * 12],
+                &layer.d[b0..b0 + nb],
+                &layer.dmin[b0..b0 + nb],
+                &a_qs,
+                &a_bsums,
+                &a_d,
+            );
+            let expected = dot_q4_k_q8_k_scalar(
+                &layer.qs[b0 * 128..(b0 + nb) * 128],
+                &layer.scales[b0 * 12..(b0 + nb) * 12],
+                &layer.d[b0..b0 + nb],
+                &layer.dmin[b0..b0 + nb],
+                &a_qs,
+                &a_bsums,
+                &a_d,
+            );
+            assert_eq!(got.to_bits(), expected.to_bits(), "Q4_K row {r} SIMD vs scalar mismatch");
+        }
+    }
+
+    #[test]
+    fn q2_k_matches_dequantized_oracle() {
+        let rows = 3usize;
+        let cols = 512usize;
+        let nb = cols / QK_K;
+        let mut raw = Vec::with_capacity(rows * nb * 84);
+        for r in 0..rows {
+            for b in 0..nb {
+                for j in 0..16 {
+                    raw.push(((r * 29 + b * 17 + j * 13 + 5) & 0xFF) as u8);
+                }
+                for j in 0..64 {
+                    raw.push(((r * 7 + b * 11 + j * 37 + 3) & 0xFF) as u8);
+                }
+                let d_bits = crate::ops::f32_to_f16(0.012 * ((r * nb + b + 1) as f32));
+                let dmin_bits = crate::ops::f32_to_f16(0.008 * ((r + b + 1) as f32));
+                raw.extend_from_slice(&d_bits.to_le_bytes());
+                raw.extend_from_slice(&dmin_bits.to_le_bytes());
+            }
+        }
+        let layer = Q2KLayer::from_q2_k(&raw, rows, cols, 1).unwrap();
+        assert_eq!(layer.shape(), (rows, cols));
+        assert!(Q2KLayer::from_q2_k(&raw[..raw.len() - 1], rows, cols, 1).is_err());
+
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.17).sin() * 2.5).collect();
+        let mut out = vec![0.0f32; rows];
+        layer.forward_f32(&x, &mut out);
+
+        let mut a_qs = vec![0i8; cols];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(&x, &mut a_qs, &mut a_bsums, &mut a_d);
+        let mut deq_x = vec![0.0f32; cols];
+        for b in 0..nb {
+            for k in 0..QK_K {
+                deq_x[b * QK_K + k] = (a_qs[b * QK_K + k] as f32) * a_d[b];
+            }
+        }
+
+        for r in 0..rows {
+            let mut w_row = vec![0.0f32; cols];
+            layer.dequantize_row(r, &mut w_row);
+            let oracle: f64 = w_row.iter().zip(deq_x.iter()).map(|(&w, &a)| (w as f64) * (a as f64)).sum();
+            let err = (out[r] as f64 - oracle).abs();
+            assert!(err < 1e-3, "row {r}: got {}, oracle {oracle}, err {err}", out[r]);
+
+            let row_slice = &raw[r * nb * 84..(r + 1) * nb * 84];
+            let got = dot_q2_k_blocks_q8_k(row_slice, &a_qs, &a_bsums, &a_d);
+            let expected = dot_q2_k_blocks_q8_k_scalar(row_slice, &a_qs, &a_bsums, &a_d);
+            assert_eq!(got.to_bits(), expected.to_bits(), "Q2_K row {r} SIMD vs scalar mismatch");
+        }
+    }
+
+    #[test]
+    fn q3_k_matches_dequantized_oracle() {
+        let rows = 3usize;
+        let cols = 512usize;
+        let nb = cols / QK_K;
+        let mut raw = Vec::with_capacity(rows * nb * 110);
+        for r in 0..rows {
+            for b in 0..nb {
+                for j in 0..32 {
+                    raw.push(((r * 41 + b * 23 + j * 19 + 11) & 0xFF) as u8);
+                }
+                for j in 0..64 {
+                    raw.push(((r * 13 + b * 7 + j * 31 + 3) & 0xFF) as u8);
+                }
+                for j in 0..12 {
+                    raw.push(((r * 53 + b * 29 + j * 17 + 9) & 0xFF) as u8);
+                }
+                let d_bits = crate::ops::f32_to_f16(0.004 * ((r * nb + b + 1) as f32));
+                raw.extend_from_slice(&d_bits.to_le_bytes());
+            }
+        }
+        let layer = Q3KLayer::from_q3_k(&raw, rows, cols, 1).unwrap();
+        assert_eq!(layer.shape(), (rows, cols));
+        assert!(Q3KLayer::from_q3_k(&raw[..raw.len() - 1], rows, cols, 1).is_err());
+
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32) * 0.11).cos() * 2.5).collect();
+        let mut out = vec![0.0f32; rows];
+        layer.forward_f32(&x, &mut out);
+
+        let mut a_qs = vec![0i8; cols];
+        let mut a_bsums = vec![0i16; nb * 16];
+        let mut a_d = vec![0.0f32; nb];
+        quantize_q8_k(&x, &mut a_qs, &mut a_bsums, &mut a_d);
+        let mut deq_x = vec![0.0f32; cols];
+        for b in 0..nb {
+            for k in 0..QK_K {
+                deq_x[b * QK_K + k] = (a_qs[b * QK_K + k] as f32) * a_d[b];
+            }
+        }
+
+        for r in 0..rows {
+            let mut w_row = vec![0.0f32; cols];
+            layer.dequantize_row(r, &mut w_row);
+            let oracle: f64 = w_row.iter().zip(deq_x.iter()).map(|(&w, &a)| (w as f64) * (a as f64)).sum();
+            let err = (out[r] as f64 - oracle).abs();
+            assert!(err < 1e-3, "row {r}: got {}, oracle {oracle}, err {err}", out[r]);
+
+            let row_slice = &raw[r * nb * 110..(r + 1) * nb * 110];
+            let got = dot_q3_k_blocks_q8_k(row_slice, &a_qs, &a_d);
+            let expected = dot_q3_k_blocks_q8_k_scalar(row_slice, &a_qs, &a_d);
+            assert_eq!(got.to_bits(), expected.to_bits(), "Q3_K row {r} SIMD vs scalar mismatch");
         }
     }
 }

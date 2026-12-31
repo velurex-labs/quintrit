@@ -13,9 +13,9 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// Largest number of tools accepted in a single request.
-pub const MAX_TOOLS: usize = 64;
+pub const MAX_TOOLS: usize = 256;
 /// Longest function name accepted in a tool definition or tool call.
-const MAX_FUNCTION_NAME_BYTES: usize = 64;
+const MAX_FUNCTION_NAME_BYTES: usize = 128;
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
@@ -110,11 +110,25 @@ pub(crate) struct ParsedOutput {
     pub(crate) tool_calls: Vec<ParsedToolCall>,
 }
 
-/// Checks whether a function name matches `[a-zA-Z0-9_-]{1,64}`.
+/// Default policy for `<think>...</think>` reasoning blocks when a request does not specify one explicitly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThinkingMode {
+    /// Off for plain chat, on when active tools are supplied.
+    #[default]
+    Auto,
+    /// On whenever the model architecture supports it, unless the client explicitly disables it.
+    On,
+    /// Off unless the client explicitly enables it.
+    Off,
+}
+
+/// Checks whether a function name matches `[a-zA-Z0-9_.-]{1,128}`.
+///
+/// Dots are allowed because IDE/MCP clients commonly namespace tool names (e.g. `mcp.read_file`).
 pub(crate) fn is_valid_function_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_FUNCTION_NAME_BYTES
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Validates and parses the `tools` field of a request.
@@ -145,7 +159,7 @@ pub(crate) fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, ApiErr
         };
         if !is_valid_function_name(name) {
             return Err(ApiError::invalid(format!(
-                "'tools[{i}].function.name' must be 1..={MAX_FUNCTION_NAME_BYTES} ASCII letters, digits, '_' or '-'"
+                "'tools[{i}].function.name' must be 1..={MAX_FUNCTION_NAME_BYTES} ASCII letters, digits, '_', '-' or '.'"
             )));
         }
         if seen.insert(name.to_string(), ()).is_some() {
@@ -202,6 +216,9 @@ pub(crate) fn parse_tool_choice(value: Option<&Value>, tools: &[ToolSpec]) -> Re
 }
 
 /// Parses `reasoning_effort` if present.
+///
+/// Accepts OpenAI standard levels (`none`, `low`, `medium`, `high`, `xhigh`) plus common client aliases
+/// (`minimal` mapped to `Low`, `max` mapped to `XHigh`).
 pub(crate) fn parse_reasoning_effort(value: Option<&Value>) -> Result<Option<ReasoningEffort>, ApiError> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -211,27 +228,24 @@ pub(crate) fn parse_reasoning_effort(value: Option<&Value>) -> Result<Option<Rea
     };
     match s {
         "none" => Ok(Some(ReasoningEffort::None)),
-        "low" => Ok(Some(ReasoningEffort::Low)),
+        "minimal" | "low" => Ok(Some(ReasoningEffort::Low)),
         "medium" => Ok(Some(ReasoningEffort::Medium)),
         "high" => Ok(Some(ReasoningEffort::High)),
-        "xhigh" => Ok(Some(ReasoningEffort::XHigh)),
+        "xhigh" | "max" => Ok(Some(ReasoningEffort::XHigh)),
         other => Err(ApiError::invalid(format!(
-            "'reasoning_effort' must be 'none', 'low', 'medium', 'high' or 'xhigh', not '{other}'"
+            "'reasoning_effort' must be 'none', 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max', not '{other}'"
         ))),
     }
 }
 
 /// Decides whether thinking should be opened in the prompt and what effort level to pass to templates that support it.
 ///
-/// Default policy:
-/// - Explicit `enable_thinking: false` or `reasoning_effort: "none"` disables thinking.
-/// - Explicit `enable_thinking: true` or any other `reasoning_effort` enables thinking.
-/// - When neither is given, thinking is enabled if tools are active (`!tools.is_empty()` and `tool_choice != None`),
-///   and disabled otherwise to preserve existing chat behavior.
+/// Explicit client fields (`enable_thinking`, `reasoning_effort`) always win over `default_mode`.
 pub(crate) fn resolve_thinking(
     effort: Option<ReasoningEffort>,
     enable_thinking: Option<bool>,
     tools_active: bool,
+    default_mode: ThinkingMode,
 ) -> (bool, ReasoningEffort) {
     if enable_thinking == Some(false) || effort == Some(ReasoningEffort::None) {
         return (false, ReasoningEffort::None);
@@ -239,10 +253,15 @@ pub(crate) fn resolve_thinking(
     if let Some(e) = effort {
         return (true, e);
     }
-    if enable_thinking == Some(true) || tools_active {
+    if enable_thinking == Some(true) {
         return (true, ReasoningEffort::Medium);
     }
-    (false, ReasoningEffort::None)
+    match default_mode {
+        ThinkingMode::On => (true, ReasoningEffort::Medium),
+        ThinkingMode::Off => (false, ReasoningEffort::None),
+        ThinkingMode::Auto if tools_active => (true, ReasoningEffort::Medium),
+        ThinkingMode::Auto => (false, ReasoningEffort::None),
+    }
 }
 
 /// Splits a raw assistant output (from a completed generation) into reasoning content, visible text, and tool calls.

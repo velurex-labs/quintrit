@@ -39,6 +39,7 @@ pub struct QuintritTokenizer {
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
     add_eos_token: bool,
+    clean_spaces: bool,
 }
 
 impl QuintritTokenizer {
@@ -54,6 +55,7 @@ impl QuintritTokenizer {
             bos_token_id: bos_id,
             eos_token_id: eos_id,
             add_eos_token: false,
+            clean_spaces: false,
         })
     }
 
@@ -90,6 +92,29 @@ impl QuintritTokenizer {
             .get("tokenizer.ggml.add_eos_token")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        if gguf
+            .metadata
+            .get("tokenizer.ggml.add_sep_token")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Err("tokenizer.ggml.add_sep_token = true is not supported".to_string());
+        }
+        let prepend_scheme = gguf
+            .metadata
+            .get("tokenizer.ggml.metaspace.prepend_scheme")
+            .and_then(|v| v.as_str());
+        if let Some(scheme) = prepend_scheme
+            && !matches!(scheme, "first" | "always" | "never")
+        {
+            return Err(format!(
+                "unsupported tokenizer.ggml.metaspace.prepend_scheme '{scheme}' (expected 'first', 'always', or 'never')"
+            ));
+        }
+        let clean_spaces_override = gguf
+            .metadata
+            .get("tokenizer.ggml.clean_spaces")
+            .and_then(|v| v.as_bool());
 
         match model_kind {
             "llama" => {
@@ -104,12 +129,16 @@ impl QuintritTokenizer {
                         .collect(),
                     _ => None,
                 };
-                // In llama.cpp, SPM defaults add_space_prefix to true unless overridden in metadata.
-                let add_space_prefix = gguf
+                // In llama.cpp, SPM defaults add_space_prefix to true and clean_spaces to false unless overridden.
+                // `metaspace.prepend_scheme = "never"` disables prepending the metaspace prefix.
+                let mut add_space_prefix = gguf
                     .metadata
                     .get("tokenizer.ggml.add_space_prefix")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                if prepend_scheme == Some("never") {
+                    add_space_prefix = false;
+                }
                 let unk_id = gguf
                     .metadata
                     .get("tokenizer.ggml.unknown_token_id")
@@ -129,6 +158,7 @@ impl QuintritTokenizer {
                     bos_token_id: bos_id,
                     eos_token_id: eos_id,
                     add_eos_token,
+                    clean_spaces: clean_spaces_override.unwrap_or(false),
                 })
             }
             "gpt2" => {
@@ -149,6 +179,8 @@ impl QuintritTokenizer {
                     eos_id,
                 )?;
                 tok.add_eos_token = add_eos_token;
+                tok.clean_spaces =
+                    clean_spaces_override.unwrap_or_else(|| default_bpe_clean_spaces(pre));
                 Ok(tok)
             }
             other => Err(format!(
@@ -198,7 +230,9 @@ impl QuintritTokenizer {
         bos_id: Option<u32>,
         eos_id: Option<u32>,
     ) -> Result<Self, String> {
-        Self::build(tokens, merges, token_types, PreTokenizerKind::from_gguf(pre)?, bos_id, eos_id)
+        let mut tok = Self::build(tokens, merges, token_types, PreTokenizerKind::from_gguf(pre)?, bos_id, eos_id)?;
+        tok.clean_spaces = default_bpe_clean_spaces(pre);
+        Ok(tok)
     }
 
     /// Constructs a SentencePiece (`"llama"`) tokenizer directly from GGUF token, score and type arrays.
@@ -226,6 +260,7 @@ impl QuintritTokenizer {
             bos_token_id: bos_id,
             eos_token_id: eos_id,
             add_eos_token,
+            clean_spaces: false,
         })
     }
 
@@ -298,6 +333,7 @@ impl QuintritTokenizer {
             bos_token_id: bos_id,
             eos_token_id: eos_id,
             add_eos_token: false,
+            clean_spaces: false,
         })
     }
 
@@ -314,13 +350,17 @@ impl QuintritTokenizer {
 
     /// Decodes a sequence of token IDs back into human-readable text.
     pub fn decode(&self, token_ids: &[u32]) -> String {
-        match &self.backend {
+        let mut s = match &self.backend {
             TokenizerBackend::Hf(inner) => {
                 let s = inner.decode(token_ids, true).unwrap_or_default();
                 s.replace('Ġ', " ").replace('Ċ', "\n")
             }
             TokenizerBackend::Spm(spm) => spm.decode(token_ids),
+        };
+        if self.clean_spaces {
+            s = clean_spaces_str(s);
         }
+        s
     }
 
     /// Decodes a single token ID into a string fragment.
@@ -328,7 +368,7 @@ impl QuintritTokenizer {
     /// A byte-level or `<0xXX>` token can hold only part of a multi-byte UTF-8 character, which comes back as U+FFFD.
     /// Use [`StreamDecoder`] to decode generated tokens one at a time.
     pub fn decode_token(&self, token_id: u32) -> String {
-        match &self.backend {
+        let mut s = match &self.backend {
             TokenizerBackend::Hf(inner) => {
                 let s = inner
                     .decode(&[token_id], true)
@@ -336,7 +376,11 @@ impl QuintritTokenizer {
                 s.replace('Ġ', " ").replace('Ċ', "\n")
             }
             TokenizerBackend::Spm(spm) => spm.decode_token(token_id),
+        };
+        if self.clean_spaces {
+            s = clean_spaces_str(s);
         }
+        s
     }
 
     /// Returns the raw vocabulary string for `id`, if present.
@@ -363,6 +407,12 @@ impl QuintritTokenizer {
     #[inline]
     pub fn add_eos_token(&self) -> bool {
         self.add_eos_token
+    }
+
+    /// Whether decoding applies llama.cpp's whitespace cleanup (`tokenizer.ggml.clean_spaces`).
+    #[inline]
+    pub fn clean_spaces(&self) -> bool {
+        self.clean_spaces
     }
 
     /// Total vocabulary size.
@@ -734,6 +784,8 @@ pub enum PreTokenizerKind {
     Qwen35,
     /// Tekken split (`tekken`, `pixtral`), with `ignore_merges`.
     Tekken,
+    /// Tekken with right-aligned groups of up to three numeric characters.
+    TekkenNum3,
     /// GPT-4o (`gpt-4o`) split.
     Gpt4o,
     /// SmolLM / StarCoder / Command-R / EXAONE split (`smollm`, `starcoder`, `refact`, `command-r`, ...).
@@ -757,7 +809,13 @@ const GPT2_REGEX: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}
 const LLAMA3_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-const TEKKEN_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+macro_rules! tekken_regex {
+    ($numbers:literal) => {
+        concat!(r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*", "|", $numbers, "|", r" ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+    };
+}
+const TEKKEN_REGEX: &str = tekken_regex!(r"\p{N}");
+const TEKKEN_NUM3_REGEX: &str = tekken_regex!(r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}");
 const GPT4O_REGEX: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 /// llama.cpp's `default` type: these expressions split the text one after the other.
 const DEFAULT_REGEXES: [&str; 4] = [
@@ -810,6 +868,7 @@ impl PreTokenizerKind {
             }
             Some("qwen35") => Self::Qwen35,
             Some("tekken" | "pixtral") => Self::Tekken,
+            Some("tekken-num3") => Self::TekkenNum3,
             Some("gpt-4o" | "gpt4o") => Self::Gpt4o,
             Some(
                 "smollm"
@@ -855,7 +914,7 @@ impl PreTokenizerKind {
 
     /// Whether a piece that is in the vocabulary as a whole skips the merges (llama.cpp `ignore_merges`).
     pub fn ignore_merges(self) -> bool {
-        matches!(self, Self::Llama3 | Self::Tekken)
+        matches!(self, Self::Llama3 | Self::Tekken | Self::TekkenNum3)
     }
 
     fn uses_metaspace(self) -> bool {
@@ -886,6 +945,7 @@ impl PreTokenizerKind {
             Self::Qwen2 => seq(vec![split(QWEN2_REGEX)?]),
             Self::Qwen35 => seq(vec![split(QWEN35_REGEX)?]),
             Self::Tekken => seq(vec![split(TEKKEN_REGEX)?]),
+            Self::TekkenNum3 => seq(vec![split(TEKKEN_NUM3_REGEX)?]),
             Self::Gpt4o => seq(vec![split(GPT4O_REGEX)?]),
             Self::SmolLm => seq(SMOLLM_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
             Self::DeepSeekLlm => seq(DEEPSEEK_LLM_REGEXES.iter().map(|re| split(re)).collect::<Result<_, _>>()?),
@@ -908,6 +968,150 @@ impl PreTokenizerKind {
     }
 }
 
+/// Default value of `clean_spaces` for BPE (`"gpt2"`) vocabularies, matching `llama_vocab::impl::load` in llama.cpp.
+fn default_bpe_clean_spaces(pre: Option<&str>) -> bool {
+    !matches!(
+        pre,
+        Some(
+            "flint"
+                | "minicpm5"
+                | "lfm2"
+                | "deepseek-llm"
+                | "deepseek-coder"
+                | "deepseek-v3"
+                | "spark2_5"
+                | "youtu"
+                | "gemma4"
+                | "granite-embed-multi-311m"
+                | "sarvam-moe"
+                | "command-r"
+                | "qwen2"
+                | "deepseek-r1-qwen"
+                | "kormo"
+                | "f2llmv2"
+                | "qwen35"
+                | "dbrx"
+                | "poro-chat"
+                | "chatglm-bpe"
+                | "glm4"
+                | "glm5"
+                | "viking"
+                | "tekken"
+                | "pixtral"
+                | "tekken-num3"
+                | "smollm"
+                | "exaone4"
+                | "chameleon"
+                | "gpt-4o"
+                | "llama4"
+                | "kanana2"
+                | "talkie"
+                | "inkling2"
+                | "granite-embed-multi-97m"
+                | "tiny_aya"
+                | "cohere2moe"
+                | "superbpe"
+                | "trillion"
+                | "granite-docling"
+                | "bailingmoe"
+                | "bailingmoe2"
+                | "llada-moe"
+                | "seed-coder"
+                | "hunyuan"
+                | "hunyuan-dense"
+                | "hy_v4"
+                | "joyai-llm"
+                | "kimi-k2"
+                | "ufakzeka"
+                | "grok-2"
+                | "afmoe"
+                | "laguna"
+                | "minimax-m2"
+                | "solar-open"
+                | "mellum2"
+                | "k2-horizon"
+                | "zonos3"
+        )
+    )
+}
+
+/// Applies the three `clean_spaces` passes of llama.cpp's `llama_vocab::impl::detokenize` byte-for-byte.
+fn clean_spaces_bytes(text: &mut Vec<u8>) {
+    // First pass: remove space before `?`, `!`, `.`, `,`.
+    let total1 = text.len();
+    let mut total = usize::from(total1 != 0);
+    for i in 1..total1 {
+        let x = text[i];
+        if text[i - 1] == b' ' && matches!(x, b'?' | b'!' | b'.' | b',') {
+            total -= 1;
+        }
+        text[total] = x;
+        total += 1;
+    }
+
+    // Second pass: strip spaces around a single apostrophe (`" ' "`).
+    // Writing `\0` at `text[i + 1]` matches llama.cpp so chained `" ' ' "` only strips the first pair.
+    let total2 = total;
+    total = usize::from(total2 != 0);
+    let mut i = 1;
+    while i < total2 {
+        let x = text[i];
+        if x == b'\'' && i + 1 < total2 && text[i - 1] == b' ' && text[i + 1] == b' ' {
+            total -= 1;
+            i += 1;
+            text[i] = 0;
+        }
+        text[total] = x;
+        total += 1;
+        i += 1;
+    }
+
+    // Third pass: strip space before selected apostrophe contractions (`" 's"`, `" 'm"`, `" 're"`, `" 've"`).
+    // `'t`, `'d` and `'ll` are intentionally commented out in llama.cpp.
+    let total3 = total;
+    total = usize::from(total3 != 0);
+    for i in 1..total3 {
+        let x = text[i];
+        if text[i - 1] == b' ' && x == b'\'' && i + 1 < total3 {
+            let x1 = text[i + 1];
+            if matches!(x1, b's' | b'm') {
+                total -= 1;
+            } else if i + 2 < total3 {
+                let x2 = text[i + 2];
+                if (x1 == b'r' && x2 == b'e') || (x1 == b'v' && x2 == b'e') {
+                    total -= 1;
+                }
+            }
+        }
+        text[total] = x;
+        total += 1;
+    }
+
+    text.truncate(total);
+}
+
+fn clean_spaces_str(s: String) -> String {
+    let mut bytes = s.into_bytes();
+    clean_spaces_bytes(&mut bytes);
+    // Only ASCII bytes are removed or replaced; valid UTF-8 stays valid UTF-8.
+    String::from_utf8(bytes).expect("clean_spaces preserves UTF-8")
+}
+
+/// Number of trailing ASCII bytes in `s` that subsequent text could still alter under `clean_spaces`.
+fn clean_spaces_holdback(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len >= 3 && bytes[len - 3] == b' ' && bytes[len - 2] == b'\'' && matches!(bytes[len - 1], b'r' | b'v') {
+        3
+    } else if len >= 2 && bytes[len - 2] == b' ' && bytes[len - 1] == b'\'' {
+        2
+    } else if len >= 1 && bytes[len - 1] == b' ' {
+        1
+    } else {
+        0
+    }
+}
+
 /// Turns a stream of token ids into text without breaking multi-byte UTF-8 characters.
 ///
 /// A byte-level BPE token can end in the middle of a character (`ü` is the two tokens `0xC3` and `0xBC` in the Falcon3
@@ -921,6 +1125,8 @@ pub struct StreamDecoder {
     prefix: usize,
     /// End of the already emitted part of the window.
     read: usize,
+    /// Byte offset already emitted when `clean_spaces` is enabled.
+    clean_emitted: usize,
 }
 
 impl StreamDecoder {
@@ -932,6 +1138,20 @@ impl StreamDecoder {
     /// Appends a token and returns the newly completed text (empty while a character is still incomplete).
     pub fn push(&mut self, tokenizer: &QuintritTokenizer, id: u32) -> String {
         self.ids.push(id);
+        if tokenizer.clean_spaces() {
+            let full = tokenizer.decode(&self.ids);
+            if full.ends_with('\u{FFFD}') {
+                return String::new();
+            }
+            let safe_len = full.len().saturating_sub(clean_spaces_holdback(&full));
+            if safe_len > self.clean_emitted {
+                if let Some(piece) = full.get(self.clean_emitted..safe_len) {
+                    self.clean_emitted = safe_len;
+                    return piece.to_string();
+                }
+            }
+            return String::new();
+        }
         let prefix_text = tokenizer.decode(&self.ids[self.prefix..self.read]);
         let new_text = tokenizer.decode(&self.ids[self.prefix..]);
         if new_text.len() > prefix_text.len() && !new_text.ends_with('\u{FFFD}') {
@@ -946,6 +1166,12 @@ impl StreamDecoder {
 
     /// Returns the text held back at the end of the sequence (an incomplete character is decoded lossily).
     pub fn finish(&mut self, tokenizer: &QuintritTokenizer) -> String {
+        if tokenizer.clean_spaces() {
+            let full = tokenizer.decode(&self.ids);
+            let piece = full.get(self.clean_emitted..).unwrap_or("").to_string();
+            self.clean_emitted = full.len();
+            return piece;
+        }
         let prefix_text = tokenizer.decode(&self.ids[self.prefix..self.read]);
         let new_text = tokenizer.decode(&self.ids[self.prefix..]);
         self.prefix = self.ids.len();
@@ -956,5 +1182,96 @@ impl StreamDecoder {
     /// All token ids pushed so far.
     pub fn ids(&self) -> &[u32] {
         &self.ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tekken_num3_aligns_numeric_groups_from_the_right() {
+        use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer};
+
+        let kind = PreTokenizerKind::from_gguf(Some("tekken-num3")).unwrap();
+        let mut input = PreTokenizedString::from("1234567");
+        kind.build().unwrap().pre_tokenize(&mut input).unwrap();
+        let pieces: Vec<_> = input.get_splits(OffsetReferential::Original, OffsetType::Byte)
+            .into_iter().map(|(piece, _, _)| piece).collect();
+        assert_eq!(pieces, ["1", "234", "567"]);
+        assert!(kind.ignore_merges());
+    }
+
+    #[test]
+    fn clean_spaces_matches_llama_cpp() {
+        let cases = [
+            ("", ""),
+            ("a", "a"),
+            ("hello , world ! how ? ok .", "hello, world! how? ok."),
+            ("don ' t", "don't"),
+            ("a ' ' b", "a'' b"),
+            ("it 's fine , I 'm you 're we 've", "it's fine, I'm you're we've"),
+            ("don 't I 'd we 'll", "don 't I 'd we 'll"),
+            ("český , svět !", "český, svět!"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(clean_spaces_str(input.to_string()), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn default_bpe_clean_spaces_matches_llama_cpp() {
+        assert!(default_bpe_clean_spaces(None));
+        assert!(default_bpe_clean_spaces(Some("default")));
+        assert!(default_bpe_clean_spaces(Some("llama3")));
+        assert!(default_bpe_clean_spaces(Some("falcon3")));
+        assert!(default_bpe_clean_spaces(Some("gpt-2")));
+        assert!(default_bpe_clean_spaces(Some("starcoder")));
+        assert!(default_bpe_clean_spaces(Some("stablelm2")));
+
+        assert!(!default_bpe_clean_spaces(Some("lfm2")));
+        assert!(!default_bpe_clean_spaces(Some("qwen2")));
+        assert!(!default_bpe_clean_spaces(Some("qwen35")));
+        assert!(!default_bpe_clean_spaces(Some("tekken")));
+        assert!(!default_bpe_clean_spaces(Some("gemma4")));
+        assert!(!default_bpe_clean_spaces(Some("smollm")));
+        assert!(!default_bpe_clean_spaces(Some("command-r")));
+        assert!(!default_bpe_clean_spaces(Some("deepseek-v3")));
+        assert!(!default_bpe_clean_spaces(Some("trillion")));
+        assert!(!default_bpe_clean_spaces(Some("exaone4")));
+    }
+
+    #[test]
+    fn stream_decoder_with_clean_spaces() {
+        let tokens = [
+            "hello".to_string(),
+            "Ġ".to_string(),
+            ",".to_string(),
+            "Ġworld".to_string(),
+            "Ġ'".to_string(),
+            "s".to_string(),
+            "Ġ'".to_string(),
+            "re".to_string(),
+            "Ġ!".to_string(),
+        ];
+        let mut tok = QuintritTokenizer::from_gguf_metadata_with_pre(
+            &tokens,
+            None,
+            None,
+            Some("falcon3"),
+            None,
+            None,
+        )
+        .unwrap();
+        tok.clean_spaces = true;
+        let ids: Vec<u32> = (0..tokens.len() as u32).collect();
+        let expected = tok.decode(&ids);
+        let mut dec = StreamDecoder::new();
+        let mut streamed = String::new();
+        for &id in &ids {
+            streamed.push_str(&dec.push(&tok, id));
+        }
+        streamed.push_str(&dec.finish(&tok));
+        assert_eq!(streamed, expected);
     }
 }

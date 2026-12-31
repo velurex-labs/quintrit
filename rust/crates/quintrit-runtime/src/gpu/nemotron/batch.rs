@@ -173,7 +173,7 @@ impl GpuSession {
         let gsz = di / ml.n_group;
         let (ne, nf, used, shared) = (w.n_experts, w.n_ff_exp, w.n_used, w.n_ff_shexp);
         let entries = tokens * used;
-        let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: pos0 + tokens };
+        let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: pos0 + tokens, sliding_window: 0 };
         let start = pos0 == 0;
 
         let run_q2 = |m: &BlockScaledMatrix, src: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, cols: usize| -> quintrit_cuda::Result<()> {

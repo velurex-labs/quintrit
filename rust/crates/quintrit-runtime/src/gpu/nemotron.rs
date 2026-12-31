@@ -13,7 +13,7 @@ use quintrit_cuda::{
     Arena, AttentionLayout, BlockScaledExperts, BlockScaledKernels, BlockScaledMatrix, Device, DeviceBuffer, HybridKernels, MambaLayout, NemotronKernels, Q8Matrix,
     Upload,
 };
-use quintrit_format::{decode_q2_0_packed, GgufFile, GGML_TYPE_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0};
+use quintrit_format::{decode_ptq1_0_packed, decode_q2_0_packed, GgufFile, GGML_TYPE_F32, GGML_TYPE_PTQ1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q8_0};
 
 struct NMamba {
     in_proj: BlockScaledMatrix,
@@ -63,6 +63,7 @@ pub(super) struct NemotronWeights {
     layers: Vec<NLayer>,
     out_norm: DeviceBuffer<f32>,
     head: NHead,
+    kept_ids: Option<DeviceBuffer<i32>>,
     kernels: BlockScaledKernels,
     hy: HybridKernels,
     nem: NemotronKernels,
@@ -108,6 +109,7 @@ pub(super) struct NemotronBuffers {
     sh_a: DeviceBuffer<f32>,
     shared: DeviceBuffer<f32>,
     logits: DeviceBuffer<f32>,
+    kept_logits: Option<DeviceBuffer<f32>>,
     chosen: DeviceBuffer<i32>,
     weights: DeviceBuffer<f32>,
     conv_states: Vec<DeviceBuffer<f32>>,
@@ -147,6 +149,10 @@ impl NemotronBuffers {
             sh_a: alloc(w.n_ff_shexp)?,
             shared: alloc(hidden)?,
             logits: alloc(w.n_experts)?,
+            kept_logits: match &w.kept_ids {
+                Some(ids) => Some(alloc(ids.len())?),
+                None => None,
+            },
             chosen: device.alloc_zeroed::<i32>(w.n_used.max(1)).map_err(err)?,
             weights: alloc(w.n_used)?,
             conv_states,
@@ -170,12 +176,12 @@ pub(super) fn check_supported(config: &ModelConfig, gguf: &GgufFile) -> Result<(
         return Err("the hidden size must be a multiple of 64".into());
     }
     match gguf.tensors.get("token_embd.weight").map(|t| t.tensor_type) {
-        Some(GGML_TYPE_Q8_0) | Some(GGML_TYPE_Q2_0) => {}
-        _ => return Err("token_embd.weight is neither Q8_0 nor Q2_0".into()),
+        Some(GGML_TYPE_Q8_0 | GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0) => {}
+        _ => return Err("token_embd.weight is neither Q8_0, Q2_0, nor PTQ1_0".into()),
     }
     match gguf.tensors.get("output.weight").or_else(|| gguf.tensors.get("token_embd.weight")).map(|t| t.tensor_type) {
-        Some(GGML_TYPE_Q8_0) | Some(GGML_TYPE_Q2_0) => {}
-        _ => return Err("the output head is neither Q8_0 nor Q2_0".into()),
+        Some(GGML_TYPE_Q8_0 | GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0) => {}
+        _ => return Err("the output head is neither Q8_0, Q2_0, nor PTQ1_0".into()),
     }
     Ok(())
 }
@@ -189,8 +195,8 @@ fn arena_bytes(g: &GgufFile, head: &str) -> Result<usize, String> {
             continue;
         }
         total += match (info.tensor_type, info.shape.as_slice()) {
-            (GGML_TYPE_Q2_0, &[cols, rows]) => BlockScaledMatrix::arena_bytes(rows, cols),
-            (GGML_TYPE_Q2_0, &[cols, rows, n]) => BlockScaledExperts::arena_bytes(n, rows, cols),
+            (GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0, &[cols, rows]) => BlockScaledMatrix::arena_bytes(rows, cols),
+            (GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0, &[cols, rows, n]) => BlockScaledExperts::arena_bytes(n, rows, cols),
             (GGML_TYPE_Q8_0, &[cols, rows]) => Q8Matrix::arena_bytes(rows, cols),
             // Every other tensor is uploaded as F32 values.
             (GGML_TYPE_F32, shape) => Arena::bytes_for(shape.iter().product::<usize>() * 4),
@@ -221,15 +227,23 @@ fn q2_matrix(device: &impl Upload, g: &GgufFile, names: &[String], rows: &[usize
 /// The `n` experts of a 3-D tensor `[cols, rows, n]`.
 fn experts(device: &impl Upload, g: &GgufFile, name: &str, n: usize, rows: usize, cols: usize) -> Result<BlockScaledExperts, String> {
     let info = g.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
-    if info.shape != [cols, rows, n] || info.tensor_type != GGML_TYPE_Q2_0 {
-        return Err(format!("tensor '{name}' has shape {:?} and type {}, expected Q2_0 [{cols}, {rows}, {n}]", info.shape, info.tensor_type));
+    if info.shape != [cols, rows, n] || !matches!(info.tensor_type, GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0) {
+        return Err(format!("tensor '{name}' has shape {:?} and type {}, expected Q2_0 or PTQ1_0 [{cols}, {rows}, {n}]", info.shape, info.tensor_type));
     }
-    let block = info.block_size.ok_or_else(|| format!("{name}: unknown Q2_0 block size"))?;
     let data = g.get_tensor_data(name).ok_or_else(|| format!("Failed to read tensor '{name}'"))?;
     let per = data.len() / n;
+    let ty = info.tensor_type;
+    let block = info.block_size;
     let (mut packed, mut scales) = (Vec::new(), Vec::new());
     for e in 0..n {
-        let (p, s) = decode_q2_0_packed(&data[e * per..(e + 1) * per], rows, cols, block).map_err(|x| format!("{name}[{e}]: {x}"))?;
+        let slice = &data[e * per..(e + 1) * per];
+        let (p, s) = if ty == GGML_TYPE_PTQ1_0 {
+            decode_ptq1_0_packed(slice, rows, cols)
+        } else {
+            let b = block.ok_or_else(|| format!("{name}: unknown Q2_0 block size"))?;
+            decode_q2_0_packed(slice, rows, cols, b)
+        }
+        .map_err(|x| format!("{name}[{e}]: {x}"))?;
         packed.extend_from_slice(&p);
         for v in s {
             let h = crate::ops::f32_to_f16(v);
@@ -359,11 +373,26 @@ pub(super) fn load(gguf: &GgufFile, config: &ModelConfig, device: &Device) -> Re
         layers.push(NLayer { attn_norm, mixer });
     }
     let out_norm = upload_f32(&arena, gguf, "output_norm.weight", h)?;
-    let head = head(&arena, gguf, head_name, config.vocab_size, h)?;
+    crate::hybrid::vortiax::validate_vortiax(gguf, config)?;
+    let use_kept = gguf.tensors.contains_key("output.kept") && !crate::hybrid::vortiax::full_head_requested();
+    let (head, kept_ids) = if use_kept {
+        let ids = crate::hybrid::vortiax::parse_kept_ids(gguf, config.vocab_size)?
+            .ok_or_else(|| "missing vortiax.out_kept_ids for output.kept".to_string())?;
+        let head = head(&arena, gguf, "output.kept", ids.len(), h)?;
+        let ids_i32: Vec<i32> = ids.into_iter().map(|i| i as i32).collect();
+        let kept_ids = device.upload(&ids_i32).map_err(err)?;
+        (head, Some(kept_ids))
+    } else {
+        if gguf.tensors.contains_key("output.kept") {
+            let _ = gguf.get_tensor_data("output.kept");
+        }
+        (head(&arena, gguf, head_name, config.vocab_size, h)?, None)
+    };
     Ok(NemotronWeights {
         layers,
         out_norm,
         head,
+        kept_ids,
         kernels,
         hy,
         nem,
@@ -401,7 +430,7 @@ impl GpuSession {
         let di = ml.d_inner;
         let gsz = di / ml.n_group;
         let (nf, n_used) = (w.n_ff_exp, w.n_used);
-        let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: self.context };
+        let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: self.context, sliding_window: 0 };
 
         let rms_norm_row = |x: &DeviceBuffer<f32>, weight: &DeviceBuffer<f32>| -> quintrit_cuda::Result<()> {
             if let Some(fk) = &model.fast_q2 {
@@ -480,12 +509,23 @@ impl GpuSession {
         }
         rms_norm_row(&b.h, &w.out_norm)?;
         k.quantize(st, &q.xn, &q.qs, &q.ad, hidden)?;
-        match &w.head {
-            NHead::Q8(m) => match &model.fast_hybrid {
-                Some(fh) => fh.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
-                None => nem.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
-            },
-            NHead::Q2(m) => k.gemv(st, m, &q.qs, &q.ad, &b.logits),
+        if let (Some(kept_ids), Some(kept_logits)) = (&w.kept_ids, &q.kept_logits) {
+            match &w.head {
+                NHead::Q8(m) => match &model.fast_hybrid {
+                    Some(fh) => fh.gemv_q8(st, m, &q.qs, &q.ad, kept_logits)?,
+                    None => nem.gemv_q8(st, m, &q.qs, &q.ad, kept_logits)?,
+                },
+                NHead::Q2(m) => k.gemv(st, m, &q.qs, &q.ad, kept_logits)?,
+            }
+            model.quant_k.scatter_kept_logits(st, &b.logits, c.vocab_size, kept_logits, kept_ids, kept_ids.len())
+        } else {
+            match &w.head {
+                NHead::Q8(m) => match &model.fast_hybrid {
+                    Some(fh) => fh.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
+                    None => nem.gemv_q8(st, m, &q.qs, &q.ad, &b.logits),
+                },
+                NHead::Q2(m) => k.gemv(st, m, &q.qs, &q.ad, &b.logits),
+            }
         }
     }
 }

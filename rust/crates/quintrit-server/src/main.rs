@@ -1,7 +1,7 @@
 //! The `quintrit-server` binary: reads the command line, loads one model and serves it until Ctrl+C.
 
 use quintrit_runtime::{InferenceEngine, TernaryKernelType};
-use quintrit_server::{Server, ServerConfig};
+use quintrit_server::{Server, ServerConfig, ThinkingMode};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,7 +24,9 @@ OPTIONS:
     --model-id <NAME>         Name of the model in the API (default: the file name without its extension, or the name of
                               the directory for files named ggml-model*)
     --max-queue <N>           Requests that may wait while one is processed (default: 32)
+    --max-body-bytes <N>      Maximum accepted HTTP request body size in bytes (default: 16777216)
     --default-max-tokens <N>  Token limit of a request that names none (default: 512)
+    --thinking <MODE>         Default reasoning (<think>) policy when a request omits it: auto, on or off (default: auto)
     --threads <N>             Number of worker threads (default: CPU cores)
     --kernel <KERNEL>         Target ternary GEMV kernel implementation:
                               - quintrit:      Quintrit 1.60 bpw Velurex 32-row tiled activation LUT (default)
@@ -50,7 +52,9 @@ struct Options {
     cors_origins: Vec<String>,
     model_id: Option<String>,
     max_queue: usize,
+    max_body_bytes: usize,
     default_max_tokens: usize,
+    default_thinking: ThinkingMode,
     threads: usize,
     kernel: TernaryKernelType,
     gpu: Option<usize>,
@@ -70,7 +74,9 @@ fn parse(args: impl IntoIterator<Item = String>, environment_key: Option<String>
         cors_origins: Vec::new(),
         model_id: None,
         max_queue: defaults.max_queue,
+        max_body_bytes: defaults.max_body_bytes,
         default_max_tokens: defaults.default_max_tokens,
+        default_thinking: defaults.default_thinking,
         threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
         kernel: TernaryKernelType::QuintritLut,
         gpu: None,
@@ -98,7 +104,16 @@ fn parse(args: impl IntoIterator<Item = String>, environment_key: Option<String>
             "--cors-origin" => options.cors_origins.push(value()?),
             "--model-id" => options.model_id = Some(value()?),
             "--max-queue" => options.max_queue = integer(&option, &value()?)?,
+            "--max-body-bytes" => options.max_body_bytes = positive(&option, &value()?)?,
             "--default-max-tokens" => options.default_max_tokens = positive(&option, &value()?)?,
+            "--thinking" => {
+                options.default_thinking = match value()?.to_ascii_lowercase().as_str() {
+                    "auto" => ThinkingMode::Auto,
+                    "on" => ThinkingMode::On,
+                    "off" => ThinkingMode::Off,
+                    other => return Err(format!("unknown thinking mode '{other}': use auto, on or off")),
+                }
+            }
             "--threads" => options.threads = positive(&option, &value()?)?,
             "--context" => options.context = Some(positive(&option, &value()?)?),
             "--exact" => options.exact = true,
@@ -253,6 +268,8 @@ fn run(options: Options) -> Result<(), String> {
         cors_origins: options.cors_origins.clone(),
         max_queue: options.max_queue,
         default_max_tokens: options.default_max_tokens,
+        max_body_bytes: options.max_body_bytes,
+        default_thinking: options.default_thinking,
     };
     let Options { threads, kernel, gpu, exact, context, .. } = options;
     let server = Server::start(config, move || {
@@ -320,7 +337,8 @@ mod tests {
     fn defaults() {
         let o = options(&["--model", "m.gguf"], None).unwrap().unwrap();
         assert_eq!((o.host.as_str(), o.port), ("127.0.0.1", 8080));
-        assert_eq!((o.max_queue, o.default_max_tokens), (32, 512));
+        assert_eq!((o.max_queue, o.max_body_bytes, o.default_max_tokens), (32, 16 << 20, 512));
+        assert_eq!(o.default_thinking, ThinkingMode::Auto);
         assert!(o.api_key.is_none() && o.cors_origins.is_empty() && o.model_id.is_none());
         assert!(o.gpu.is_none() && !o.exact && o.context.is_none() && o.threads >= 1);
         assert_eq!(o.kernel, TernaryKernelType::QuintritLut);
@@ -331,8 +349,9 @@ mod tests {
         let o = options(
             &[
                 "--model", "m", "--host", "0.0.0.0", "--port", "0", "--api-key", "k", "--cors-origin", "a",
-                "--cors-origin", "b", "--model-id", "id", "--max-queue", "0", "--default-max-tokens", "7",
-                "--threads", "3", "--kernel", "avx512", "--device", "cuda:2", "--exact", "--context", "100",
+                "--cors-origin", "b", "--model-id", "id", "--max-queue", "0", "--max-body-bytes", "4096",
+                "--default-max-tokens", "7", "--thinking", "on", "--threads", "3", "--kernel", "avx512",
+                "--device", "cuda:2", "--exact", "--context", "100",
             ],
             Some("from-environment"),
         )
@@ -340,7 +359,10 @@ mod tests {
         .unwrap();
         assert_eq!((o.host.as_str(), o.port, o.api_key.as_deref()), ("0.0.0.0", 0, Some("k")));
         assert_eq!(o.cors_origins, ["a", "b"]);
-        assert_eq!((o.model_id.as_deref(), o.max_queue, o.default_max_tokens), (Some("id"), 0, 7));
+        assert_eq!(
+            (o.model_id.as_deref(), o.max_queue, o.max_body_bytes, o.default_max_tokens, o.default_thinking),
+            (Some("id"), 0, 4096, 7, ThinkingMode::On)
+        );
         assert_eq!((o.threads, o.kernel, o.gpu, o.exact, o.context), (3, TernaryKernelType::QuintritLutAVX512, Some(2), true, Some(100)));
         assert_eq!(options(&["--model", "m", "--device", "cuda"], None).unwrap().unwrap().gpu, Some(0));
     }
@@ -363,6 +385,8 @@ mod tests {
             &["--model", "m", "--threads", "0"],
             &["--model", "m", "--default-max-tokens", "0"],
             &["--model", "m", "--max-queue", "-1"],
+            &["--model", "m", "--max-body-bytes", "0"],
+            &["--model", "m", "--thinking", "maybe"],
             &["--model", "m", "--kernel", "mad"],
             &["--model", "m", "--device", "cudaa"],
             &["--model", "m", "--device", "cuda:x"],

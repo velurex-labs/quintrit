@@ -37,6 +37,11 @@ pub const QUINTRIT_MODEL_OPEN_VERBOSE: u32 = 1;
 /// `quintrit_gpu_options_t::flags`: run the bit-identical reference GPU kernels instead of fast mode.
 pub const QUINTRIT_GPU_EXACT: u32 = 2;
 
+/// Pooling strategies for `quintrit_session_embed`.
+pub const QUINTRIT_POOLING_LAST: i32 = 0;
+pub const QUINTRIT_POOLING_MEAN: i32 = 1;
+pub const QUINTRIT_POOLING_CLS: i32 = 2;
+
 /// Why a generation stopped (`quintrit_generate_result_t::finish_reason`).
 pub const QUINTRIT_FINISH_LENGTH: i32 = 0;
 pub const QUINTRIT_FINISH_EOS: i32 = 1;
@@ -231,8 +236,14 @@ fn arch_name(a: ModelArchitecture) -> &'static str {
         ModelArchitecture::Llama => "llama",
         ModelArchitecture::Qwen2 => "qwen2",
         ModelArchitecture::Qwen3 => "qwen3",
+        ModelArchitecture::Gemma3 => "gemma3",
         ModelArchitecture::Qwen35 => "qwen35",
+        ModelArchitecture::Qwen35Moe => "qwen35moe",
+        ModelArchitecture::Qwen3Next => "qwen3next",
         ModelArchitecture::NemotronHMoe => "nemotron_h_moe",
+        ModelArchitecture::Nanbeige => "nanbeige",
+        ModelArchitecture::NemoChonk => "nemochonk",
+        ModelArchitecture::Udream => "udream",
     }
 }
 
@@ -1085,6 +1096,136 @@ pub unsafe extern "C" fn quintrit_session_generate(
         }
         if let Some(r) = result_ptr {
             unsafe { r.write(g.result) };
+        }
+        Ok(())
+    })
+}
+
+/// Computes a pooled (and optionally L2-normalized) embedding vector for UTF-8 text (`text_len` bytes).
+///
+/// # Safety
+/// `session` is a live handle; `text` points to `text_len` bytes; `out` is NULL (with `out_capacity == 0`) or points
+/// to `out_capacity` writable floats; `out_dim` and `out_prompt_tokens` are NULL or point to writable outputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn quintrit_session_embed(
+    session: *mut SessionHandle,
+    text_ptr: *const c_char,
+    text_len: usize,
+    pooling: i32,
+    normalize: i32,
+    out: *mut f32,
+    out_capacity: usize,
+    out_dim: *mut usize,
+    out_prompt_tokens: *mut u32,
+) -> c_int {
+    guard(|| {
+        // SAFETY: validated by check_handle / text / out_slice.
+        let h = unsafe { check_handle(session, "session")? };
+        let input = unsafe { text(text_ptr, text_len, "text")? };
+        let pooling = match pooling {
+            QUINTRIT_POOLING_LAST => quintrit_runtime::PoolingType::Last,
+            QUINTRIT_POOLING_MEAN => quintrit_runtime::PoolingType::Mean,
+            QUINTRIT_POOLING_CLS => quintrit_runtime::PoolingType::Cls,
+            other => fail!(QUINTRIT_ERR_INVALID_ARGUMENT, "unknown pooling strategy: {other}"),
+        };
+        if out.is_null() != (out_capacity == 0) {
+            fail!(
+                crate::error::QUINTRIT_ERR_NULL_POINTER,
+                "out and out_capacity must be given together (NULL with capacity 0, or a buffer with a capacity)"
+            );
+        }
+
+        let mut st = lock_session(h)?;
+        let hidden_size = st.model.model.config.hidden_size;
+        if !out_dim.is_null() {
+            unsafe { out_dim.write(hidden_size) };
+        }
+        if out_capacity < hidden_size {
+            fail!(
+                QUINTRIT_ERR_BUFFER_TOO_SMALL,
+                "embedding buffer holds {out_capacity} floats, need {hidden_size}"
+            );
+        }
+        if model_is_gpu(&st.model) {
+            fail!(QUINTRIT_ERR_UNSUPPORTED, "embedding extraction is currently supported on CPU sessions only");
+        }
+
+        let mut tokens = st.model.tokenizer.encode(input);
+        if let Some(bos) = st.model.tokenizer.bos_token_id()
+            && tokens.first() != Some(&bos)
+        {
+            tokens.insert(0, bos);
+        }
+        if st.model.tokenizer.add_eos_token()
+            && let Some(eos) = st.model.tokenizer.eos_token_id()
+            && tokens.last() != Some(&eos)
+        {
+            tokens.push(eos);
+        }
+        if tokens.is_empty() {
+            fail!(QUINTRIT_ERR_INVALID_ARGUMENT, "the input text produced no tokens");
+        }
+        if tokens.len() > st.ctx_len {
+            fail!(
+                QUINTRIT_ERR_CONTEXT_OVERFLOW,
+                "the input has {} tokens but the context window holds {}",
+                tokens.len(),
+                st.ctx_len
+            );
+        }
+        let vocab = st.model.model.config.vocab_size;
+        if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
+            fail!(QUINTRIT_ERR_INVALID_VALUE, "token {bad} is outside the vocabulary of {vocab} tokens");
+        }
+
+        let SessionState { model, kv, scratch, batch, .. } = &mut *st;
+        kv.reset();
+        let mut embedding = vec![0.0f32; hidden_size];
+        match pooling {
+            quintrit_runtime::PoolingType::Last => {
+                let (&last, head) = tokens.split_last().expect("tokens is non-empty");
+                if !head.is_empty() {
+                    let done = if head.len() >= 2 && model.model.batched_prefill_supported() {
+                        let n = batched_len(head.len());
+                        model.model.prefill_batch(&head[..n], 0, kv, batch);
+                        n
+                    } else {
+                        0
+                    };
+                    for (pos, &tok) in head.iter().enumerate().skip(done) {
+                        model.model.prefill_token_with_scratchpad(tok, pos, kv, scratch);
+                    }
+                }
+                model.model.forward_hidden_normed(last, head.len(), kv, scratch, &mut embedding);
+            }
+            quintrit_runtime::PoolingType::Cls => {
+                model.model.forward_hidden_normed(tokens[0], 0, kv, scratch, &mut embedding);
+            }
+            quintrit_runtime::PoolingType::Mean => {
+                let mut acc = vec![0.0f64; hidden_size];
+                let mut row = vec![0.0f32; hidden_size];
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    model.model.forward_hidden_normed(tok, pos, kv, scratch, &mut row);
+                    for (a, &v) in acc.iter_mut().zip(&row) {
+                        *a += v as f64;
+                    }
+                }
+                let inv = 1.0 / (tokens.len() as f64);
+                for (dst, a) in embedding.iter_mut().zip(acc) {
+                    *dst = (a * inv) as f32;
+                }
+            }
+        }
+        kv.reset();
+        if normalize != 0 {
+            quintrit_runtime::l2_normalize(&mut embedding);
+        }
+        drop(st);
+
+        let dst = unsafe { out_slice(out, out_capacity, "out")? };
+        dst[..hidden_size].copy_from_slice(&embedding);
+        if !out_prompt_tokens.is_null() {
+            unsafe { out_prompt_tokens.write(tokens.len() as u32) };
         }
         Ok(())
     })

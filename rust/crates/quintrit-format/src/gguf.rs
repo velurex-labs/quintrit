@@ -17,7 +17,7 @@
 //! - metadata arrays nest at most four levels deep and their element count must fit into the remaining bytes;
 //! - `general.alignment` must be an unsigned integer and a power of two;
 //! - a tensor has 1 to 8 dimensions, at most 2^40 elements, an offset that is a multiple of the alignment and that
-//!   lies inside the data section; for the types whose size is known (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q6_K`,
+//!   lies inside the data section; for the types whose size is known (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q5_K`, `Q6_K`,
 //!   `I2_S`, `TQ1_0`, `TQ2_0`, `Q2_0`) the whole payload must lie inside the file, and the payloads of different
 //!   tensors must not overlap. The block size of each `Q2_0` tensor (64 or 128 weights) is read from the layout.
 //!
@@ -50,8 +50,18 @@ pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
 pub const GGML_TYPE_Q4_1: u32 = 3;
+/// llama.cpp Q5_0: 32 weights per block (f16 d, 4-byte high bits, 16 nibble bytes = 22 bytes).
+pub const GGML_TYPE_Q5_0: u32 = 6;
 pub const GGML_TYPE_Q8_0: u32 = 8;
+/// llama.cpp Q2_K: 256 weights per super-block (16-byte scales/mins, 64-byte 2-bit codes, f16 d, f16 dmin = 84 bytes).
+pub const GGML_TYPE_Q2_K: u32 = 10;
+/// llama.cpp Q3_K: 256 weights per super-block (32-byte hmask, 64-byte 2-bit codes, 12-byte scales, f16 d = 110 bytes).
+pub const GGML_TYPE_Q3_K: u32 = 11;
+pub const GGML_TYPE_Q4_K: u32 = 12;
+pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
+/// Signed 8-bit integer tensor (raw bytes, 1 byte per element).
+pub const GGML_TYPE_I8: u32 = 24;
 pub const GGML_TYPE_BF16: u32 = 30;
 /// llama.cpp TQ1_0 ternary quantization format (1.6875 bpw, 256 weights in 54 bytes).
 pub const GGML_TYPE_TQ1_0: u32 = 34;
@@ -59,10 +69,23 @@ pub const GGML_TYPE_TQ1_0: u32 = 34;
 pub const GGML_TYPE_TQ2_0: u32 = 35;
 /// Microsoft BitNet 2.00 bpw (4 trits per byte) planar block-interleaved format.
 pub const GGML_TYPE_I2_S: u32 = 36;
+/// `vlut.cpp` Vec-LUT 4 trits/byte base-3 column-major format (per-tensor scale in companion `.scale` tensor).
+pub const GGML_TYPE_I2_V: u32 = 40;
 /// llama.cpp Q2_0: 2-bit codes (`code - 1` in `{-1, 0, +1, +2}`, four per byte) with one f16 scale per block of 64
 /// weights (18 bytes). Some files (the first Ternary Bonsai generation) use blocks of 128 weights (34 bytes) under the
 /// same type number; [`GgufTensorInfo::block_size`] tells which one a tensor uses.
 pub const GGML_TYPE_Q2_0: u32 = 42;
+/// `vlut.cpp` Vec-LUT 4 trits/byte base-3 K-tile-8 format (per-tensor scale in companion `.scale` tensor).
+/// Sasori's 3-plane ternary format (`TQ3P`, 198 bytes per 256 weights, 3 ternary planes + 3 f16 scales, no companion
+/// `.scale` tensor) also uses type code 43; [`GgufTensorInfo::is_sasori_tq3p`] distinguishes the two from the file
+/// layout when the GGUF file is opened.
+pub const GGML_TYPE_I2_V_8: u32 = 43;
+/// `vlut.cpp` Vec-LUT 5 trits/byte base-3 column-major format (per-tensor scale in companion `.scale` tensor).
+pub const GGML_TYPE_I1_V: u32 = 45;
+/// `vlut.cpp` Vec-LUT 5 trits/byte base-3 K-tile-2 format (per-tensor scale in companion `.scale` tensor).
+pub const GGML_TYPE_I1_V_2: u32 = 46;
+/// PrismML PTQ1_0: 128 ternary weights packed five/four per byte with one f16 scale per block (28 bytes, 1.75 bpw).
+pub const GGML_TYPE_PTQ1_0: u32 = 143;
 
 /// Metadata value stored in a GGUF header.
 #[derive(Debug, Clone)]
@@ -149,6 +172,10 @@ pub struct GgufTensorInfo {
     /// Weights per block for `Q2_0` tensors (64, or 128 for files written with the older block size); `None` for every
     /// other type. Determined from the tensor layout when the file is opened.
     pub block_size: Option<usize>,
+    /// True when a type-43 tensor uses Sasori's 3-plane ternary layout (`TQ3P`, 198 bytes per 256 weights) rather than
+    /// `vlut.cpp`'s `I2_V_8` (64 bytes per 256 weights with a companion `.scale` tensor). Determined from the tensor
+    /// layout when the file is opened.
+    pub is_sasori_tq3p: bool,
 }
 
 impl GgufTensorInfo {
@@ -168,23 +195,66 @@ impl GgufTensorInfo {
             GGML_TYPE_F16 | GGML_TYPE_BF16 => n.checked_mul(size_of::<u16>()),
             GGML_TYPE_Q4_0 if n.is_multiple_of(32) => (n / 32).checked_mul(18),
             GGML_TYPE_Q4_1 if n.is_multiple_of(32) => (n / 32).checked_mul(20),
+            GGML_TYPE_Q5_0 if n.is_multiple_of(32) => (n / 32).checked_mul(22),
             GGML_TYPE_Q8_0 if n.is_multiple_of(32) => (n / 32).checked_mul(34),
+            GGML_TYPE_Q2_K if n.is_multiple_of(256) => (n / 256).checked_mul(84),
+            GGML_TYPE_Q3_K if n.is_multiple_of(256) => (n / 256).checked_mul(110),
+            GGML_TYPE_Q4_K if n.is_multiple_of(256) => (n / 256).checked_mul(144),
+            GGML_TYPE_Q5_K if n.is_multiple_of(256) => (n / 256).checked_mul(176),
             GGML_TYPE_Q6_K if n.is_multiple_of(256) => (n / 256).checked_mul(210),
+            GGML_TYPE_I8 => Some(n),
             GGML_TYPE_I2_S => Some(n.div_ceil(4)),
+            GGML_TYPE_I2_V if self.shape.len() == 2 && self.shape[0].is_multiple_of(4) => {
+                self.shape[1].checked_mul(self.shape[0] / 4)
+            }
+            GGML_TYPE_I2_V_8 if self.is_sasori_tq3p && n.is_multiple_of(256) => (n / 256).checked_mul(198),
+            GGML_TYPE_I2_V_8 if !self.is_sasori_tq3p && self.shape.len() == 2 && self.shape[0].is_multiple_of(32) => {
+                self.shape[1].checked_mul(self.shape[0] / 4)
+            }
+            GGML_TYPE_I1_V | GGML_TYPE_I1_V_2 if self.shape.len() == 2 => {
+                crate::decoders::vlut::i1_v_row_bytes(self.shape[0]).and_then(|rb| self.shape[1].checked_mul(rb))
+            }
             GGML_TYPE_TQ1_0 if n.is_multiple_of(256) => (n / 256).checked_mul(54),
             GGML_TYPE_TQ2_0 if n.is_multiple_of(256) => (n / 256).checked_mul(66),
             GGML_TYPE_Q2_0 => match self.block_size {
                 Some(bs) if n.is_multiple_of(bs) => (n / bs).checked_mul(2 + bs / 4),
                 _ => None,
             },
+            GGML_TYPE_PTQ1_0 if n.is_multiple_of(128) => (n / 128).checked_mul(28),
             _ => None,
         }
     }
 }
 
+/// A tensor's raw bytes backed by the shared GGUF memory map.
+#[derive(Clone)]
+pub struct MappedTensor {
+    mmap: std::sync::Arc<Mmap>,
+    range: std::ops::Range<usize>,
+}
+
+impl MappedTensor {
+    /// Returns a sub-slice of this mapped tensor without copying bytes.
+    pub fn slice(&self, rel: std::ops::Range<usize>) -> Option<Self> {
+        let len = self.range.len();
+        if rel.start > rel.end || rel.end > len {
+            return None;
+        }
+        let start = self.range.start + rel.start;
+        let end = self.range.start + rel.end;
+        Some(Self { mmap: self.mmap.clone(), range: start..end })
+    }
+}
+
+impl AsRef<[u8]> for MappedTensor {
+    fn as_ref(&self) -> &[u8] {
+        &self.mmap[self.range.clone()]
+    }
+}
+
 /// Memory-mapped GGUF model file reader.
 pub struct GgufFile {
-    mmap: Mmap,
+    mmap: std::sync::Arc<Mmap>,
     pub version: u32,
     pub metadata: HashMap<String, GgufMetadataValue>,
     pub tensors: HashMap<String, GgufTensorInfo>,
@@ -251,7 +321,7 @@ impl GgufFile {
             }
             let tensor_type = r.u32("tensor type")?;
             let offset = r.u64("tensor offset")?;
-            infos.push(GgufTensorInfo { name, shape, tensor_type, offset, block_size: None });
+            infos.push(GgufTensorInfo { name, shape, tensor_type, offset, block_size: None, is_sasori_tq3p: false });
         }
 
         let alignment = match metadata.get("general.alignment") {
@@ -271,6 +341,7 @@ impl GgufFile {
             .ok_or_else(|| invalid(format!("the tensor data section would start beyond the end of the file ({file_len} bytes)")))?;
         let data_len = file_len - data_start;
         detect_q2_0_block_size(&mut infos, data_len, alignment)?;
+        detect_type_43_variant(&mut infos, data_len, alignment);
 
         // (start, end, name) of every payload whose size is known, for the overlap check.
         let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
@@ -310,7 +381,7 @@ impl GgufFile {
         let tensors = infos.into_iter().map(|t| (t.name.clone(), t)).collect();
 
         Ok(Self {
-            mmap,
+            mmap: std::sync::Arc::new(mmap),
             version,
             metadata,
             tensors,
@@ -322,9 +393,29 @@ impl GgufFile {
     /// Returns a slice to the raw bytes of a tensor, or `None` for an unknown tensor, a type whose layout this reader
     /// does not know or a payload that does not lie inside the file.
     pub fn get_tensor_data(&self, name: &str) -> Option<&[u8]> {
-        let tensor = self.tensors.get(name)?;
+        let data = self.mmap.get(self.tensor_range(name)?)?;
+        self.mark_tensor_read(name);
+        Some(data)
+    }
+
+    /// Retains access to a tensor's bytes after the GGUF reader is dropped.
+    pub fn map_tensor(&self, name: &str) -> Option<MappedTensor> {
+        let range = self.tensor_range(name)?;
+        self.mmap.get(range.clone())?;
+        self.mark_tensor_read(name);
+        Some(MappedTensor { mmap: self.mmap.clone(), range })
+    }
+
+    fn mark_tensor_read(&self, name: &str) {
         if let Ok(mut log) = self.read_log.lock() {
             log.insert(name.to_string());
+        }
+    }
+
+    fn tensor_range(&self, name: &str) -> Option<std::ops::Range<usize>> {
+        let tensor = self.tensors.get(name)?;
+        if tensor.is_sasori_tq3p {
+            return None;
         }
         if !matches!(
             tensor.tensor_type,
@@ -333,18 +424,29 @@ impl GgufFile {
                 | GGML_TYPE_BF16
                 | GGML_TYPE_Q4_0
                 | GGML_TYPE_Q4_1
+                | GGML_TYPE_Q5_0
                 | GGML_TYPE_Q8_0
+                | GGML_TYPE_Q2_K
+                | GGML_TYPE_Q3_K
+                | GGML_TYPE_Q4_K
+                | GGML_TYPE_Q5_K
                 | GGML_TYPE_Q6_K
+                | GGML_TYPE_I8
                 | GGML_TYPE_I2_S
+                | GGML_TYPE_I2_V
+                | GGML_TYPE_I2_V_8
+                | GGML_TYPE_I1_V
+                | GGML_TYPE_I1_V_2
                 | GGML_TYPE_TQ1_0
                 | GGML_TYPE_TQ2_0
                 | GGML_TYPE_Q2_0
+                | GGML_TYPE_PTQ1_0
         ) {
             return None;
         }
         let start = self.data_start.checked_add(usize::try_from(tensor.offset).ok()?)?;
         let end = start.checked_add(tensor.byte_len()?)?;
-        self.mmap.get(start..end)
+        Some(start..end)
     }
 
     /// Stores a 32-bit float scale factor immediately after the packed weight payload:
@@ -353,7 +455,18 @@ impl GgufFile {
         let tensor = self.tensors.get(name)?;
         if matches!(tensor.tensor_type, GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0) {
             // TQ formats carry a scale in every block instead of one trailing tensor scale.
-            return crate::decoders::uniform_block_scale(tensor.tensor_type, self.get_tensor_data(name)?);
+            // Probing the scales must leave the tensor unread for the loader's unused-weight check.
+            let data = self.mmap.get(self.tensor_range(name)?)?;
+            return crate::decoders::uniform_block_scale(tensor.tensor_type, data);
+        }
+        if matches!(
+            tensor.tensor_type,
+            GGML_TYPE_I1_V | GGML_TYPE_I1_V_2 | GGML_TYPE_I2_V | GGML_TYPE_I2_V_8
+        ) && !tensor.is_sasori_tq3p
+        {
+            let scale_name = name.strip_suffix(".weight").map(|p| format!("{p}.scale"))?;
+            let vals = self.get_tensor_f32(&scale_name)?;
+            return (vals.len() == 1).then(|| vals[0]);
         }
         if tensor.tensor_type != GGML_TYPE_I2_S {
             return None;
@@ -433,9 +546,8 @@ impl GgufFile {
         }
     }
 
-    /// Names of the tensors whose data has never been requested through [`GgufFile::get_tensor_data`] (or the typed
-    /// accessors built on it), sorted. A loader calls this after loading to make sure that no tensor of the file was
-    /// silently ignored.
+    /// Names of the tensors whose data has never been obtained through [`GgufFile::get_tensor_data`],
+    /// [`GgufFile::map_tensor`] or a typed data accessor, sorted.
     pub fn unread_tensors(&self) -> Vec<String> {
         let log = self.read_log.lock().map(|l| l.clone()).unwrap_or_default();
         let mut v: Vec<String> = self.tensors.keys().filter(|n| !log.contains(*n)).cloned().collect();
@@ -549,6 +661,42 @@ fn detect_q2_0_block_size(infos: &mut [GgufTensorInfo], data_len: usize, alignme
         infos[i].block_size = Some(c.unwrap_or(fallback));
     }
     Ok(())
+}
+
+/// Distinguishes Sasori `TQ3P` tensors (198 bytes per 256 weights, no companion `.scale` tensor) from `vlut.cpp`
+/// `I2_V_8` tensors (64 bytes per 256 weights with a companion `.scale` tensor), both of which share GGML type ID 43.
+fn detect_type_43_variant(infos: &mut [GgufTensorInfo], data_len: usize, alignment: usize) {
+    if !infos.iter().any(|t| t.tensor_type == GGML_TYPE_I2_V_8) {
+        return;
+    }
+    let mut starts: Vec<u64> = infos.iter().map(|t| t.offset).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let names: HashSet<String> = infos.iter().map(|t| t.name.clone()).collect();
+    let slack = alignment.max(1);
+
+    for info in infos.iter_mut().filter(|t| t.tensor_type == GGML_TYPE_I2_V_8) {
+        let n = info.num_elements();
+        let next = starts.iter().copied().find(|&o| o > info.offset).map(|o| o as usize).unwrap_or(data_len);
+        let room = next.saturating_sub(info.offset as usize);
+        let fits_tq3p = n > 0
+            && n.is_multiple_of(256)
+            && (n / 256)
+                .checked_mul(198)
+                .is_some_and(|len| len <= room && room - len < slack);
+        let fits_i2v8 = info.shape.len() == 2
+            && info.shape[0].is_multiple_of(32)
+            && info.shape[1]
+                .checked_mul(info.shape[0] / 4)
+                .is_some_and(|len| len <= room && room - len < slack);
+        let has_scale = info
+            .name
+            .strip_suffix(".weight")
+            .is_some_and(|prefix| names.contains(&format!("{prefix}.scale")));
+        if fits_tq3p && (!fits_i2v8 || !has_scale) {
+            info.is_sasori_tq3p = true;
+        }
+    }
 }
 
 fn invalid(msg: String) -> Error {

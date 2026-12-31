@@ -23,6 +23,7 @@ pub mod attention;
 pub mod batch;
 pub mod config;
 pub(crate) mod dispatch;
+pub mod embedding;
 pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod gpu;
@@ -42,9 +43,10 @@ pub mod validate;
 pub mod verbosity;
 
 pub use config::{ActivationType, ModelArchitecture, ModelConfig, Numerics, RopeConfig, RopeMode};
+pub use embedding::{l2_normalize, pool_hidden_states, EmbeddingOptions, EmbeddingResult, PoolingType};
 pub use engine::{
     default_chat_stop_sequences, format_chat_prompt, BenchmarkReport, ChatMessage, FinishReason, GenerationOutcome,
-    GenerationStats, InferenceEngine,
+    GenerationStats, InferenceEngine, MtpStats,
 };
 pub use kv_cache::KVCache;
 pub use layer::{

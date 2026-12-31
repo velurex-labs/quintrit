@@ -23,13 +23,20 @@ pub(crate) struct ChatPrompt {
 pub(crate) struct ChatOptions<'a> {
     pub(crate) tools: &'a [ToolSpec],
     pub(crate) tool_choice: &'a ToolChoice,
+    pub(crate) parallel_tool_calls: bool,
     pub(crate) thinking_open: bool,
     pub(crate) reasoning_effort: ReasoningEffort,
 }
 
 impl Default for ChatOptions<'_> {
     fn default() -> Self {
-        Self { tools: &[], tool_choice: &ToolChoice::None, thinking_open: false, reasoning_effort: ReasoningEffort::None }
+        Self {
+            tools: &[],
+            tool_choice: &ToolChoice::None,
+            parallel_tool_calls: true,
+            thinking_open: false,
+            reasoning_effort: ReasoningEffort::None,
+        }
     }
 }
 
@@ -138,8 +145,10 @@ fn parse_message(index: usize, value: &Value, supports_tools: bool) -> Result<Hi
     };
 
     let content = match fields.get("content") {
-        // OpenAI allows `content: null` on assistant messages that carry tool calls.
-        None | Some(Value::Null) if role == "assistant" && !tool_calls.is_empty() => String::new(),
+        // OpenAI allows `content: null` on assistant messages that carry tool calls or reasoning content.
+        None | Some(Value::Null) if role == "assistant" && (!tool_calls.is_empty() || reasoning_content.is_some()) => {
+            String::new()
+        }
         other => parse_content(index, other)?,
     };
 
@@ -275,7 +284,14 @@ fn format_chatml_with_tools(
             if wrote_section {
                 prompt.push_str("\n\n");
             }
-            append_tools_section(&mut prompt, arch, dialect, active_tools, options.tool_choice);
+            append_tools_section(
+                &mut prompt,
+                arch,
+                dialect,
+                active_tools,
+                options.tool_choice,
+                options.parallel_tool_calls,
+            );
             wrote_section = true;
         }
         if !first_system.is_empty() {
@@ -369,6 +385,7 @@ fn append_tools_section(
     dialect: ToolDialect,
     tools: &[ToolSpec],
     tool_choice: &ToolChoice,
+    parallel_tool_calls: bool,
 ) {
     match dialect {
         ToolDialect::Xml => {
@@ -424,6 +441,9 @@ fn append_tools_section(
             prompt.push_str(&format!("\n\nYou MUST call the function '{name}' in your next reply."));
         }
         ToolChoice::None | ToolChoice::Auto => {}
+    }
+    if !parallel_tool_calls {
+        prompt.push_str("\n\nCall at most ONE function in your next reply.");
     }
 }
 
@@ -595,6 +615,7 @@ mod tests {
         let opts = ChatOptions {
             tools: &tools,
             tool_choice: &ToolChoice::Auto,
+            parallel_tool_calls: true,
             thinking_open: true,
             reasoning_effort: ReasoningEffort::XHigh,
         };
@@ -628,6 +649,7 @@ mod tests {
         let opts = ChatOptions {
             tools: &tools,
             tool_choice: &ToolChoice::Auto,
+            parallel_tool_calls: true,
             thinking_open: true,
             reasoning_effort: ReasoningEffort::Medium,
         };
@@ -656,6 +678,7 @@ mod tests {
         let opts = ChatOptions {
             tools: &tools,
             tool_choice: &ToolChoice::Auto,
+            parallel_tool_calls: true,
             thinking_open: false,
             reasoning_effort: ReasoningEffort::None,
         };

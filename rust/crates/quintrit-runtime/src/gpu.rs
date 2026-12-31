@@ -36,8 +36,9 @@ use quintrit_cuda::{
 use quintrit_format::decoders::get_ternary_decoder;
 use quintrit_format::transcoder::transcode_to_planar;
 use quintrit_format::{
-    GgufFile, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K,
-    GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GgufFile, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_I1_V, GGML_TYPE_I1_V_2, GGML_TYPE_I2_S,
+    GGML_TYPE_I2_V, GGML_TYPE_I2_V_8, GGML_TYPE_PTQ1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0,
+    GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 
 /// Context window of the GPU decoder when the caller does not choose one.
@@ -57,6 +58,19 @@ struct Scales {
     down: f32,
 }
 
+struct NormInWeights {
+    q: DeviceBuffer<u8>,
+    k: DeviceBuffer<u8>,
+    v: DeviceBuffer<u8>,
+    gate: DeviceBuffer<u8>,
+    up: DeviceBuffer<u8>,
+    q_norm_in: Option<DeviceBuffer<f32>>,
+    k_norm_in: Option<DeviceBuffer<f32>>,
+    v_norm_in: Option<DeviceBuffer<f32>>,
+    ffn_gate_norm_in: Option<DeviceBuffer<f32>>,
+    ffn_up_norm_in: Option<DeviceBuffer<f32>>,
+}
+
 struct GpuLayer {
     qkv: DeviceBuffer<u8>,
     o: DeviceBuffer<u8>,
@@ -70,6 +84,9 @@ struct GpuLayer {
     k_norm: Option<DeviceBuffer<f32>>,
     qkv_bias: Option<DeviceBuffer<f32>>,
     o_bias: Option<DeviceBuffer<f32>>,
+    norm_in: Option<NormInWeights>,
+    post_attention_norm: Option<DeviceBuffer<f32>>,
+    post_ffw_norm: Option<DeviceBuffer<f32>>,
     ws: Scales,
 }
 
@@ -81,6 +98,16 @@ pub(super) enum GpuHead {
     Q8(Q8Matrix),
     Q4_0(Q4_0Matrix),
     Q6K(Q6KMatrix),
+}
+
+struct NormInBuffers {
+    gate_raw: DeviceBuffer<i32>,
+    up_raw: DeviceBuffer<i32>,
+    gate_sum: DeviceBuffer<i32>,
+    up_sum: DeviceBuffer<i32>,
+    gate_scale: DeviceBuffer<f32>,
+    up_scale: DeviceBuffer<f32>,
+    tmp: DeviceBuffer<f32>,
 }
 
 struct Buffers {
@@ -104,6 +131,7 @@ struct Buffers {
     head_bsums: DeviceBuffer<i16>,
     logits: DeviceBuffer<f32>,
     pos: DeviceBuffer<i32>,
+    norm_in: Option<NormInBuffers>,
     attn_ws: Option<AttentionWorkspace>,
     fast_attn_ws: Option<FastAttentionWorkspace>,
 }
@@ -119,9 +147,13 @@ pub struct GpuModel {
     hybrid: Option<qwen35::HybridWeights>,
     /// The weights of a Nemotron-H model (`layers`, `out_norm` and `head` are placeholders then).
     nemotron: Option<nemotron::NemotronWeights>,
+    nemochonk: Option<crate::hybrid::nemochonk::cuda::Model>,
+    udream: Option<crate::hybrid::udream::cuda::Model>,
+    qwen3next: Option<crate::hybrid::qwen3next::cuda::Model>,
     out_norm: DeviceBuffer<f32>,
     head: Option<GpuHead>,
     cos_sin: DeviceBuffer<f32>,
+    cos_sin_swa: Option<DeviceBuffer<f32>>,
     gemv: Gemv,
     layer: LayerKernels,
     q2_k: BlockScaledKernels,
@@ -148,6 +180,9 @@ pub struct GpuModel {
 
 /// One sequence on the GPU: a KV cache, the buffers of a token and the CUDA graph that replays it. Used by one thread at a time.
 pub struct GpuSession {
+    nemochonk: Option<crate::hybrid::nemochonk::cuda::Session>,
+    udream: Option<crate::hybrid::udream::cuda::Session>,
+    qwen3next: Option<crate::hybrid::qwen3next::cuda::Session>,
     // The graph is declared first so that it is destroyed before the buffers it refers to.
     graph: Option<GraphExec>,
     /// The graph of a token without the head (see [`GpuSession::prefill`]).
@@ -196,6 +231,18 @@ pub(super) fn check_gpu_table_type(gguf: &GgufFile, name: &str, hidden: usize) -
         GGML_TYPE_Q2_0 => {
             if !hidden.is_multiple_of(64) {
                 return Err(format!("the hidden size ({hidden}) must be a multiple of 64 for Q2_0 '{name}'"));
+            }
+            Ok(())
+        }
+        GGML_TYPE_PTQ1_0 => {
+            if !hidden.is_multiple_of(128) {
+                return Err(format!("the hidden size ({hidden}) must be a multiple of 128 for PTQ1_0 '{name}'"));
+            }
+            Ok(())
+        }
+        GGML_TYPE_Q4_K if name == "token_embd.weight" && gguf.tensors.contains_key("output.weight") => {
+            if !hidden.is_multiple_of(256) {
+                return Err(format!("the hidden size ({hidden}) must be a multiple of 256 for Q4_K '{name}'"));
             }
             Ok(())
         }
@@ -291,7 +338,7 @@ pub(super) fn load_gpu_head(device: &Device, gguf: &GgufFile, name: &str, vocab:
             let host: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             Ok(GpuHead::Bf16(device.upload(&host).map_err(err)?))
         }
-        GGML_TYPE_Q2_0 => {
+        GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0 => {
             let (packed, scales) = q2::q2_tensor(gguf, name, vocab, hidden)?;
             Ok(GpuHead::Q2(BlockScaledMatrix::new(device, &packed, &scales, vocab, hidden).map_err(err)?))
         }
@@ -313,20 +360,7 @@ pub(super) fn load_gpu_head(device: &Device, gguf: &GgufFile, name: &str, vocab:
             }
             Ok(GpuHead::Q4_0(Q4_0Matrix::new(device, &qs, &scales, vocab, hidden).map_err(err)?))
         }
-        GGML_TYPE_Q6_K => {
-            let nb = vocab * (hidden / 256);
-            let mut ql = Vec::with_capacity(nb * 128);
-            let mut qh = Vec::with_capacity(nb * 64);
-            let mut scales = Vec::with_capacity(nb * 16);
-            let mut d = Vec::with_capacity(nb);
-            for b in data.chunks_exact(210) {
-                ql.extend_from_slice(&b[0..128]);
-                qh.extend_from_slice(&b[128..192]);
-                scales.extend(b[192..208].iter().map(|&v| v as i8));
-                d.push(u16::from_le_bytes([b[208], b[209]]));
-            }
-            Ok(GpuHead::Q6K(Q6KMatrix::new(device, &ql, &qh, &scales, &d, vocab, hidden).map_err(err)?))
-        }
+        GGML_TYPE_Q6_K => Ok(GpuHead::Q6K(Q6KMatrix::from_gguf(device, data, vocab, hidden).map_err(err)?)),
         other => Err(format!("output head '{name}' has unsupported tensor type {other}")),
     }
 }
@@ -370,7 +404,16 @@ fn planar(gguf: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<Plana
     if info.shape.len() != 2 || info.shape[0] != cols || info.shape[1] != rows {
         return Err(format!("tensor '{name}' has shape {:?}, expected [{cols}, {rows}]", info.shape));
     }
-    if !matches!(info.tensor_type, GGML_TYPE_I2_S | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0) {
+    if !matches!(
+        info.tensor_type,
+        GGML_TYPE_I2_S
+            | GGML_TYPE_TQ1_0
+            | GGML_TYPE_TQ2_0
+            | GGML_TYPE_I1_V
+            | GGML_TYPE_I1_V_2
+            | GGML_TYPE_I2_V
+            | GGML_TYPE_I2_V_8
+    ) {
         return Err("mixed-precision transformer block projections run on the CPU only".into());
     }
     let data = gguf.get_tensor_data(name).ok_or_else(|| format!("Failed to read tensor '{name}'"))?;
@@ -378,6 +421,13 @@ fn planar(gguf: &GgufFile, name: &str, rows: usize, cols: usize) -> Result<Plana
         Some(s) => s,
         None if matches!(info.tensor_type, GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0) => {
             return Err(format!("Tensor '{name}' has differing per-block scales, which a per-tensor weight scale cannot represent"));
+        }
+        None if matches!(
+            info.tensor_type,
+            GGML_TYPE_I1_V | GGML_TYPE_I1_V_2 | GGML_TYPE_I2_V | GGML_TYPE_I2_V_8
+        ) =>
+        {
+            return Err(format!("VLUT tensor '{name}' is missing its companion F32 '.scale' tensor"));
         }
         None => 1.0,
     };
@@ -396,6 +446,15 @@ impl GpuModel {
     /// Checks that the GPU decoder can run the model; the error says why not.
     pub fn check_supported(config: &ModelConfig, gguf: &GgufFile) -> Result<(), String> {
         use crate::config::ModelArchitecture::*;
+        if config.architecture == NemoChonk {
+            return crate::hybrid::nemochonk::validate(gguf, config);
+        }
+        if config.architecture == Udream {
+            return crate::hybrid::udream::validate(gguf, config);
+        }
+        if matches!(config.architecture, Qwen3Next | Qwen35Moe) {
+            return crate::hybrid::qwen3next::validate(gguf, config);
+        }
         if q2::is_block_scaled(gguf) {
             return match config.architecture {
                 Qwen35 => qwen35::check_supported(config, gguf),
@@ -406,8 +465,8 @@ impl GpuModel {
         if matches!(config.architecture, Qwen35 | NemotronHMoe) {
             return Err("hybrid and mixture-of-experts models run on the CPU only".into());
         }
-        if !matches!(config.head_dim, 32 | 64 | 128 | 256) {
-            return Err(format!("head dimension {} is not supported on the GPU (32, 64, 128 or 256)", config.head_dim));
+        if !(2..=256).contains(&config.head_dim) || !config.head_dim.is_multiple_of(2) {
+            return Err(format!("head dimension {} is not supported on the GPU (even 2..=256)", config.head_dim));
         }
         if config.num_attention_heads % config.num_key_value_heads != 0 {
             return Err("the number of query heads must be a multiple of the number of key-value heads".into());
@@ -419,7 +478,16 @@ impl GpuModel {
             for proj in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
                 let name = format!("blk.{l}.{proj}.weight");
                 if let Some(t) = gguf.tensors.get(&name) {
-                    if !matches!(t.tensor_type, GGML_TYPE_I2_S | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0) {
+                    if !matches!(
+                        t.tensor_type,
+                        GGML_TYPE_I2_S
+                            | GGML_TYPE_TQ1_0
+                            | GGML_TYPE_TQ2_0
+                            | GGML_TYPE_I1_V
+                            | GGML_TYPE_I1_V_2
+                            | GGML_TYPE_I2_V
+                            | GGML_TYPE_I2_V_8
+                    ) {
                         return Err("mixed-precision transformer block projections run on the CPU only".into());
                     }
                 }
@@ -459,10 +527,19 @@ impl GpuModel {
             let v = gguf.get_tensor_f32_cast(name).ok_or_else(|| format!("Missing {name}"))?;
             device.upload(&v).map_err(err)
         };
-        let block_scaled = q2::is_block_scaled(gguf);
+        let is_nemochonk = config.architecture == crate::config::ModelArchitecture::NemoChonk;
+        let is_udream = config.architecture == crate::config::ModelArchitecture::Udream;
+        let is_qwen3next = matches!(
+            config.architecture,
+            crate::config::ModelArchitecture::Qwen3Next | crate::config::ModelArchitecture::Qwen35Moe
+        );
+        let nemochonk = if is_nemochonk { Some(crate::hybrid::nemochonk::cuda::Model::load(gguf, config, &device)?) } else { None };
+        let udream = if is_udream { Some(crate::hybrid::udream::cuda::Model::load(gguf, config, &device)?) } else { None };
+        let qwen3next = if is_qwen3next { Some(crate::hybrid::qwen3next::cuda::Model::load(gguf, config, &device)?) } else { None };
+        let block_scaled = is_nemochonk || is_udream || is_qwen3next || q2::is_block_scaled(gguf);
         let hybrid_weights = if block_scaled && hybrid { Some(qwen35::load(gguf, config, &device)?) } else { None };
         let nemotron_weights = if block_scaled && nemotron_arch { Some(nemotron::load(gguf, config, &device)?) } else { None };
-        let q2_weights = if block_scaled && !hybrid && !nemotron_arch { Some(q2::load(gguf, config, &device)?) } else { None };
+        let q2_weights = if block_scaled && !hybrid && !nemotron_arch && !is_nemochonk && !is_udream && !is_qwen3next { Some(q2::load(gguf, config, &device)?) } else { None };
         let per_tensor_layers = if block_scaled { 0 } else { config.num_hidden_layers };
         let mut layers = Vec::with_capacity(per_tensor_layers);
         for l in 0..per_tensor_layers {
@@ -479,6 +556,38 @@ impl GpuModel {
             let row_bytes = quintrit_cuda::pack::row_bytes(hidden);
             let qkv_buf = device.upload(&stack_rows(&[&q.data, &k.data, &v.data])).map_err(err)?;
             let gate_up_buf = device.upload(&interleave_rows(&gate.data, &up.data, row_bytes)).map_err(err)?;
+            let attn_sub_norm = upload_opt_f32(&device, gguf, &name("attn_sub_norm"), q_dim)?
+                .or(upload_opt_f32(&device, gguf, &name("attn_output_norm_in"), q_dim)?);
+            let ffn_sub_norm = upload_opt_f32(&device, gguf, &name("ffn_sub_norm"), inter)?
+                .or(upload_opt_f32(&device, gguf, &name("ffn_down_norm_in"), inter)?);
+            let q_norm_in = upload_opt_f32(&device, gguf, &name("attn_q_norm_in"), hidden)?;
+            let k_norm_in = upload_opt_f32(&device, gguf, &name("attn_k_norm_in"), hidden)?;
+            let v_norm_in = upload_opt_f32(&device, gguf, &name("attn_v_norm_in"), hidden)?;
+            let ffn_gate_norm_in = upload_opt_f32(&device, gguf, &name("ffn_gate_norm_in"), hidden)?;
+            let ffn_up_norm_in = upload_opt_f32(&device, gguf, &name("ffn_up_norm_in"), hidden)?;
+            let has_norm_in = q_norm_in.is_some()
+                || k_norm_in.is_some()
+                || v_norm_in.is_some()
+                || ffn_gate_norm_in.is_some()
+                || ffn_up_norm_in.is_some();
+            let norm_in = if has_norm_in {
+                Some(NormInWeights {
+                    q: device.upload(&q.data).map_err(err)?,
+                    k: device.upload(&k.data).map_err(err)?,
+                    v: device.upload(&v.data).map_err(err)?,
+                    gate: device.upload(&gate.data).map_err(err)?,
+                    up: device.upload(&up.data).map_err(err)?,
+                    q_norm_in,
+                    k_norm_in,
+                    v_norm_in,
+                    ffn_gate_norm_in,
+                    ffn_up_norm_in,
+                })
+            } else {
+                None
+            };
+            let post_attention_norm = upload_opt_f32(&device, gguf, &name("post_attention_norm"), hidden)?;
+            let post_ffw_norm = upload_opt_f32(&device, gguf, &name("post_ffw_norm"), hidden)?;
             layers.push(GpuLayer {
                 qkv: qkv_buf,
                 o: device.upload(&o.data).map_err(err)?,
@@ -486,12 +595,15 @@ impl GpuModel {
                 down: device.upload(&down.data).map_err(err)?,
                 attn_norm: upload_f32(&name("attn_norm"))?,
                 ffn_norm: upload_f32(&name("ffn_norm"))?,
-                attn_sub_norm: upload_opt_f32(&device, gguf, &name("attn_sub_norm"), q_dim)?,
-                ffn_sub_norm: upload_opt_f32(&device, gguf, &name("ffn_sub_norm"), inter)?,
+                attn_sub_norm,
+                ffn_sub_norm,
                 q_norm: if config.qk_norm { Some(upload_f32(&name("attn_q_norm"))?) } else { None },
                 k_norm: if config.qk_norm { Some(upload_f32(&name("attn_k_norm"))?) } else { None },
                 qkv_bias: upload_qkv_bias(&device, gguf, l, q_dim, kv_dim)?,
                 o_bias: upload_opt_f32(&device, gguf, &format!("blk.{l}.attn_output.bias"), hidden)?,
+                norm_in,
+                post_attention_norm,
+                post_ffw_norm,
                 ws: Scales { q: q.scale, k: k.scale, v: v.scale, o: o.scale, gate: gate.scale, up: up.scale, down: down.scale },
             });
         }
@@ -518,8 +630,13 @@ impl GpuModel {
             (out_norm, Some(head))
         };
         let active_head = q2_weights.as_ref().map(|w| &w.head).or(head.as_ref());
-        let hy_k = if matches!(active_head, Some(GpuHead::Bf16(_))) { Some(HybridKernels::new(&device).map_err(err)?) } else { None };
-        let nem_k = if matches!(active_head, Some(GpuHead::Q8(_))) { Some(NemotronKernels::new(&device).map_err(err)?) } else { None };
+        let q2_has_had = q2_weights.as_ref().is_some_and(|w| w.has_hadamard);
+        let hy_k = if matches!(active_head, Some(GpuHead::Bf16(_))) || q2_has_had {
+            Some(HybridKernels::new(&device).map_err(err)?)
+        } else {
+            None
+        };
+        let nem_k = if matches!(active_head, Some(GpuHead::Q8(_))) || config.num_nextn_predict_layers > 0 { Some(NemotronKernels::new(&device).map_err(err)?) } else { None };
         let q2_k = BlockScaledKernels::new(&device).map_err(err)?;
         let quant_k = QuantKernels::new(&device).map_err(err)?;
 
@@ -536,10 +653,25 @@ impl GpuModel {
         }
         table.push(0.0);
         let cos_sin = device.upload(&table).map_err(err)?;
+        let has_swa = (0..config.num_hidden_layers).any(|l| config.is_sliding_window_layer(l));
+        let cos_sin_swa = if !nemotron_arch && has_swa {
+            let swa_idx = (0..config.num_hidden_layers).find(|&l| config.is_sliding_window_layer(l)).unwrap();
+            let rope_swa = config.layer_rope(swa_idx);
+            let mut swa_table = Vec::with_capacity(context * rope_dims + 1);
+            for p in 0..context {
+                rope_cache(p, &rope_swa, &mut c);
+                swa_table.extend_from_slice(&c);
+            }
+            swa_table.push(0.0);
+            Some(device.upload(&swa_table).map_err(err)?)
+        } else {
+            None
+        };
 
         let (fast_attn, fast_q2, fast_prefill_q2, fast_hybrid) = if mode == GpuMode::Fast {
             let need_fast_hy = hybrid_weights.is_some()
                 || nemotron_weights.is_some()
+                || q2_has_had
                 || matches!(active_head, Some(GpuHead::Bf16(_)) | Some(GpuHead::Q8(_)));
             (
                 Some(FastAttentionKernels::new(&device).map_err(err)?),
@@ -556,9 +688,13 @@ impl GpuModel {
             q2: q2_weights,
             hybrid: hybrid_weights,
             nemotron: nemotron_weights,
+            nemochonk,
+            udream,
+            qwen3next,
             out_norm,
             head,
             cos_sin,
+            cos_sin_swa,
             gemv,
             layer,
             q2_k,
@@ -578,7 +714,7 @@ impl GpuModel {
             rope_dims,
             context,
             attn_scale: 1.0 / (hd as f32).sqrt(),
-            use_graph: std::env::var("QUINTRIT_CUDA_GRAPH").map(|v| v != "0").unwrap_or(true),
+            use_graph: !is_nemochonk && !is_udream && !is_qwen3next && std::env::var("QUINTRIT_CUDA_GRAPH").map(|v| v != "0").unwrap_or(true),
             mode,
         })
     }
@@ -596,6 +732,18 @@ impl GpuModel {
     /// The largest context window a session of this model can have (a multiple of 256, or the model's maximum below 256).
     pub fn max_context(&self) -> usize {
         self.context
+    }
+
+    pub(crate) fn nemochonk_embedding(&self) -> Option<crate::hybrid::HostEmbedding> {
+        self.nemochonk.as_ref().map(|model| model.embedding())
+    }
+
+    pub(crate) fn udream_embedding(&self) -> Option<crate::hybrid::HostEmbedding> {
+        self.udream.as_ref().map(|model| model.embedding())
+    }
+
+    pub(crate) fn qwen3next_embedding(&self) -> Option<crate::hybrid::HostEmbedding> {
+        self.qwen3next.as_ref().map(|model| model.embedding())
     }
 
     /// The configuration of the model.
@@ -634,17 +782,19 @@ impl GpuModel {
         let (q_dim, kv_dim) = (qh * hd, kvh * hd);
         let cache_elems = kvh * context * hd;
         let (mut k_cache, mut v_cache) = (Vec::new(), Vec::new());
-        // A hybrid model has a KV cache in its attention layers only.
+        // A hybrid model has a KV cache in its attention layers only; a looped transformer has one slot per logical layer.
         let cache_layers = match (&self.hybrid, &self.nemotron) {
             (Some(h), _) => h.attn_layers(),
             (_, Some(n)) => n.attn_layers(),
-            _ => config.num_hidden_layers,
+            _ if self.nemochonk.is_some() || self.udream.is_some() || self.qwen3next.is_some() => 0,
+            _ => config.logical_layers(),
         };
         for _ in 0..cache_layers {
             k_cache.push(device.alloc_zeroed::<u16>(cache_elems).map_err(err)?);
             v_cache.push(device.alloc_zeroed::<u16>(cache_elems).map_err(err)?);
         }
-        let need_qkv_f32 = self.layers.iter().any(|l| l.q_norm.is_some() || l.qkv_bias.is_some());
+        let need_qkv_f32 = self.layers.iter().any(|l| l.q_norm.is_some() || l.qkv_bias.is_some() || l.norm_in.is_some());
+        let need_norm_in = self.layers.iter().any(|l| l.norm_in.is_some() || l.post_attention_norm.is_some() || l.post_ffw_norm.is_some());
         let act_cols = hidden.max(q_dim);
         let buf = Buffers {
             h: device.alloc_zeroed(hidden).map_err(err)?,
@@ -667,6 +817,19 @@ impl GpuModel {
             head_bsums: device.alloc_zeroed((hidden / 256).max(1) * 16).map_err(err)?,
             logits: device.alloc_zeroed(config.vocab_size).map_err(err)?,
             pos: device.alloc_zeroed(1).map_err(err)?,
+            norm_in: if need_norm_in {
+                Some(NormInBuffers {
+                    gate_raw: device.alloc_zeroed(inter).map_err(err)?,
+                    up_raw: device.alloc_zeroed(inter).map_err(err)?,
+                    gate_sum: device.alloc_zeroed(1).map_err(err)?,
+                    up_sum: device.alloc_zeroed(1).map_err(err)?,
+                    gate_scale: device.alloc_zeroed(1).map_err(err)?,
+                    up_scale: device.alloc_zeroed(1).map_err(err)?,
+                    tmp: device.alloc_zeroed(hidden).map_err(err)?,
+                })
+            } else {
+                None
+            },
             attn_ws: if self.mode == GpuMode::Exact {
                 Some(AttentionWorkspace::new(device, config.num_attention_heads, config.head_dim).map_err(err)?)
             } else {
@@ -682,19 +845,28 @@ impl GpuModel {
             Some(w) => {
                 let has_attn_sub = w.layers.iter().any(|l| l.attn_sub_norm.is_some());
                 let has_ffn_sub = w.layers.iter().any(|l| l.ffn_sub_norm.is_some());
-                Some(q2::Q2Buffers::new(device, config, has_attn_sub, has_ffn_sub)?)
+                Some(q2::Q2Buffers::new(device, config, has_attn_sub, has_ffn_sub, w.has_hadamard)?)
             }
             None => None,
         };
         let hy = match &self.hybrid {
-            Some(w) => Some(qwen35::HybridBuffers::new(device, config, w)?),
+            Some(w) => Some(qwen35::HybridBuffers::new(device, config, w, context)?),
             None => None,
         };
         let nm = match &self.nemotron {
             Some(w) => Some(nemotron::NemotronBuffers::new(device, config, w)?),
             None => None,
         };
+        let nemochonk = self.nemochonk.as_ref()
+            .map(|w| w.new_session(device, config, context)).transpose()?;
+        let udream = self.udream.as_ref()
+            .map(|w| w.new_session(device, config, context)).transpose()?;
+        let qwen3next = self.qwen3next.as_ref()
+            .map(|w| w.new_session(device, context)).transpose()?;
         Ok(GpuSession {
+            nemochonk,
+            udream,
+            qwen3next,
             graph: None,
             graph_prefill: None,
             k_cache,
@@ -813,6 +985,9 @@ impl GpuSession {
     }
 
     fn time_graph(&mut self, blocks: usize, iterations: usize) -> Result<Vec<f64>, String> {
+        if self.model.nemochonk.is_some() || self.model.udream.is_some() || self.model.qwen3next.is_some() {
+            return Err("this decoder manages state on the host and has no whole-token CUDA graph to time".into());
+        }
         if !self.model.use_graph {
             return Err("timing needs the CUDA graph (QUINTRIT_CUDA_GRAPH is 0)".into());
         }
@@ -861,13 +1036,18 @@ impl GpuSession {
         let (qh, kvh) = (c.num_attention_heads, c.num_key_value_heads);
         let (q_dim, kv_dim) = (qh * hd, kvh * hd);
         let eps = c.rms_norm_eps;
+        let activation_id = match c.hidden_act {
+            ActivationType::Silu => 0i32,
+            ActivationType::Relu2 => 1i32,
+            ActivationType::Gelu => 2i32,
+        };
         let activation = match c.hidden_act {
             ActivationType::Silu => Activation::Silu,
             ActivationType::Relu2 => Activation::Relu2,
+            ActivationType::Gelu => Activation::Gelu,
         };
         let rows = q_dim + 2 * kv_dim;
         let n = self.model.layers.len();
-        let attn_layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len: self.context, max_len: self.context };
         let rope_cfg = {
             let rope = RopeConfig { freq_base: c.rope_theta, n_dims: c.rope.n_dims.min(hd), ..c.rope };
             rope.mode
@@ -881,9 +1061,49 @@ impl GpuSession {
             }
         };
         let pf_qkv = |l: usize| self.prefetch(&self.model.layers[l].qkv, rows, hidden);
-        rq(&b.h, Some(&self.model.layers[0].attn_norm), &b.act, &b.act_sum, hidden, None, pf_qkv(0))?;
+        if self.model.layers[0].norm_in.is_none() {
+            rq(&b.h, Some(&self.model.layers[0].attn_norm), &b.act, &b.act_sum, hidden, None, pf_qkv(0))?;
+        }
         for (l, w) in self.model.layers.iter().enumerate() {
-            if w.q_norm.is_some() || w.qkv_bias.is_some() {
+            let layer_cs = if c.is_sliding_window_layer(l) {
+                self.model.cos_sin_swa.as_ref().unwrap_or(&self.model.cos_sin)
+            } else {
+                &self.model.cos_sin
+            };
+            let attn_layout = AttentionLayout {
+                q_heads: qh,
+                kv_heads: kvh,
+                head_dim: hd,
+                cache_len: self.context,
+                max_len: self.context,
+                sliding_window: c.layer_sliding_window(l).unwrap_or(0),
+            };
+            if let Some(ni) = &w.norm_in {
+                let nb = b.norm_in.as_ref().expect("allocated for norm_in");
+                let qkv_f = b.qkv_f32.as_ref().expect("allocated for norm_in");
+                // Pre-attention RMSNorm into nb.tmp
+                self.model.q2_k.rms_norm_rows(st, &b.h, 0, &w.attn_norm, &nb.tmp, 0, 1, hidden, eps)?;
+                // Separate Q, K, V projections with per-projection norm_in
+                rq(&nb.tmp, ni.q_norm_in.as_ref(), &b.act, &b.act_sum, hidden, None, None)?;
+                self.model.gemv.plain(st, Role::Output, q_dim, hidden, &ni.q, &b.act, &b.act_sum, &b.qkv)?;
+                self.model.layer.post_scale_copy(st, &b.qkv, &b.act_sum, &b.act_scale, w.ws.q, qkv_f, 0, q_dim)?;
+                rq(&nb.tmp, ni.k_norm_in.as_ref(), &b.act, &b.act_sum, hidden, None, None)?;
+                self.model.gemv.plain(st, Role::Output, kv_dim, hidden, &ni.k, &b.act, &b.act_sum, &b.qkv)?;
+                self.model.layer.post_scale_copy(st, &b.qkv, &b.act_sum, &b.act_scale, w.ws.k, qkv_f, q_dim, kv_dim)?;
+                rq(&nb.tmp, ni.v_norm_in.as_ref(), &b.act, &b.act_sum, hidden, None, None)?;
+                self.model.gemv.plain(st, Role::Output, kv_dim, hidden, &ni.v, &b.act, &b.act_sum, &b.qkv)?;
+                self.model.layer.post_scale_copy(st, &b.qkv, &b.act_sum, &b.act_scale, w.ws.v, qkv_f, q_dim + kv_dim, kv_dim)?;
+                if let (Some(qn), Some(kn)) = (&w.q_norm, &w.k_norm) {
+                    self.model.q2_k.rms_norm_rows(st, qkv_f, 0, qn, qkv_f, 0, qh, hd, eps)?;
+                    self.model.q2_k.rms_norm_rows(st, qkv_f, q_dim, kn, qkv_f, q_dim, kvh, hd, eps)?;
+                }
+                let mode = match rope_cfg {
+                    RopeMode::Normal => GpuRopeMode::Interleaved,
+                    RopeMode::Neox => GpuRopeMode::HalfSplit,
+                };
+                let layout = RopeKvLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, rope_dims: self.model.rope_dims, mode, cache_len: self.context };
+                self.model.q2_k.rope_kv(st, layout, qkv_f, layer_cs, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
+            } else if w.q_norm.is_some() || w.qkv_bias.is_some() {
                 let cfg = self.model.gemv.profile().config(Role::QkvRope, rows as u32)?;
                 self.model.gemv.plain_with(st, &cfg, rows, hidden, &w.qkv, &b.act, &b.act_sum, &b.qkv)?;
                 let qkv_f = b.qkv_f32.as_ref().expect("allocated for qk_norm/qkv_bias");
@@ -897,13 +1117,13 @@ impl GpuSession {
                     RopeMode::Neox => GpuRopeMode::HalfSplit,
                 };
                 let layout = RopeKvLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, rope_dims: self.model.rope_dims, mode, cache_len: self.context };
-                self.model.q2_k.rope_kv(st, layout, qkv_f, &self.model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
+                self.model.q2_k.rope_kv(st, layout, qkv_f, layer_cs, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
             } else {
                 match rope_cfg {
                     RopeMode::Normal => {
                         let layout = RopeLayout { q_rows: q_dim, kv_rows: kv_dim, head_dim: hd, rope_dims: self.model.rope_dims, cache_len: self.context };
                         self.model.gemv.qkv_rope(
-                            st, layout, hidden, &w.qkv, &b.act, &b.act_sum, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), &self.model.cos_sin, &b.pos, &b.q,
+                            st, layout, hidden, &w.qkv, &b.act, &b.act_sum, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), layer_cs, &b.pos, &b.q,
                             &self.k_cache[l], &self.v_cache[l],
                         )?;
                     }
@@ -918,27 +1138,79 @@ impl GpuSession {
                             mode: GpuRopeMode::HalfSplit,
                             cache_len: self.context,
                         };
-                        self.model.layer.rope_kv(st, layout, &b.qkv, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), &self.model.cos_sin, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
+                        self.model.layer.rope_kv(st, layout, &b.qkv, &b.act_scale, (w.ws.q, w.ws.k, w.ws.v), layer_cs, &b.pos, &b.q, &self.k_cache[l], &self.v_cache[l])?;
                     }
                 }
             }
             self.enqueue_attention(attn_layout, c.numerics == Numerics::LlamaCpp, &self.k_cache[l], &self.v_cache[l], &b.q, &b.attn)?;
             rq(&b.attn, w.attn_sub_norm.as_ref(), &b.act, &b.act_sum, q_dim, None, self.prefetch(&w.o, hidden, q_dim))?;
             self.model.gemv.plain(st, Role::Output, hidden, q_dim, &w.o, &b.act, &b.act_sum, &b.o_out)?;
-            if let Some(ob) = &w.o_bias {
+            if let Some(post_attn) = &w.post_attention_norm {
+                let nb = b.norm_in.as_ref().expect("allocated for post_attention_norm");
+                self.model.layer.post_scale_copy(st, &b.o_out, &b.act_sum, &b.act_scale, w.ws.o, &nb.tmp, 0, hidden)?;
+                self.model.q2_k.rms_norm_rows(st, &nb.tmp, 0, post_attn, &b.xn, 0, 1, hidden, eps)?;
+                self.model.layer.add_f32_inplace(st, &b.h, &b.xn, hidden)?;
+                if w.norm_in.is_none() {
+                    rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, None, self.prefetch(&w.gate_up, 2 * inter, hidden))?;
+                }
+            } else if let Some(ob) = &w.o_bias {
                 self.model.quant_k.residual_add_bias(st, &b.h, &b.o_out, &b.act_scale, w.ws.o, ob, hidden, 1)?;
-                rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, None, self.prefetch(&w.gate_up, 2 * inter, hidden))?;
+                if w.norm_in.is_none() {
+                    rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, None, self.prefetch(&w.gate_up, 2 * inter, hidden))?;
+                }
+            } else if w.norm_in.is_some() {
+                self.model.layer.residual_add(st, &b.h, &b.o_out, &b.act_scale, w.ws.o, hidden)?;
             } else {
                 rq(&b.h, Some(&w.ffn_norm), &b.act, &b.act_sum, hidden, Some((&b.o_out, w.ws.o)), self.prefetch(&w.gate_up, 2 * inter, hidden))?;
             }
+            if let Some(ni) = &w.norm_in {
+                let nb = b.norm_in.as_ref().expect("allocated for norm_in");
+                self.model.q2_k.rms_norm_rows(st, &b.h, 0, &w.ffn_norm, &nb.tmp, 0, 1, hidden, eps)?;
+                if let Some(fk) = &self.model.fast_q2 {
+                    fk.rms_quant(st, &nb.tmp, ni.ffn_gate_norm_in.as_ref(), &b.act, &nb.gate_sum, &nb.gate_scale, hidden, eps, None, None)?;
+                } else {
+                    self.model.layer.rms_quant(st, &nb.tmp, ni.ffn_gate_norm_in.as_ref(), &b.act, &nb.gate_sum, &nb.gate_scale, hidden, eps, None, None)?;
+                }
+                self.model.gemv.plain(st, Role::Output, inter, hidden, &ni.gate, &b.act, &nb.gate_sum, &nb.gate_raw)?;
+                if let Some(fk) = &self.model.fast_q2 {
+                    fk.rms_quant(st, &nb.tmp, ni.ffn_up_norm_in.as_ref(), &b.act, &nb.up_sum, &nb.up_scale, hidden, eps, None, None)?;
+                } else {
+                    self.model.layer.rms_quant(st, &nb.tmp, ni.ffn_up_norm_in.as_ref(), &b.act, &nb.up_sum, &nb.up_scale, hidden, eps, None, None)?;
+                }
+                self.model.gemv.plain(st, Role::Output, inter, hidden, &ni.up, &b.act, &nb.up_sum, &nb.up_raw)?;
+                self.model.layer.post_scale_gated(
+                    st,
+                    &nb.gate_raw,
+                    &nb.gate_sum,
+                    &nb.gate_scale,
+                    w.ws.gate,
+                    &nb.up_raw,
+                    &nb.up_sum,
+                    &nb.up_scale,
+                    w.ws.up,
+                    activation_id,
+                    &b.v,
+                    inter,
+                )?;
+            } else {
+                let par = l & 1;
+                self.model.gemv.gated(st, 2 * inter, hidden, &w.gate_up, &b.act, &b.act_sum, &b.act_scale, (w.ws.gate, w.ws.up), activation, &b.v, &b.cells, par, &b.sum_ff)?;
+            }
             let par = l & 1;
-            self.model.gemv.gated(st, 2 * inter, hidden, &w.gate_up, &b.act, &b.act_sum, &b.act_scale, (w.ws.gate, w.ws.up), activation, &b.v, &b.cells, par, &b.sum_ff)?;
             match &w.ffn_sub_norm {
                 Some(sub) => rq(&b.v, Some(sub), &b.act_ff, &b.sum_ff, inter, None, self.prefetch(&w.down, hidden, inter))?,
                 None => self.model.layer.quant_cells(st, &b.v, &b.act_ff, &b.sum_ff, &b.act_scale, &b.cells, par, inter, self.prefetch(&w.down, hidden, inter))?,
             }
             self.model.gemv.plain(st, Role::Down, hidden, inter, &w.down, &b.act_ff, &b.sum_ff, &b.down_out)?;
-            if l + 1 < n {
+            if let Some(post_ffw) = &w.post_ffw_norm {
+                let nb = b.norm_in.as_ref().expect("allocated for post_ffw_norm");
+                self.model.layer.post_scale_copy(st, &b.down_out, &b.sum_ff, &b.act_scale, w.ws.down, &nb.tmp, 0, hidden)?;
+                self.model.q2_k.rms_norm_rows(st, &nb.tmp, 0, post_ffw, &b.xn, 0, 1, hidden, eps)?;
+                self.model.layer.add_f32_inplace(st, &b.h, &b.xn, hidden)?;
+                if l + 1 < n && self.model.layers[l + 1].norm_in.is_none() {
+                    rq(&b.h, Some(&self.model.layers[l + 1].attn_norm), &b.act, &b.act_sum, hidden, None, pf_qkv(l + 1))?;
+                }
+            } else if l + 1 < n && self.model.layers[l + 1].norm_in.is_none() {
                 rq(&b.h, Some(&self.model.layers[l + 1].attn_norm), &b.act, &b.act_sum, hidden, Some((&b.down_out, w.ws.down)), pf_qkv(l + 1))?;
             } else {
                 self.model.layer.residual_add(st, &b.h, &b.down_out, &b.act_scale, w.ws.down, hidden)?;
@@ -1065,6 +1337,57 @@ impl GpuSession {
         self.run(pos, None)
     }
 
+    /// Runs `embedding` (F32, `hidden_size` values) at position `pos` through all layers and the final RMSNorm,
+    /// skipping the vocabulary projection (`lm_head`), and writes the normalized hidden vector into `out`.
+    pub fn forward_hidden_normed(&mut self, embedding: &[f32], pos: usize, out: &mut [f32]) -> Result<(), String> {
+        let hidden = self.model.cfg.hidden_size;
+        let eps = self.model.cfg.rms_norm_eps;
+        if embedding.len() != hidden {
+            return Err(format!("embedding row has {} values, expected {hidden}", embedding.len()));
+        }
+        if out.len() != hidden {
+            return Err(format!("hidden output buffer has {} values, expected {hidden}", out.len()));
+        }
+        if pos >= self.context {
+            return Err(format!("position {pos} is outside the GPU context window of {} positions", self.context));
+        }
+        if let Some((model, session)) = self.model.nemochonk.as_ref().zip(self.nemochonk.as_mut()) {
+            return model.forward(session, pos, eps, embedding, None, Some(out));
+        }
+        if let Some((model, session)) = self.model.udream.as_ref().zip(self.udream.as_mut()) {
+            return model.forward(session, pos, eps, embedding, None, Some(out));
+        }
+        if let Some((model, session)) = self.model.qwen3next.as_ref().zip(self.qwen3next.as_mut()) {
+            return model.forward(session, pos, eps, embedding, None, Some(out));
+        }
+        if self.model.layers.is_empty() && self.model.q2.is_none() {
+            return Err("GPU forward_hidden_normed currently supports dense per-tensor and Q2_0 models only".into());
+        }
+        self.emb_pin.as_mut_slice().copy_from_slice(embedding);
+        self.pos_pin.as_mut_slice()[0] = pos as i32;
+        self.emb_pin.copy_to_device_async(&self.buf.h, hidden, &self.stream).map_err(err)?;
+        self.pos_pin.copy_to_device_async(&self.buf.pos, 1, &self.stream).map_err(err)?;
+        if let Some(w) = &self.model.clone().q2 {
+            self.enqueue_q2(false).map_err(err)?;
+            if let Some(fk) = &self.model.fast_q2 {
+                fk.rms_norm_rows(&self.stream, &self.buf.h, 0, &w.out_norm, &self.buf.xn, 0, 1, hidden, eps).map_err(err)?;
+            } else {
+                self.model.q2_k.rms_norm_rows(&self.stream, &self.buf.h, 0, &w.out_norm, &self.buf.xn, 0, 1, hidden, eps).map_err(err)?;
+            }
+        } else {
+            self.enqueue(false).map_err(err)?;
+            if let Some(fk) = &self.model.fast_q2 {
+                fk.final_norm(&self.stream, &self.buf.h, &self.model.out_norm, &self.buf.xn, hidden, eps).map_err(err)?;
+            } else {
+                self.model.layer.final_norm(&self.stream, &self.buf.h, &self.model.out_norm, &self.buf.xn, hidden, eps).map_err(err)?;
+            }
+        }
+        self.logits_pin.copy_from_device_async(&self.buf.xn, hidden, &self.stream).map_err(err)?;
+        self.stream.synchronize().map_err(err)?;
+        out.copy_from_slice(&self.logits_pin.as_slice()[..hidden]);
+        Ok(())
+    }
+
     /// Runs the token whose embedding is in `emb_pin`; with `logits` `None` the token is run without the head and the host does not wait for a result
     /// beyond the end of the work (the pinned input buffers are reused by the next token).
     fn run(&mut self, pos: usize, logits: Option<&mut [f32]>) -> Result<(), String> {
@@ -1074,6 +1397,15 @@ impl GpuSession {
         }
         if logits.as_ref().is_some_and(|l| l.len() != self.model.cfg.vocab_size) {
             return Err("the logits buffer must match the vocabulary size".into());
+        }
+        if let Some((model, session)) = self.model.nemochonk.as_ref().zip(self.nemochonk.as_mut()) {
+            return model.forward(session, pos, self.model.cfg.rms_norm_eps, self.emb_pin.as_slice(), logits, None);
+        }
+        if let Some((model, session)) = self.model.udream.as_ref().zip(self.udream.as_mut()) {
+            return model.forward(session, pos, self.model.cfg.rms_norm_eps, self.emb_pin.as_slice(), logits, None);
+        }
+        if let Some((model, session)) = self.model.qwen3next.as_ref().zip(self.qwen3next.as_mut()) {
+            return model.forward(session, pos, self.model.cfg.rms_norm_eps, self.emb_pin.as_slice(), logits, None);
         }
         let head = logits.is_some();
         self.pos_pin.as_mut_slice()[0] = pos as i32;
@@ -1136,6 +1468,55 @@ impl GpuDecoder {
         Self::from_model(&Arc::new(GpuModel::load(gguf, config, ordinal, limit)?))
     }
 
+    /// Whether this GPU decoder has a Qwen3.5 MTP draft head.
+    pub fn has_mtp(&self) -> bool {
+        self.session.has_mtp()
+    }
+
+    /// See [`GpuSession::hybrid_forward_with_h`].
+    pub fn hybrid_forward_with_h(
+        &mut self,
+        embedding: &[f32],
+        pos: usize,
+        h_out: &mut [f32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        self.session.hybrid_forward_with_h(embedding, pos, h_out, logits)
+    }
+
+    /// See [`GpuSession::hybrid_mtp_step`].
+    pub fn hybrid_mtp_step(
+        &mut self,
+        embedding: &[f32],
+        h_prev: &[f32],
+        pos: usize,
+        h_out: &mut [f32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        self.session.hybrid_mtp_step(embedding, h_prev, pos, h_out, logits)
+    }
+
+    /// See [`GpuSession::hybrid_save_recurrent_snapshot`].
+    pub fn hybrid_save_recurrent_snapshot(&mut self) -> Result<(), String> {
+        self.session.hybrid_save_recurrent_snapshot()
+    }
+
+    /// See [`GpuSession::hybrid_restore_recurrent_snapshot`].
+    pub fn hybrid_restore_recurrent_snapshot(&mut self) -> Result<(), String> {
+        self.session.hybrid_restore_recurrent_snapshot()
+    }
+
+    /// See [`GpuSession::hybrid_verify_batch`].
+    pub fn hybrid_verify_batch(
+        &mut self,
+        embeddings: &[f32],
+        pos0: usize,
+        h_out: &mut [f32],
+        logits_out: &mut [Vec<f32>],
+    ) -> Result<(), String> {
+        self.session.hybrid_verify_batch(embeddings, pos0, h_out, logits_out)
+    }
+
     /// A decoder with a new session on an already loaded model.
     pub fn from_model(model: &Arc<GpuModel>) -> Result<GpuDecoder, String> {
         Ok(GpuDecoder { session: model.new_session(None)? })
@@ -1174,6 +1555,11 @@ impl GpuDecoder {
     /// See [`GpuSession::prefill_f32`].
     pub fn prefill_f32(&mut self, embedding: &[f32], pos: usize) -> Result<(), String> {
         self.session.prefill_f32(embedding, pos)
+    }
+
+    /// See [`GpuSession::forward_hidden_normed`].
+    pub fn forward_hidden_normed(&mut self, embedding: &[f32], pos: usize, out: &mut [f32]) -> Result<(), String> {
+        self.session.forward_hidden_normed(embedding, pos, out)
     }
 
     /// See [`GpuSession::batched_prefill_supported`].

@@ -23,6 +23,7 @@
 RMS_QUANT_NAT_ENTRY(12)  // cols <= 3072
 RMS_QUANT_NAT_ENTRY(16)  // cols <= 4096
 RMS_QUANT_NAT_ENTRY(28)  // cols <= 7168
+RMS_QUANT_NAT_ENTRY(36)  // cols <= 9216
 
 // Rotary embedding and KV append of T tokens, one block per token; token t is at position pos_dev[t]. qkv: [T][(q_heads + 2 * kv_heads) * head_dim] int32,
 // q_out: [T][q_heads * head_dim] F32. The positions of one launch are distinct, so the cache writes do not overlap.
@@ -45,10 +46,11 @@ extern "C" __global__ void __launch_bounds__(256) rope_kv_batch(const int* __res
 #define ATTENTION_BATCH_ENTRY(HD, SUFFIX, F32, NTH, ...)                                                                                            \
     extern "C" __global__ void __launch_bounds__(NTH, ##__VA_ARGS__) attention_batch_h##HD##SUFFIX(                                                 \
         const __half* __restrict__ K, const __half* __restrict__ V, const float* __restrict__ q, float* __restrict__ out, float* __restrict__ part, \
-        unsigned* __restrict__ arrivals, int gqa, int cache_len, float scale, const int* __restrict__ pos_dev, int l_chunk, int q_heads) {          \
+        unsigned* __restrict__ arrivals, int gqa, int cache_len, float scale, const int* __restrict__ pos_dev, int l_chunk, int q_heads,            \
+        int sliding_window) {                                                                                                                       \
         const size_t t = blockIdx.z;                                                                                                                \
         attention_body<HD, F32, NTH>(K, V, q + t * q_heads * HD, out + t * q_heads * HD, part + t * q_heads * ATTN_CHUNKS * (HD + 2),               \
-                                     arrivals + t * q_heads, gqa, cache_len, scale, pos_dev + t, l_chunk);                                          \
+                                     arrivals + t * q_heads, gqa, cache_len, scale, pos_dev + t, l_chunk, sliding_window);                          \
     }
 ATTENTION_BATCH_ENTRY(32, , false, NT, 2)
 ATTENTION_BATCH_ENTRY(64, , false, NT, 2)
@@ -58,6 +60,20 @@ ATTENTION_BATCH_ENTRY(32, _f32, true, NT, 2)
 ATTENTION_BATCH_ENTRY(64, _f32, true, NT, 2)
 ATTENTION_BATCH_ENTRY(128, _f32, true, 192)
 ATTENTION_BATCH_ENTRY(256, _f32, true, NT, 2)
+
+extern "C" __global__ void __launch_bounds__(NT) attention_batch_any(
+    const __half* __restrict__ K, const __half* __restrict__ V, const float* __restrict__ q, float* __restrict__ out,
+    int gqa, int hd, int cache_len, float scale, const int* __restrict__ pos_dev, int l_chunk, int q_heads, int sliding_window) {
+    const size_t t = blockIdx.z;
+    attention_any_body<false>(K, V, q + t * q_heads * hd, out + t * q_heads * hd, gqa, hd, cache_len, scale, pos_dev + t, l_chunk, sliding_window);
+}
+
+extern "C" __global__ void __launch_bounds__(NT) attention_batch_any_f32(
+    const __half* __restrict__ K, const __half* __restrict__ V, const float* __restrict__ q, float* __restrict__ out,
+    int gqa, int hd, int cache_len, float scale, const int* __restrict__ pos_dev, int l_chunk, int q_heads, int sliding_window) {
+    const size_t t = blockIdx.z;
+    attention_any_body<true>(K, V, q + t * q_heads * hd, out + t * q_heads * hd, gqa, hd, cache_len, scale, pos_dev + t, l_chunk, sliding_window);
+}
 
 // Gated activation of T tokens: gu [T][2 * inter] int32 (the projection result with the activation sum already subtracted; the rows alternate gate, up),
 // v [T][inter] = act(gate) * up with the post-scales (weight scale / act_scale[t]) of the gated epilogue of gemv.cu. Grid (ceil(inter / 256), T).
@@ -73,9 +89,63 @@ extern "C" __global__ void __launch_bounds__(256) gated_batch(const int* __restr
     float r;
     if (activation == 0) {
         r = ggml_silu(g) * u;
-    } else {
+    } else if (activation == 1) {
         const float p = g > 0.0f ? g : 0.0f;
         r = __fmul_rn(__fmul_rn(p, p), u);
+    } else {
+        float a;
+        if (g <= -10.0f) {
+            a = 0.0f;
+        } else if (g >= 10.0f) {
+            a = g;
+        } else {
+            const float x16 = __half2float(__float2half_rn(g));
+            const float y = 0.5f * x16 * (1.0f + tanhf(0.7978845608028654f * x16 * (1.0f + 0.044715f * x16 * x16)));
+            a = __half2float(__float2half_rn(y));
+        }
+        r = a * u;
     }
     v[t * inter + i] = r;
+}
+
+// Batched dequantization of `pf.gemm` int32 output (already centered by `act_sum`) into `dst[t * dst_stride + dst_off + i]`.
+// Grid (ceil(cols / 256), tokens).
+extern "C" __global__ void __launch_bounds__(256) post_scale_copy_batch(const int* __restrict__ raw, const float* __restrict__ act_scale, float ws,
+                                                                        float* __restrict__ dst, int dst_stride, int dst_off, int cols) {
+    const size_t t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const float ps = post_scale(ws, act_scale[t]);
+    dst[t * static_cast<size_t>(dst_stride) + dst_off + i] = static_cast<float>(raw[t * static_cast<size_t>(cols) + i]) * ps;
+}
+
+// Batched gated activation of separately projected gate/up `pf.gemm` outputs with independent `act_scale[t]`.
+// activation: 0 = SiLU (SwiGLU), 1 = squared ReLU, 2 = GGML_GELU_FP16 (GeGLU). Grid (ceil(inter / 256), tokens).
+extern "C" __global__ void __launch_bounds__(256) post_scale_gated_batch(const int* __restrict__ raw_gate, const float* __restrict__ scale_gate, float ws_gate,
+                                                                         const int* __restrict__ raw_up, const float* __restrict__ scale_up, float ws_up,
+                                                                         int activation, float* __restrict__ dst, int inter) {
+    const size_t t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= inter) return;
+    const size_t idx = t * static_cast<size_t>(inter) + i;
+    const float g = static_cast<float>(raw_gate[idx]) * post_scale(ws_gate, scale_gate[t]);
+    const float u = static_cast<float>(raw_up[idx]) * post_scale(ws_up, scale_up[t]);
+    float a;
+    if (activation == 0) {
+        a = ggml_silu(g);
+    } else if (activation == 1) {
+        const float p = g > 0.0f ? g : 0.0f;
+        a = __fmul_rn(p, p);
+    } else {
+        if (g <= -10.0f) {
+            a = 0.0f;
+        } else if (g >= 10.0f) {
+            a = g;
+        } else {
+            const float x16 = __half2float(__float2half_rn(g));
+            const float y = 0.5f * x16 * (1.0f + tanhf(0.7978845608028654f * x16 * (1.0f + 0.044715f * x16 * x16)));
+            a = __half2float(__float2half_rn(y));
+        }
+    }
+    dst[idx] = a * u;
 }

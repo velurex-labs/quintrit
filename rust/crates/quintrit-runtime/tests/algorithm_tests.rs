@@ -735,6 +735,13 @@ fn tiny_model_cfg(kind: TernaryKernelType, threads: usize, cfg: ModelConfig) -> 
                 gate_proj: tiny_layer_with(kind, i, h, s + 5, threads).0,
                 up_proj: tiny_layer_with(kind, i, h, s + 6, threads).0,
                 ffn_sub_norm: None,
+                ffn_gate_norm_in: None,
+                ffn_up_norm_in: None,
+                ffn_down_norm_in: None,
+                post_attention_norm: None,
+                post_ffw_norm: None,
+                ffn_gu_hadamard: None,
+                ffn_down_hadamard: None,
                 down_proj: tiny_layer_with(kind, h, i, s + 7, threads).0,
                 hidden_act: ActivationType::Silu,
                 rms_norm_eps: cfg.rms_norm_eps,
@@ -750,6 +757,8 @@ fn tiny_model_cfg(kind: TernaryKernelType, threads: usize, cfg: ModelConfig) -> 
         lm_head: None,
         lm_head_f16: None,
         embedding_layer: None,
+        emb_hadamard: None,
+        lm_head_hadamard: None,
         hybrid: None,
         token_embeddings: embeddings,
         blocks,
@@ -1220,6 +1229,13 @@ fn tiny_block_scaled_model(cfg: ModelConfig, threads: usize, q2_embedding: bool)
                 gate_proj: layer(&mut rng, i, h),
                 up_proj: layer(&mut rng, i, h),
                 ffn_sub_norm: None,
+                ffn_gate_norm_in: None,
+                ffn_up_norm_in: None,
+                ffn_down_norm_in: None,
+                post_attention_norm: None,
+                post_ffw_norm: None,
+                ffn_gu_hadamard: None,
+                ffn_down_hadamard: None,
                 down_proj: layer(&mut rng, h, i),
                 hidden_act: cfg.hidden_act,
                 rms_norm_eps: cfg.rms_norm_eps,
@@ -1235,7 +1251,18 @@ fn tiny_block_scaled_model(cfg: ModelConfig, threads: usize, q2_embedding: bool)
     };
     let lm_head = q2_embedding.then(|| layer(&mut rng, cfg.vocab_size, h));
     let output_norm = norm(&mut rng, h);
-    QuintritModel { output_norm, lm_head, lm_head_f16: None, embedding_layer, hybrid: None, token_embeddings, blocks, config: cfg }
+    QuintritModel {
+        output_norm,
+        lm_head,
+        lm_head_f16: None,
+        embedding_layer,
+        emb_hadamard: None,
+        lm_head_hadamard: None,
+        hybrid: None,
+        token_embeddings,
+        blocks,
+        config: cfg,
+    }
 }
 
 /// The batched pass (`prefill_batch`, in calls of the given lengths and then the rest) must leave the KV cache of the
@@ -1243,7 +1270,7 @@ fn tiny_block_scaled_model(cfg: ModelConfig, threads: usize, q2_embedding: bool)
 fn assert_batched_prefill_equals_the_token_pass(model: &QuintritModel, positions: usize, calls: &[usize], what: &str) {
     let cfg = &model.config;
     let tokens: Vec<u32> = (0..positions + 1).map(|p| ((p * 7 + 3) % cfg.vocab_size) as u32).collect();
-    let cache = || KVCache::new(cfg.num_hidden_layers, positions + 2, cfg.num_key_value_heads, cfg.head_dim);
+    let cache = || KVCache::new(cfg.logical_layers(), positions + 2, cfg.num_key_value_heads, cfg.head_dim);
     let mut reference = cache();
     let mut scratch = InferenceScratchpad::new(cfg, positions + 2);
     for (pos, &t) in tokens[..positions].iter().enumerate() {

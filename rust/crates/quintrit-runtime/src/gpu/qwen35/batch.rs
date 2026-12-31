@@ -11,8 +11,8 @@ use quintrit_cuda::{activation_pair_words, AttentionBatchWorkspace, FastPrefillQ
 pub(in crate::gpu) struct HybridBatchBuffers {
     /// Tokens that go through the layers together.
     pub(in crate::gpu) tokens: usize,
-    h: DeviceBuffer<f32>,
-    xn: DeviceBuffer<f32>,
+    pub(super) h: DeviceBuffer<f32>,
+    pub(super) xn: DeviceBuffer<f32>,
     mix: DeviceBuffer<f32>,
     t: DeviceBuffer<f32>,
     acts: Option<DeviceBuffer<u32>>,
@@ -179,6 +179,8 @@ impl GpuSession {
                 Some(fh) => fh.gemv_bf16(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
                 None => ph.gemv_bf16(st, tokens, m, src, out, out_off, out_stride, p.rows, p.cols),
             },
+            GWeights::Q8(_) => Err(quintrit_cuda::Error::Unsupported("Q8_0 projections are only used in the single-token MTP path".into())),
+            GWeights::Q4_0(_) => Err(quintrit_cuda::Error::Unsupported("Q4_0 projections are only used in the single-token MTP path".into())),
         }
     }
 
@@ -201,7 +203,7 @@ impl GpuSession {
             RopeMode::Normal => GpuRopeMode::Interleaved,
             RopeMode::Neox => GpuRopeMode::HalfSplit,
         };
-        let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: pos0 + tokens };
+        let attn_layout = AttentionLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, cache_len: self.context, max_len: pos0 + tokens, sliding_window: 0 };
         let rope_layout = RopeKvLayout { q_heads: nq, kv_heads: nkv, head_dim: hd, rope_dims: model.rope_dims, mode, cache_len: self.context };
         let start = pos0 == 0;
         let n = tokens * hidden;

@@ -41,8 +41,14 @@ fn architecture_name(a: ModelArchitecture) -> &'static str {
         ModelArchitecture::Llama => "llama",
         ModelArchitecture::Qwen2 => "qwen2",
         ModelArchitecture::Qwen3 => "qwen3",
+        ModelArchitecture::Gemma3 => "gemma3",
         ModelArchitecture::Qwen35 => "qwen35",
+        ModelArchitecture::Qwen35Moe => "qwen35moe",
+        ModelArchitecture::Qwen3Next => "qwen3next",
         ModelArchitecture::NemotronHMoe => "nemotron_h_moe",
+        ModelArchitecture::Nanbeige => "nanbeige",
+        ModelArchitecture::NemoChonk => "nemochonk",
+        ModelArchitecture::Udream => "udream",
     }
 }
 
@@ -677,7 +683,11 @@ impl PyModel {
         d.set_item("rms_norm_eps", c.rms_norm_eps)?;
         d.set_item("rope_theta", c.rope_theta)?;
         d.set_item("max_position_embeddings", c.max_position_embeddings)?;
-        d.set_item("hidden_act", match c.hidden_act { ActivationType::Relu2 => "relu2", ActivationType::Silu => "silu" })?;
+        d.set_item("hidden_act", match c.hidden_act {
+            ActivationType::Relu2 => "relu2",
+            ActivationType::Silu => "silu",
+            ActivationType::Gelu => "gelu",
+        })?;
         d.set_item("has_sub_norm", c.has_sub_norm)?;
         d.set_item("tie_word_embeddings", c.tie_word_embeddings)?;
         d.set_item("bos_token_id", c.bos_token_id)?;
@@ -788,6 +798,32 @@ impl PyModel {
     ) -> PyResult<String> {
         let prompt = self.format_chat(messages)?;
         self.generate(py, &prompt, max_tokens, temperature, top_k, top_p, seed, stop)
+    }
+
+    /// Pooled (and optionally L2-normalized) embedding vector (float32, shape `(hidden_size,)`) for `text`.
+    /// `pooling` is `"last"` (default), `"mean"`, or `"cls"`. Resets the model's context.
+    #[pyo3(signature = (text, pooling = "last", normalize = true))]
+    fn embed<'py>(
+        &self,
+        py: Python<'py>,
+        text: &str,
+        pooling: &str,
+        normalize: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f32>>> {
+        let pooling = quintrit_runtime::PoolingType::parse(pooling)
+            .map_err(|m| QError::new(Kind::InvalidArgument, m))?;
+        let text = text.to_string();
+        let out = py
+            .detach(|| -> QResult<Vec<f32>> {
+                let mut eng = self.shared.lock();
+                self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+                let res = guard("embed", || {
+                    eng.embed(&text, quintrit_runtime::EmbeddingOptions { pooling, normalize })
+                })?;
+                res.map(|r| r.embedding).map_err(|m| QError::new(Kind::Device, m))
+            })
+            .map_err(PyErr::from)?;
+        Ok(PyArray1::from_vec(py, out))
     }
 
     /// Next-token logits (float32, shape `(vocab_size,)`) after the prompt, given as text or as a list of token ids.

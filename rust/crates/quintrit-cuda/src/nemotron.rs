@@ -48,7 +48,7 @@ impl Q8Matrix {
 }
 
 /// The experts of a mixture-of-experts layer, stacked: `n` block-scaled matrices of `rows x cols` weights in the planar layout.
-pub struct BlockScaledExperts {
+pub struct BlockScaledExperts<const SCALE_SHIFT: usize = 6> {
     pub(crate) packed: DeviceBuffer<u8>,
     pub(crate) scales: DeviceBuffer<u16>,
     n: usize,
@@ -59,17 +59,32 @@ pub struct BlockScaledExperts {
 impl BlockScaledExperts {
     /// Uploads the experts: `packed` holds the matrices one after the other (`rows * row_bytes(cols)` bytes each), `scales_f16` their `rows * cols / 64` scales.
     pub fn new(device: &impl Upload, packed: &[u8], scales_f16: &[u16], n: usize, rows: usize, cols: usize) -> Result<BlockScaledExperts> {
-        if n == 0 || rows == 0 || cols == 0 || cols % SCALE_BLOCK != 0 || packed.len() != n * rows * row_bytes(cols) || scales_f16.len() != n * rows * (cols / SCALE_BLOCK) {
-            return Err(Error::InvalidArgument(format!("{n} experts of {rows} x {cols} weights do not match the given packed weights and scales")));
-        }
-        // The weights are regrouped like those of a `BlockScaledMatrix` (the experts are `n * rows` rows one after the other) but the rows are not padded: the experts are
-        // most of the device memory of the model.
-        Ok(BlockScaledExperts { packed: device.upload(&crate::q2::group_blocks(packed, n * rows, cols, false))?, scales: device.upload(scales_f16)?, n, rows, cols })
+        Self::upload(device, packed, scales_f16, n, rows, cols)
     }
 
     /// The bytes `n` experts of `rows x cols` weights take of an [`Arena`].
     pub fn arena_bytes(n: usize, rows: usize, cols: usize) -> usize {
         Arena::bytes_for(n * rows * row_bytes(cols)) + Arena::bytes_for(n * rows * (cols / SCALE_BLOCK) * 2)
+    }
+}
+
+impl BlockScaledExperts<7> {
+    /// Uploads PTQ1_0 experts with one F16 scale per 128 weights.
+    pub fn new_ptq1_0(device: &impl Upload, packed: &[u8], scales_f16: &[u16], n: usize, rows: usize, cols: usize) -> Result<Self> {
+        Self::upload(device, packed, scales_f16, n, rows, cols)
+    }
+}
+
+impl<const SCALE_SHIFT: usize> BlockScaledExperts<SCALE_SHIFT> {
+    fn upload(device: &impl Upload, packed: &[u8], scales_f16: &[u16], n: usize, rows: usize, cols: usize) -> Result<Self> {
+        let scale_block = 1 << SCALE_SHIFT;
+        if n == 0 || rows == 0 || cols == 0 || !cols.is_multiple_of(scale_block)
+            || packed.len() != n * rows * row_bytes(cols) || scales_f16.len() != n * rows * (cols / scale_block)
+        {
+            return Err(Error::InvalidArgument(format!("{n} experts of {rows} x {cols} weights do not match the given packed weights and scales")));
+        }
+        // Regroup the stacked rows for CUDA without adding padding between experts.
+        Ok(Self { packed: device.upload(&crate::q2::group_blocks(packed, n * rows, cols, false))?, scales: device.upload(scales_f16)?, n, rows, cols })
     }
 
     /// Number of experts.
@@ -136,6 +151,7 @@ pub struct NemotronKernels {
     route: Function,
     route_fast: Function,
     gemv_moe: Function,
+    gemv_moe_ptq1_0: Function,
     relu_sqr: Function,
     combine: Function,
 }
@@ -154,6 +170,7 @@ impl NemotronKernels {
             route: module.function("moe_route")?,
             route_fast: module.function("moe_route_fast")?,
             gemv_moe: module.function("gemv_q2_moe")?,
+            gemv_moe_ptq1_0: module.function("gemv_ptq1_0_moe")?,
             relu_sqr: module.function("relu_sqr")?,
             combine: module.function("moe_combine")?,
         })
@@ -333,10 +350,10 @@ impl NemotronKernels {
     /// The projection of the `n_used` selected experts: slot `s` multiplies the matrix of expert `chosen[s]` with the activations at `qs[s * qs_stride..]` /
     /// `d[s * d_stride..]` and writes `experts.rows()` values to `out[s * out_stride..]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn expert_gemv(
+    pub fn expert_gemv<const SCALE_SHIFT: usize>(
         &self,
         stream: &Stream,
-        experts: &BlockScaledExperts,
+        experts: &BlockScaledExperts<SCALE_SHIFT>,
         chosen: &DeviceBuffer<i32>,
         n_used: usize,
         qs: &DeviceBuffer<i8>,
@@ -346,6 +363,14 @@ impl NemotronKernels {
         out: &DeviceBuffer<f32>,
         out_stride: usize,
     ) -> Result<()> {
+        if n_used == 0 {
+            return Err(Error::InvalidArgument("expert GEMV needs at least one slot".into()));
+        }
+        let kernel = match SCALE_SHIFT {
+            6 => &self.gemv_moe,
+            7 => &self.gemv_moe_ptq1_0,
+            _ => return Err(Error::InvalidArgument("unsupported expert scale block size".into())),
+        };
         check_len(chosen, n_used, "chosen experts")?;
         check_len(qs, (n_used - 1) * qs_stride + experts.cols, "quantized activations")?;
         check_len(d, (n_used - 1) * d_stride + experts.cols / 32, "activation scales")?;
@@ -353,8 +378,8 @@ impl NemotronKernels {
         let mut a = Args::new();
         a.buf(&experts.packed).buf(&experts.scales).buf(qs).buf(d).buf(out).buf(chosen);
         a.push(experts.rows as i32).push(experts.cols as i32).push(qs_stride as i32).push(d_stride as i32).push(out_stride as i32);
-        // SAFETY: the arguments match `gemv_q2_moe`; the expert indices come from the router and are below `experts.experts()` (the caller's contract).
-        unsafe { self.gemv_moe.launch(stream, (experts.rows.div_ceil(32) as u32, n_used as u32, 1), (256, 1, 1), 0, &a) }
+        // SAFETY: both kernels have this argument layout. The router supplies indices below `experts.experts()`.
+        unsafe { kernel.launch(stream, (experts.rows.div_ceil(32) as u32, n_used as u32, 1), (256, 1, 1), 0, &a) }
     }
 
     /// `x[i] = max(x[i], 0)^2` for `n` values.

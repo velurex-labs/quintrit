@@ -63,9 +63,44 @@ More requests are in [`../../examples/server/`](../../examples/server/README.md)
 | `GET /v1/models` | The one model of the server. |
 | `POST /v1/chat/completions` | An answer to a conversation. |
 | `POST /v1/completions` | The continuation of a text, without any chat format. |
+| `POST /v1/embeddings` | Dense embedding vector(s) for one or more strings. |
 
-Both `POST` endpoints answer with one JSON object, or, with `"stream": true`, with server-sent events. The header
-`Content-Type: application/json` is required.
+The generation `POST` endpoints answer with one JSON object, or, with `"stream": true`, with server-sent events.
+`POST /v1/embeddings` returns a JSON list of float vectors. The header `Content-Type: application/json` is required.
+
+### Embeddings (`POST /v1/embeddings`)
+
+Extracts pooled hidden states without running the vocabulary projection (`lm_head`), so it works on CPU models with
+decoder-only architectures such as `BitNet-embedding-0.6B` (Qwen3-based SubLN), Qwen3, Falcon3, and LLaMA.
+
+```bash
+curl http://127.0.0.1:8080/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"input": ["What is ternary computing?", "Local offline RAG"], "pooling": "last", "normalize": true}'
+```
+
+| Field | Meaning |
+|---|---|
+| `input` | Required. A string or a non-empty array of strings. Token arrays are refused. |
+| `pooling` | Optional Quintrit extension: `"last"` (default, standard for causal decoder-only models), `"mean"`, or `"cls"`. |
+| `normalize` | Optional Quintrit extension: L2-normalize each output vector to unit length (default `true`). |
+| `encoding_format` | Optional. Only `"float"` (default) is supported. |
+| `dimensions` | Refused with status 400: the model's full `hidden_size` is returned. |
+| `model` | Accepted and ignored: responses report the server's model id. |
+
+Response:
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"object": "embedding", "embedding": [0.012, -0.034, "..."], "index": 0},
+    {"object": "embedding", "embedding": [-0.008, 0.021, "..."], "index": 1}
+  ],
+  "model": "bitnet-embedding-0.6b",
+  "usage": {"prompt_tokens": 14, "total_tokens": 14}
+}
+```
 
 ## Request fields
 

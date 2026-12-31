@@ -2,15 +2,16 @@
 
 use crate::backend::Backend;
 use crate::error::ApiError;
-use crate::request::GenerationRequest;
-use quintrit_runtime::{FinishReason, GenerationOutcome};
+use crate::request::{EmbeddingRequest, GenerationRequest};
+use quintrit_runtime::{EmbeddingResult, FinishReason, GenerationOutcome};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-/// What the worker tells the handler of a request. A request ends with [`Event::Finished`] or [`Event::Failed`].
+/// What the worker tells the handler of a request. A request ends with [`Event::Finished`], [`Event::Embedded`] or
+/// [`Event::Failed`].
 #[derive(Debug)]
 pub(crate) enum Event {
     /// The request has been accepted by the engine; from here on only the generation itself can fail.
@@ -18,12 +19,18 @@ pub(crate) enum Event {
     /// A piece of text of a streaming request.
     Text(String),
     Finished(GenerationOutcome),
+    Embedded(Vec<EmbeddingResult>),
     Failed(ApiError),
+}
+
+pub(crate) enum JobPayload {
+    Generate(GenerationRequest),
+    Embed(EmbeddingRequest),
 }
 
 struct Job {
     id: u64,
-    request: GenerationRequest,
+    payload: JobPayload,
     events: UnboundedSender<Event>,
     cancelled: Arc<AtomicBool>,
 }
@@ -75,6 +82,21 @@ impl Queue {
         self: &Arc<Self>,
         request: GenerationRequest,
     ) -> Result<(Ticket, UnboundedReceiver<Event>), ApiError> {
+        self.submit_payload(JobPayload::Generate(request))
+    }
+
+    /// Appends an embedding request, or refuses it when the queue is full or closed.
+    pub(crate) fn submit_embed(
+        self: &Arc<Self>,
+        request: EmbeddingRequest,
+    ) -> Result<(Ticket, UnboundedReceiver<Event>), ApiError> {
+        self.submit_payload(JobPayload::Embed(request))
+    }
+
+    fn submit_payload(
+        self: &Arc<Self>,
+        payload: JobPayload,
+    ) -> Result<(Ticket, UnboundedReceiver<Event>), ApiError> {
         let (events, receiver) = unbounded_channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut state = self.lock();
@@ -86,7 +108,7 @@ impl Queue {
         }
         let id = state.next_id;
         state.next_id += 1;
-        state.waiting.push_back(Job { id, request, events, cancelled: Arc::clone(&cancelled) });
+        state.waiting.push_back(Job { id, payload, events, cancelled: Arc::clone(&cancelled) });
         drop(state);
         self.ready.notify_one();
         Ok((Ticket { queue: Arc::clone(self), id, cancelled }, receiver))
@@ -176,7 +198,10 @@ fn run<B: Backend>(backend: &mut B, queue: &Queue, job: &Job) -> Option<Event> {
     if job.cancelled.load(Ordering::Relaxed) {
         return None;
     }
-    let request = &job.request;
+    let request = match &job.payload {
+        JobPayload::Generate(req) => req,
+        JobPayload::Embed(req) => return run_embed(backend, queue, job, req),
+    };
     let context = backend.context_length();
     let prompt_tokens = backend.prompt_token_count(&request.prompt);
     if prompt_tokens == 0 {
@@ -230,6 +255,56 @@ fn run<B: Backend>(backend: &mut B, queue: &Queue, job: &Job) -> Option<Event> {
     }
 }
 
+fn run_embed<B: Backend>(backend: &mut B, queue: &Queue, job: &Job, request: &EmbeddingRequest) -> Option<Event> {
+    let context = backend.context_length();
+    for text in &request.inputs {
+        let prompt_tokens = backend.prompt_token_count(text);
+        if prompt_tokens == 0 {
+            return Some(Event::Failed(ApiError::invalid("the input text has no tokens")));
+        }
+        if prompt_tokens > context {
+            return Some(Event::Failed(ApiError::bad_request(
+                "context_length_exceeded",
+                format!("the input has {prompt_tokens} tokens but the context window holds {context}"),
+            )));
+        }
+    }
+    if job.events.send(Event::Started).is_err() {
+        return None;
+    }
+    let started = Instant::now();
+    let mut results = Vec::with_capacity(request.inputs.len());
+    let mut total_tokens = 0usize;
+    for text in &request.inputs {
+        if job.cancelled.load(Ordering::Relaxed) || queue.shutting_down.load(Ordering::Relaxed) {
+            return if queue.shutting_down.load(Ordering::Relaxed) {
+                Some(Event::Failed(ApiError::shutting_down()))
+            } else {
+                None
+            };
+        }
+        match backend.embed(text, request.options) {
+            Ok(res) => {
+                total_tokens += res.prompt_tokens;
+                results.push(res);
+            }
+            Err(error) => {
+                eprintln!("request {}: embedding failed: {error}", job.id);
+                return Some(Event::Failed(ApiError::internal(format!("embedding failed: {error}"))));
+            }
+        }
+    }
+    eprintln!(
+        "request {}: {} embedding(s), {} prompt tokens, {:?}, {:.2} s",
+        job.id,
+        results.len(),
+        total_tokens,
+        request.options.pooling,
+        started.elapsed().as_secs_f64()
+    );
+    Some(Event::Embedded(results))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +321,7 @@ mod tests {
             thinking_open: false,
             tool_dialect: None,
             tools: Vec::new(),
+            parallel_tool_calls: true,
         }
     }
 

@@ -30,10 +30,15 @@ fn health_models_and_unknown_routes() {
     assert_eq!(card["owned_by"], "quintrit");
     assert!(card["created"].as_u64().unwrap() > 1_700_000_000);
 
+    let card_by_id = server.get("/v1/models/synthetic-model").ok();
+    assert_eq!(card_by_id["id"], "synthetic-model");
+    assert_eq!(card_by_id["object"], "model");
+    assert!(card_by_id.get("reasoning_efforts").is_none(), "non-reasoning arch should omit reasoning_efforts");
+
     for (method, path) in [
         ("GET", "/"),
         ("GET", "/v1/unknown"),
-        ("GET", "/v1/models/synthetic-model"),
+        ("GET", "/v1/models/other-model"),
         ("GET", "/v1/chat/completions"),
         ("POST", "/v1/models"),
         ("POST", "/completion"),

@@ -75,7 +75,7 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
             prompt.push_str("<|assistant|>\n");
             prompt
         }
-        ModelArchitecture::Qwen2 => {
+        ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3Next => {
             // ChatML without thinking block (Qwen2 / Qwen2.5).
             let mut prompt = String::new();
             for msg in messages {
@@ -93,7 +93,11 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
             prompt.push_str("<|im_start|>assistant\n");
             prompt
         }
-        ModelArchitecture::Qwen3 | ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe => {
+        ModelArchitecture::Qwen3
+        | ModelArchitecture::Qwen35
+        | ModelArchitecture::Qwen35Moe
+        | ModelArchitecture::NemotronHMoe
+        | ModelArchitecture::Nanbeige => {
             // ChatML, as in the chat template of the Qwen models; thinking is switched off with an empty block.
             let mut prompt = String::new();
             for msg in messages {
@@ -111,7 +115,7 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
             prompt.push_str("<|im_start|>assistant\n<think>\n\n</think>\n\n");
             prompt
         }
-        ModelArchitecture::BitNet => {
+        ModelArchitecture::BitNet | ModelArchitecture::Gemma3 => {
             let mut prompt = String::new();
             for msg in messages {
                 let role = match msg.role.trim().to_lowercase().as_str() {
@@ -125,6 +129,57 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
                 prompt.push_str("<|eot_id|>");
             }
             prompt.push_str("Assistant: ");
+            prompt
+        }
+        ModelArchitecture::NemoChonk => {
+            let mut prompt = String::new();
+            let messages = if let Some((system, rest)) = messages.split_first().filter(|(m, _)| m.role == "system") {
+                prompt.push_str("[SYSTEM_PROMPT]");
+                prompt.push_str(&system.content);
+                prompt.push_str("[/SYSTEM_PROMPT]");
+                rest
+            } else {
+                messages
+            };
+            prompt.push_str("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]");
+            for message in messages {
+                match message.role.as_str() {
+                    "user" => prompt.push_str(&format!("[INST]{}[/INST]", message.content)),
+                    "assistant" => prompt.push_str(&format!("{}</s>", message.content)),
+                    _ => {}
+                }
+            }
+            prompt
+        }
+        ModelArchitecture::Udream => {
+            let non_sys: Vec<_> = messages.iter().filter(|m| m.role != "system").collect();
+            if non_sys.len() == 1 && non_sys[0].role == "user" {
+                let trimmed = non_sys[0].content.trim_start();
+                if trimmed.starts_with("<doc>") || trimmed.starts_with("<dialog>") || trimmed.starts_with("<lang:") {
+                    return non_sys[0].content.clone();
+                }
+            }
+            let mut prompt = String::from("<doc><lang:uk>");
+            for msg in messages {
+                match msg.role.trim().to_lowercase().as_str() {
+                    "system" => {
+                        prompt.push_str("Інструкція: ");
+                        prompt.push_str(&msg.content);
+                        prompt.push('\n');
+                    }
+                    "assistant" => {
+                        prompt.push_str("Асистент: ");
+                        prompt.push_str(&msg.content);
+                        prompt.push('\n');
+                    }
+                    _ => {
+                        prompt.push_str("Користувач: ");
+                        prompt.push_str(&msg.content);
+                        prompt.push('\n');
+                    }
+                }
+            }
+            prompt.push_str("Асистент:");
             prompt
         }
         ModelArchitecture::Llama => {
@@ -167,7 +222,13 @@ pub fn format_chat_prompt(messages: &[ChatMessage], arch: ModelArchitecture) -> 
 /// ends a generation without being listed here.
 pub fn default_chat_stop_sequences(arch: ModelArchitecture) -> &'static [&'static str] {
     match arch {
-        ModelArchitecture::Qwen2 | ModelArchitecture::Qwen3 | ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe => {
+        ModelArchitecture::Qwen2
+        | ModelArchitecture::Qwen3
+        | ModelArchitecture::Qwen35
+        | ModelArchitecture::Qwen35Moe
+        | ModelArchitecture::Qwen3Next
+        | ModelArchitecture::NemotronHMoe
+        | ModelArchitecture::Nanbeige => {
             &["<|im_end|>", "<|im_start|>", "<|endoftext|>"]
         }
         ModelArchitecture::Falcon3 => &[
@@ -180,6 +241,9 @@ pub fn default_chat_stop_sequences(arch: ModelArchitecture) -> &'static [&'stati
             "User:",
         ],
         ModelArchitecture::BitNet => &["<|eot_id|>", "<|end_of_text|>"],
+        ModelArchitecture::Gemma3 => &["<end_of_turn>", "<eos>"],
+        ModelArchitecture::NemoChonk => &["[INST]", "</s>"],
+        ModelArchitecture::Udream => &["\nКористувач:", "Користувач:", "</doc>"],
         ModelArchitecture::Llama => &[
             "###",
             "\n###",
@@ -243,6 +307,12 @@ pub struct InferenceEngine {
     cached_reset_count: u64,
     /// Statistics of the last [`InferenceEngine::generate_streaming_with_stops`] call.
     last_generation: GenerationStats,
+    /// 1-layer KV cache for the CPU MTP / NextN draft head (`None` when the model has no MTP head or runs on the GPU).
+    mtp_kv_cache: Option<KVCache>,
+    /// Number of speculative tokens drafted per MTP round (0 disables MTP speculative decoding; default 3 when present).
+    mtp_draft_tokens: usize,
+    /// Speculative decoding telemetry of the last generation call.
+    last_mtp_stats: MtpStats,
     /// The decoder on the GPU, when the model was loaded with [`InferenceEngine::load_from_gguf_on_gpu`]; `kv_cache` is then only the bookkeeping of the
     /// positions (the keys and values live on the device).
     #[cfg(feature = "cuda")]
@@ -272,6 +342,28 @@ pub struct GenerationStats {
     /// Time from the end of the prompt to the end of the call (sampling, forward passes, decoding and the callback),
     /// in milliseconds.
     pub generation_ms: f64,
+}
+
+/// Multi-Token Prediction (MTP) speculative decoding statistics of the last generation call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MtpStats {
+    /// Number of speculative verify rounds executed.
+    pub rounds: usize,
+    /// Total draft tokens proposed by the MTP head.
+    pub drafted_tokens: usize,
+    /// Total draft tokens accepted by the trunk model.
+    pub accepted_tokens: usize,
+}
+
+impl MtpStats {
+    /// Acceptance rate (`accepted_tokens / drafted_tokens`), or `0.0` when no draft tokens were proposed.
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.drafted_tokens == 0 {
+            0.0
+        } else {
+            self.accepted_tokens as f64 / self.drafted_tokens as f64
+        }
+    }
 }
 
 /// Why a generation ended.
@@ -424,9 +516,15 @@ impl InferenceEngine {
             emb.embed(token, &mut row);
             return gpu.time_token_f32(&row, context - 1, blocks, iterations);
         }
-        if self.model.embedding_layer.is_some() {
+        let gemma_scale = (self.model.config.architecture == ModelArchitecture::Gemma3).then(|| (hidden as f32).sqrt());
+        if self.model.embedding_layer.is_some() || self.model.emb_hadamard.is_some() || gemma_scale.is_some() {
             let mut row = vec![0f32; hidden];
             self.model.embed_row_f32(token as u32, &mut row);
+            if let Some(s) = gemma_scale {
+                for v in &mut row {
+                    *v *= s;
+                }
+            }
             return gpu.time_token_f32(&row, context - 1, blocks, iterations);
         }
         let row = self.model.token_embeddings[token * hidden..(token + 1) * hidden].to_vec();
@@ -452,17 +550,28 @@ impl InferenceEngine {
         #[cfg(feature = "cuda")]
         if let Some(gpu) = self.gpu.as_mut() {
             let hidden = self.model.config.hidden_size;
+            let gemma_scale = (self.model.config.architecture == ModelArchitecture::Gemma3).then(|| (hidden as f32).sqrt());
             if let Some(emb) = &self.gpu_embedding {
                 if token_id as usize >= self.model.config.vocab_size {
                     return Err(format!("token {token_id} is outside the vocabulary"));
                 }
                 emb.embed(token_id as usize, &mut self.scratchpad.x[..hidden]);
+                if let Some(s) = gemma_scale {
+                    for v in &mut self.scratchpad.x[..hidden] {
+                        *v *= s;
+                    }
+                }
                 gpu.forward_f32(&self.scratchpad.x[..hidden], pos, logits)?;
-            } else if self.model.embedding_layer.is_some() {
+            } else if self.model.embedding_layer.is_some() || self.model.emb_hadamard.is_some() || gemma_scale.is_some() {
                 if token_id as usize >= self.model.config.vocab_size {
                     return Err(format!("token {token_id} is outside the vocabulary"));
                 }
                 self.model.embed_row_f32(token_id, &mut self.scratchpad.x[..hidden]);
+                if let Some(s) = gemma_scale {
+                    for v in &mut self.scratchpad.x[..hidden] {
+                        *v *= s;
+                    }
+                }
                 gpu.forward_f32(&self.scratchpad.x[..hidden], pos, logits)?;
             } else {
                 let off = token_id as usize * hidden;
@@ -490,11 +599,22 @@ impl InferenceEngine {
         #[cfg(feature = "cuda")]
         if let Some(gpu) = self.gpu.as_mut() {
             let hidden = self.model.config.hidden_size;
+            let gemma_scale = (self.model.config.architecture == ModelArchitecture::Gemma3).then(|| (hidden as f32).sqrt());
             if let Some(emb) = &self.gpu_embedding {
                 emb.embed(token_id as usize, &mut self.scratchpad.x[..hidden]);
+                if let Some(s) = gemma_scale {
+                    for v in &mut self.scratchpad.x[..hidden] {
+                        *v *= s;
+                    }
+                }
                 gpu.prefill_f32(&self.scratchpad.x[..hidden], pos)?;
-            } else if self.model.embedding_layer.is_some() {
+            } else if self.model.embedding_layer.is_some() || self.model.emb_hadamard.is_some() || gemma_scale.is_some() {
                 self.model.embed_row_f32(token_id, &mut self.scratchpad.x[..hidden]);
+                if let Some(s) = gemma_scale {
+                    for v in &mut self.scratchpad.x[..hidden] {
+                        *v *= s;
+                    }
+                }
                 gpu.prefill_f32(&self.scratchpad.x[..hidden], pos)?;
             } else {
                 let off = token_id as usize * hidden;
@@ -560,21 +680,32 @@ impl InferenceEngine {
                 if let Some(&token_id) = tokens.iter().find(|&&t| t as usize >= self.model.config.vocab_size) {
                     return Err(format!("token {token_id} is outside the vocabulary"));
                 }
-                // A hybrid model computes its embedding rows and a quantized/BF16 embedding model dequantizes them on the host (F32);
-                // F16 embeddings pass raw half-precision rows directly.
-                let host_f32_emb = self.model.embedding_layer.is_some();
+                let gemma_scale = (self.model.config.architecture == ModelArchitecture::Gemma3).then(|| (hidden as f32).sqrt());
+                // A hybrid model computes its embedding rows and a quantized/BF16 embedding model (or Gemma3, which scales
+                // embeddings by sqrt(hidden_size)) dequantizes them on the host (F32); F16 embeddings pass raw half-precision rows directly.
+                let host_f32_emb = self.model.embedding_layer.is_some() || self.model.emb_hadamard.is_some() || gemma_scale.is_some();
                 let (mut rows, mut rows_f32): (Vec<u16>, Vec<f32>) = (Vec::new(), Vec::new());
                 for chunk in tokens.chunks(gpu.prefill_chunk_len()) {
                     if let Some(emb) = &self.gpu_embedding {
                         rows_f32.resize(chunk.len() * hidden, 0.0);
                         for (row, &token_id) in rows_f32.chunks_exact_mut(hidden).zip(chunk) {
                             emb.embed(token_id as usize, row);
+                            if let Some(s) = gemma_scale {
+                                for v in row.iter_mut() {
+                                    *v *= s;
+                                }
+                            }
                         }
                         gpu.prefill_chunk_f32(&rows_f32, first_pos + done)?;
                     } else if host_f32_emb {
                         rows_f32.resize(chunk.len() * hidden, 0.0);
                         for (row, &token_id) in rows_f32.chunks_exact_mut(hidden).zip(chunk) {
                             self.model.embed_row_f32(token_id, row);
+                            if let Some(s) = gemma_scale {
+                                for v in row.iter_mut() {
+                                    *v *= s;
+                                }
+                            }
                         }
                         gpu.prefill_chunk_f32(&rows_f32, first_pos + done)?;
                     } else {
@@ -597,6 +728,16 @@ impl InferenceEngine {
             self.prefill_token(token_id, first_pos + i)?;
         }
         Ok(())
+    }
+
+    /// Like [`InferenceEngine::prefill_tokens`], but on the final transformer layer computes only K and V.
+    /// Intended for `PoolingType::Last` embedding extraction where only the final token's hidden state is read.
+    pub fn prefill_tokens_kv_only_last_layer(&mut self, tokens: &[u32], first_pos: usize) -> Result<(), String> {
+        if tokens.len() >= MIN_BATCHED_PREFILL && self.batched_prefill() {
+            self.model.prefill_batch_kv_only_last_layer(tokens, first_pos, &mut self.kv_cache, &mut self.batch_scratch);
+            return Ok(());
+        }
+        self.prefill_tokens(tokens, first_pos)
     }
 
     /// Runs the batched prompt pass of the CPU over the tokens it takes (all of them, or all but a last chunk of one
@@ -681,9 +822,23 @@ impl InferenceEngine {
                 let weights = std::sync::Arc::new(crate::gpu::GpuModel::load_with_mode(gguf, &config, ordinal, limit, mode)?);
                 progress!("    [{:.2?}] weights on {}", t0.elapsed(), weights.device_name());
                 // A block-scaled embedding stays on the host and is dequantized row by row, as the CPU path does; an F16 one is kept as it is.
-                let hybrid_gpu = matches!(config.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe);
+                let hybrid_gpu = matches!(
+                    config.architecture,
+                    ModelArchitecture::Qwen35
+                        | ModelArchitecture::Qwen35Moe
+                        | ModelArchitecture::Qwen3Next
+                        | ModelArchitecture::NemotronHMoe
+                        | ModelArchitecture::NemoChonk
+                        | ModelArchitecture::Udream
+                );
                 let (token_embeddings, embedding_layer) = if hybrid_gpu {
-                    gpu_embedding = Some(if config.architecture == ModelArchitecture::Qwen35 {
+                    gpu_embedding = Some(if let Some(embedding) = weights.nemochonk_embedding() {
+                        embedding
+                    } else if let Some(embedding) = weights.udream_embedding() {
+                        embedding
+                    } else if let Some(embedding) = weights.qwen3next_embedding() {
+                        embedding
+                    } else if config.architecture == ModelArchitecture::Qwen35 {
                         crate::hybrid::load_qwen35_embedding(gguf, &config, num_threads)?
                     } else {
                         crate::hybrid::load_nemotron_embedding(gguf, &config, num_threads)?
@@ -700,9 +855,12 @@ impl InferenceEngine {
                         }
                         Some(
                             quintrit_format::GGML_TYPE_Q2_0
+                            | quintrit_format::GGML_TYPE_PTQ1_0
                             | quintrit_format::GGML_TYPE_Q8_0
                             | quintrit_format::GGML_TYPE_Q4_0
                             | quintrit_format::GGML_TYPE_Q4_1
+                            | quintrit_format::GGML_TYPE_Q4_K
+                            | quintrit_format::GGML_TYPE_Q5_K
                             | quintrit_format::GGML_TYPE_Q6_K
                             | quintrit_format::GGML_TYPE_BF16,
                         ) => {
@@ -719,6 +877,11 @@ impl InferenceEngine {
                 // The cache of the engine is a placeholder (the keys and values live on the device); a hybrid model has a recurrent state, which a placeholder entry
                 // announces so that a prompt is reused only when it continues the cached sequence.
                 let kv = if hybrid_gpu { KVCache::try_new_hybrid(1, weights.max_context(), 1, 2, &[(1, 1)])? } else { KVCache::try_new(1, weights.max_context(), 1, 2)? };
+                let hadamard_spec = if hybrid_gpu { None } else { crate::hybrid::HadamardSpec::from_gguf(gguf)? };
+                let emb_hadamard = match &hadamard_spec {
+                    Some(spec) if spec.inverse.contains_key("token_embd.weight") => Some(spec.transform_for(config.hidden_size)?),
+                    _ => None,
+                };
                 let model = QuintritModel {
                     config: config.clone(),
                     token_embeddings,
@@ -727,6 +890,8 @@ impl InferenceEngine {
                     lm_head: None,
                     lm_head_f16: None,
                     embedding_layer,
+                    emb_hadamard,
+                    lm_head_hadamard: None,
                     hybrid: None,
                 };
                 if with_session {
@@ -740,12 +905,29 @@ impl InferenceEngine {
                 let _ = (ordinal, limit, with_session, mode);
                 return Err("this build has no GPU support (feature `cuda`)".to_string());
             }
-        } else if matches!(config.architecture, ModelArchitecture::Qwen35 | ModelArchitecture::NemotronHMoe) {
+        } else if matches!(
+            config.architecture,
+            ModelArchitecture::Qwen35
+                | ModelArchitecture::Qwen35Moe
+                | ModelArchitecture::Qwen3Next
+                | ModelArchitecture::NemotronHMoe
+                | ModelArchitecture::NemoChonk
+                | ModelArchitecture::Udream
+        ) {
             progress!("==> Loading hybrid layers ({:?})...", config.architecture);
             let output_norm = gguf
                 .get_tensor_f32_cast("output_norm.weight")
                 .ok_or_else(|| "Missing output_norm.weight tensor".to_string())?;
-            let (hybrid, kv) = if config.architecture == ModelArchitecture::Qwen35 {
+            let (hybrid, kv) = if config.architecture == ModelArchitecture::NemoChonk {
+                crate::hybrid::nemochonk::load(gguf, &config, num_threads)?
+            } else if config.architecture == ModelArchitecture::Udream {
+                crate::hybrid::udream::load(gguf, &config, num_threads)?
+            } else if matches!(
+                config.architecture,
+                ModelArchitecture::Qwen3Next | ModelArchitecture::Qwen35Moe
+            ) {
+                crate::hybrid::qwen3next::load(gguf, &config, num_threads)?
+            } else if config.architecture == ModelArchitecture::Qwen35 {
                 crate::hybrid::load_qwen35(gguf, &config, num_threads)?
             } else {
                 crate::hybrid::load_nemotron_h_moe(gguf, &config, num_threads)?
@@ -758,6 +940,8 @@ impl InferenceEngine {
                 lm_head: None,
                 lm_head_f16: None,
                 embedding_layer: None,
+                emb_hadamard: None,
+                lm_head_hadamard: None,
                 hybrid: Some(hybrid),
             };
             (model, kv)
@@ -773,9 +957,12 @@ impl InferenceEngine {
                 ),
                 Some(
                     quintrit_format::GGML_TYPE_Q2_0
+                    | quintrit_format::GGML_TYPE_PTQ1_0
                     | quintrit_format::GGML_TYPE_Q8_0
                     | quintrit_format::GGML_TYPE_Q4_0
                     | quintrit_format::GGML_TYPE_Q4_1
+                    | quintrit_format::GGML_TYPE_Q4_K
+                    | quintrit_format::GGML_TYPE_Q5_K
                     | quintrit_format::GGML_TYPE_Q6_K
                     | quintrit_format::GGML_TYPE_BF16,
                 ) => (
@@ -803,6 +990,19 @@ impl InferenceEngine {
             let q_dim = config.num_attention_heads * config.head_dim;
             let kv_dim = config.num_key_value_heads * config.head_dim;
 
+            let hadamard_spec = crate::hybrid::HadamardSpec::from_gguf(gguf)?;
+            let hadamard_for = |name: &str, width: usize| -> Result<Option<crate::hybrid::Hadamard>, String> {
+                match &hadamard_spec {
+                    Some(spec) if spec.weights.contains_key(name) => Ok(Some(spec.transform_for(width)?)),
+                    _ => Ok(None),
+                }
+            };
+            let emb_hadamard = match &hadamard_spec {
+                Some(spec) if spec.inverse.contains_key("token_embd.weight") => Some(spec.transform_for(config.hidden_size)?),
+                _ => None,
+            };
+
+            let per_block_tq = has_per_block_tq(gguf);
             for l in 0..config.num_hidden_layers {
                 let norm = |name: &str| -> Result<Vec<f32>, String> {
                     gguf.get_tensor_f32_cast(&format!("blk.{l}.{name}.weight"))
@@ -827,7 +1027,15 @@ impl InferenceEngine {
                 let ffn_sub_norm = opt_tensor("ffn_sub_norm.weight", config.intermediate_size)?;
 
                 let proj = |name: &str, rows: usize, cols: usize| {
-                    load_projection(gguf, &format!("blk.{l}.{name}.weight"), rows, cols, target_kernel, num_threads)
+                    load_projection_with_tq_mode(
+                        gguf,
+                        &format!("blk.{l}.{name}.weight"),
+                        rows,
+                        cols,
+                        target_kernel,
+                        num_threads,
+                        per_block_tq,
+                    )
                 };
                 let q_proj = proj("attn_q", q_dim, config.hidden_size)?;
                 let k_proj = proj("attn_k", kv_dim, config.hidden_size)?;
@@ -842,8 +1050,36 @@ impl InferenceEngine {
                 let v_bias = opt_tensor("attn_v.bias", kv_dim)?;
                 let o_bias = opt_tensor("attn_output.bias", config.hidden_size)?;
 
+                let q_norm_in = opt_tensor("attn_q_norm_in.weight", config.hidden_size)?;
+                let k_norm_in = opt_tensor("attn_k_norm_in.weight", config.hidden_size)?;
+                let v_norm_in = opt_tensor("attn_v_norm_in.weight", config.hidden_size)?;
+                let o_norm_in = opt_tensor("attn_output_norm_in.weight", q_dim)?;
+                let ffn_gate_norm_in = opt_tensor("ffn_gate_norm_in.weight", config.hidden_size)?;
+                let ffn_up_norm_in = opt_tensor("ffn_up_norm_in.weight", config.hidden_size)?;
+                let ffn_down_norm_in = opt_tensor("ffn_down_norm_in.weight", config.intermediate_size)?;
+                let post_attention_norm = opt_tensor("post_attention_norm.weight", config.hidden_size)?;
+                let post_ffw_norm = opt_tensor("post_ffw_norm.weight", config.hidden_size)?;
+
+                let q_had = hadamard_for(&format!("blk.{l}.attn_q.weight"), config.hidden_size)?;
+                let k_had = hadamard_for(&format!("blk.{l}.attn_k.weight"), config.hidden_size)?;
+                let v_had = hadamard_for(&format!("blk.{l}.attn_v.weight"), config.hidden_size)?;
+                if q_had.is_some() != k_had.is_some() || q_had.is_some() != v_had.is_some() {
+                    return Err(format!("blk.{l}: attn_q, attn_k, and attn_v have inconsistent Hadamard transforms"));
+                }
+                let o_had = hadamard_for(&format!("blk.{l}.attn_output.weight"), q_dim)?;
+                let gate_had = hadamard_for(&format!("blk.{l}.ffn_gate.weight"), config.hidden_size)?;
+                let up_had = hadamard_for(&format!("blk.{l}.ffn_up.weight"), config.hidden_size)?;
+                if gate_had.is_some() != up_had.is_some() {
+                    return Err(format!("blk.{l}: ffn_gate and ffn_up have inconsistent Hadamard transforms"));
+                }
+                let down_had = hadamard_for(&format!("blk.{l}.ffn_down.weight"), config.intermediate_size)?;
+
                 let mut attn_block = AttentionBlock::new(q_proj, k_proj, v_proj, o_proj, attn_sub_norm, &config)
-                    .with_biases(q_bias, k_bias, v_bias, o_bias);
+                    .with_biases(q_bias, k_bias, v_bias, o_bias)
+                    .with_norm_in(q_norm_in, k_norm_in, v_norm_in, o_norm_in)
+                    .with_hadamard(q_had, o_had)
+                    .with_rope(config.layer_rope(l))
+                    .with_sliding_window(config.layer_sliding_window(l));
                 if config.qk_norm {
                     attn_block = attn_block.with_qk_norm(norm("attn_q_norm")?, norm("attn_k_norm")?);
                 }
@@ -855,6 +1091,13 @@ impl InferenceEngine {
                     gate_proj,
                     up_proj,
                     ffn_sub_norm,
+                    ffn_gate_norm_in,
+                    ffn_up_norm_in,
+                    ffn_down_norm_in,
+                    post_attention_norm,
+                    post_ffw_norm,
+                    ffn_gu_hadamard: gate_had,
+                    ffn_down_hadamard: down_had,
                     down_proj,
                     hidden_act: config.hidden_act,
                     rms_norm_eps: config.rms_norm_eps,
@@ -877,12 +1120,19 @@ impl InferenceEngine {
                 ),
                 Some(
                     quintrit_format::GGML_TYPE_Q2_0
+                    | quintrit_format::GGML_TYPE_PTQ1_0
                     | quintrit_format::GGML_TYPE_Q8_0
                     | quintrit_format::GGML_TYPE_Q4_0
                     | quintrit_format::GGML_TYPE_Q4_1
+                    | quintrit_format::GGML_TYPE_Q4_K
+                    | quintrit_format::GGML_TYPE_Q5_K
                     | quintrit_format::GGML_TYPE_Q6_K
                     | quintrit_format::GGML_TYPE_BF16
                     | quintrit_format::GGML_TYPE_I2_S
+                    | quintrit_format::GGML_TYPE_I1_V
+                    | quintrit_format::GGML_TYPE_I1_V_2
+                    | quintrit_format::GGML_TYPE_I2_V
+                    | quintrit_format::GGML_TYPE_I2_V_8
                     | quintrit_format::GGML_TYPE_TQ1_0
                     | quintrit_format::GGML_TYPE_TQ2_0,
                 ) => (
@@ -893,6 +1143,13 @@ impl InferenceEngine {
                 None => (embedding_layer.clone(), None),
             };
 
+            let head_name = if gguf.tensors.contains_key("output.weight") {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let lm_head_hadamard = hadamard_for(head_name, config.hidden_size)?;
+
             let model = QuintritModel {
                 config: config.clone(),
                 token_embeddings,
@@ -901,14 +1158,17 @@ impl InferenceEngine {
                 lm_head,
                 lm_head_f16,
                 embedding_layer,
+                emb_hadamard,
+                lm_head_hadamard,
                 hybrid: None,
             };
 
             progress!("    [{:.2?}] output head loaded", t0.elapsed());
 
             // 6. Preallocate KV-Cache
-            progress!("==> Preallocating KV cache for {} tokens...", config.max_position_embeddings);
-            let kv_cache = model.new_kv_cache(model.max_context())?;
+            let max_ctx = model.max_context();
+            progress!("==> Preallocating KV cache for {} tokens...", max_ctx);
+            let kv_cache = model.new_kv_cache(max_ctx)?;
             (model, kv_cache)
         };
 
@@ -916,7 +1176,14 @@ impl InferenceEngine {
 
         // Every tensor of the file must have been used: a tensor that no loader reads is a feature this runtime does not
         // implement, and running the model without it would give wrong results.
-        let unread = gguf.unread_tensors();
+        let mtp_prefix = (config.architecture == ModelArchitecture::Qwen35Moe
+            && config.num_nextn_predict_layers > 0)
+            .then(|| format!("blk.{}.", config.num_hidden_layers));
+        let unread: Vec<String> = gguf
+            .unread_tensors()
+            .into_iter()
+            .filter(|name| mtp_prefix.as_deref().is_none_or(|p| !name.starts_with(p)))
+            .collect();
         if !unread.is_empty() {
             let shown: Vec<&str> = unread.iter().take(8).map(String::as_str).collect();
             return Err(format!(
@@ -928,7 +1195,13 @@ impl InferenceEngine {
         }
 
         let sampler = Sampler::new(SamplingConfig::default());
-        let scratchpad = crate::scratchpad::InferenceScratchpad::new(&config, if gpu_branch.is_some() { 1 } else { config.max_position_embeddings });
+        let scratchpad = crate::scratchpad::InferenceScratchpad::new(&config, if gpu_branch.is_some() { 1 } else { model.max_context() });
+        let mtp_kv_cache = match &model.hybrid {
+            Some(hy) => hy.new_mtp_kv_cache(&config, kv_cache.max_seq_len())?,
+            None => None,
+        };
+        let has_mtp = mtp_kv_cache.is_some() || config.num_nextn_predict_layers > 0;
+        let mtp_draft_tokens = if has_mtp { 3 } else { 0 };
         progress!("    [{:.2?}] scratchpad allocated", t0.elapsed());
         let load_duration = t0.elapsed();
         progress!("==> Model successfully loaded in {:.2?}", load_duration);
@@ -945,6 +1218,9 @@ impl InferenceEngine {
             cached_tokens: Vec::new(),
             cached_reset_count: 0,
             last_generation: GenerationStats::default(),
+            mtp_kv_cache,
+            mtp_draft_tokens,
+            last_mtp_stats: MtpStats::default(),
             #[cfg(feature = "cuda")]
             gpu,
             #[cfg(feature = "cuda")]
@@ -952,6 +1228,27 @@ impl InferenceEngine {
             #[cfg(feature = "cuda")]
             gpu_embedding,
         })
+    }
+
+    /// Whether the loaded model carries an MTP / NextN speculative draft head.
+    pub fn has_mtp(&self) -> bool {
+        self.model.config.num_nextn_predict_layers > 0
+    }
+
+    /// Configures how many speculative tokens the MTP head drafts per round (`0` disables speculative decoding and
+    /// runs the trunk token by token). Ignored when the model has no MTP head.
+    pub fn set_mtp_draft_tokens(&mut self, draft_tokens: usize) {
+        self.mtp_draft_tokens = if self.has_mtp() { draft_tokens } else { 0 };
+    }
+
+    /// Active number of MTP draft tokens per speculative round (`0` when disabled or unsupported).
+    pub fn mtp_draft_tokens(&self) -> usize {
+        self.mtp_draft_tokens
+    }
+
+    /// MTP speculative decoding statistics of the last generation call.
+    pub fn last_mtp_stats(&self) -> MtpStats {
+        self.last_mtp_stats
     }
 
     /// Dynamically updates the thread pool parallelism across all model layers.
@@ -1027,6 +1324,197 @@ impl InferenceEngine {
         self.encode_prompt(prompt).len()
     }
 
+    /// Computes a pooled (and optionally L2-normalized) embedding vector for `text` by running the
+    /// forward pass without the vocabulary projection (`lm_head`).
+    ///
+    /// Resets the KV cache so that subsequent calls to generation methods do not reuse stale state.
+    pub fn embed(
+        &mut self,
+        text: &str,
+        options: crate::embedding::EmbeddingOptions,
+    ) -> Result<crate::embedding::EmbeddingResult, String> {
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_none() && self.gpu_model.is_some() {
+            return Err("the model was loaded onto the GPU without a session; create a session from `gpu_model()`".to_string());
+        }
+        let tokens = self.encode_prompt(text);
+        if tokens.is_empty() {
+            return Err("the input text produced no tokens".to_string());
+        }
+        self.check_prompt(&tokens)?;
+        let hidden_size = self.model.config.hidden_size;
+
+        self.kv_cache.reset();
+        self.cached_tokens.clear();
+        self.cached_reset_count = self.kv_cache.reset_count();
+
+        let mut embedding = vec![0.0f32; hidden_size];
+        #[cfg(feature = "cuda")]
+        if let Some(gpu) = self.gpu.as_mut() {
+            let gemma_scale = if self.model.config.architecture == ModelArchitecture::Gemma3 {
+                Some((hidden_size as f32).sqrt())
+            } else {
+                None
+            };
+            let mut emb_row = vec![0.0f32; hidden_size];
+            let load_emb = |model: &QuintritModel, tok: u32, dst: &mut [f32]| {
+                if let Some(embedding) = &self.gpu_embedding {
+                    embedding.embed(tok as usize, dst);
+                } else {
+                    model.embed_row_f32(tok, dst);
+                }
+                if let Some(s) = gemma_scale {
+                    for v in dst.iter_mut() {
+                        *v *= s;
+                    }
+                }
+            };
+            match options.pooling {
+                crate::embedding::PoolingType::Last => {
+                    let (&last, head) = tokens.split_last().expect("tokens is non-empty");
+                    if head.len() > 1 && gpu.batched_prefill_supported() {
+                        let chunk_len = gpu.prefill_chunk_len();
+                        let mut chunk_buf = vec![0.0f32; head.len().min(chunk_len) * hidden_size];
+                        for (ci, chunk) in head.chunks(chunk_len).enumerate() {
+                            let buf = &mut chunk_buf[..chunk.len() * hidden_size];
+                            for (t, &tok) in chunk.iter().enumerate() {
+                                load_emb(&self.model, tok, &mut buf[t * hidden_size..(t + 1) * hidden_size]);
+                            }
+                            gpu.prefill_chunk_f32(buf, ci * chunk_len)?;
+                        }
+                    } else {
+                        for (pos, &tok) in head.iter().enumerate() {
+                            load_emb(&self.model, tok, &mut emb_row);
+                            gpu.prefill_f32(&emb_row, pos)?;
+                        }
+                    }
+                    load_emb(&self.model, last, &mut emb_row);
+                    gpu.forward_hidden_normed(&emb_row, head.len(), &mut embedding)?;
+                }
+                crate::embedding::PoolingType::Cls => {
+                    load_emb(&self.model, tokens[0], &mut emb_row);
+                    gpu.forward_hidden_normed(&emb_row, 0, &mut embedding)?;
+                }
+                crate::embedding::PoolingType::Mean => {
+                    let mut acc = vec![0.0f64; hidden_size];
+                    let mut row = vec![0.0f32; hidden_size];
+                    for (pos, &tok) in tokens.iter().enumerate() {
+                        load_emb(&self.model, tok, &mut emb_row);
+                        gpu.forward_hidden_normed(&emb_row, pos, &mut row)?;
+                        for (a, &v) in acc.iter_mut().zip(&row) {
+                            *a += v as f64;
+                        }
+                    }
+                    let inv = 1.0 / (tokens.len() as f64);
+                    for (out, a) in embedding.iter_mut().zip(acc) {
+                        *out = (a * inv) as f32;
+                    }
+                }
+            }
+            if options.normalize {
+                crate::embedding::l2_normalize(&mut embedding);
+            }
+            self.kv_cache.reset();
+            self.cached_reset_count = self.kv_cache.reset_count();
+            return Ok(crate::embedding::EmbeddingResult {
+                embedding,
+                prompt_tokens: tokens.len(),
+            });
+        }
+        match options.pooling {
+            crate::embedding::PoolingType::Last => {
+                let (&last, head) = tokens.split_last().expect("tokens is non-empty");
+                if !head.is_empty() {
+                    if head.len() >= MIN_BATCHED_PREFILL && self.batched_prefill() {
+                        self.model.prefill_batch_kv_only_last_layer(head, 0, &mut self.kv_cache, &mut self.batch_scratch);
+                    } else {
+                        self.prefill_tokens(head, 0).map_err(|e| self.abandon_cache(e))?;
+                    }
+                }
+                self.model.forward_hidden_normed(
+                    last,
+                    head.len(),
+                    &mut self.kv_cache,
+                    &mut self.scratchpad,
+                    &mut embedding,
+                );
+            }
+            crate::embedding::PoolingType::Cls => {
+                // Under causal attention, position 0 depends only on token 0.
+                self.model.forward_hidden_normed(
+                    tokens[0],
+                    0,
+                    &mut self.kv_cache,
+                    &mut self.scratchpad,
+                    &mut embedding,
+                );
+            }
+            crate::embedding::PoolingType::Mean => {
+                if tokens.len() > 1 && self.model.batched_prefill_supported() {
+                    let mut rows = vec![0.0f32; tokens.len() * hidden_size];
+                    self.model.forward_hidden_normed_batch(
+                        &tokens,
+                        0,
+                        &mut self.kv_cache,
+                        &mut self.batch_scratch,
+                        &mut rows,
+                    );
+                    embedding = crate::embedding::pool_hidden_states(
+                        &rows,
+                        tokens.len(),
+                        hidden_size,
+                        crate::embedding::PoolingType::Mean,
+                    )?;
+                } else {
+                    let mut acc = vec![0.0f64; hidden_size];
+                    let mut row = vec![0.0f32; hidden_size];
+                    for (pos, &token) in tokens.iter().enumerate() {
+                        self.model.forward_hidden_normed(
+                            token,
+                            pos,
+                            &mut self.kv_cache,
+                            &mut self.scratchpad,
+                            &mut row,
+                        );
+                        for (a, &v) in acc.iter_mut().zip(&row) {
+                            *a += v as f64;
+                        }
+                    }
+                    let inv = 1.0 / (tokens.len() as f64);
+                    for (out, a) in embedding.iter_mut().zip(acc) {
+                        *out = (a * inv) as f32;
+                    }
+                }
+            }
+        }
+
+        if options.normalize {
+            crate::embedding::l2_normalize(&mut embedding);
+        }
+
+        // Leave the cache clean so a subsequent generation cannot mistake these states for a prompt prefix.
+        self.kv_cache.reset();
+        self.cached_reset_count = self.kv_cache.reset_count();
+
+        Ok(crate::embedding::EmbeddingResult {
+            embedding,
+            prompt_tokens: tokens.len(),
+        })
+    }
+
+    /// Computes embeddings for a slice of input strings sequentially.
+    pub fn embed_batch(
+        &mut self,
+        texts: &[&str],
+        options: crate::embedding::EmbeddingOptions,
+    ) -> Result<Vec<crate::embedding::EmbeddingResult>, String> {
+        let mut results = Vec::with_capacity(texts.len());
+        for &text in texts {
+            results.push(self.embed(text, options)?);
+        }
+        Ok(results)
+    }
+
     /// The tokens of `prompt`, with BOS in front and EOS at the end when the model metadata requests them.
     fn encode_prompt(&self, prompt: &str) -> Vec<u32> {
         let mut tokens = self.tokenizer.encode(prompt);
@@ -1047,7 +1535,718 @@ impl InferenceEngine {
     /// Drops the cache after a failed forward pass, which may have left a position half written, and returns `error`.
     fn abandon_cache(&mut self, error: String) -> String {
         self.kv_cache.reset();
+        if let Some(mtp_kv) = &mut self.mtp_kv_cache {
+            mtp_kv.reset();
+        }
         error
+    }
+
+    /// Whether GPU MTP speculative decoding is active for this engine.
+    #[cfg(feature = "cuda")]
+    fn gpu_mtp_active(&self) -> bool {
+        self.mtp_draft_tokens > 0 && self.gpu.as_ref().is_some_and(|g| g.has_mtp())
+    }
+
+    /// Full MTP speculative decoding generation on an NVIDIA GPU for Qwen3.5 models with `nextn_predict_layers = 1`.
+    #[cfg(feature = "cuda")]
+    fn run_generation_gpu_mtp<F: FnMut(&str) -> bool>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        stop_sequences: &[&str],
+        interruptible: bool,
+        mut callback: F,
+    ) -> Result<GenerationOutcome, String> {
+        self.sampler = Sampler::new(sampling.clone());
+        self.last_generation = GenerationStats::default();
+        self.last_mtp_stats = MtpStats::default();
+
+        let prompt_tokens = self.encode_prompt(prompt);
+        if prompt_tokens.is_empty() {
+            return Ok(GenerationOutcome {
+                text: String::new(),
+                finish_reason: FinishReason::EndOfSequence,
+                stats: self.last_generation,
+            });
+        }
+        self.check_prompt(&prompt_tokens)?;
+        let ctx = self.kv_cache.max_seq_len();
+        let hidden = self.model.config.hidden_size;
+        let vocab = self.model.config.vocab_size;
+
+        let mut full_output = String::new();
+        let mut pending = String::new();
+        let mut decoder = StreamDecoder::new();
+        let mut finish_reason = FinishReason::MaxTokens;
+        let active_stops: Vec<&str> = stop_sequences.iter().copied().filter(|s| !s.is_empty()).collect();
+
+        let t_prompt = Instant::now();
+        self.kv_cache.reset();
+        self.cached_reset_count = self.kv_cache.reset_count();
+        self.cached_tokens.clear();
+
+        let mut pending_h = vec![0.0f32; hidden];
+        let mut logits = vec![0.0f32; vocab];
+        let mut emb_row = vec![0.0f32; hidden];
+        let mut h_tmp = vec![0.0f32; hidden];
+        let mut cancelled_in_prompt = false;
+
+        // 1. Prompt prefill: compute trunk h_nextn and populate MTP KV cache for positions 0..N.
+        for (pos, &tok) in prompt_tokens.iter().enumerate() {
+            if interruptible && !callback("") {
+                finish_reason = FinishReason::Cancelled;
+                cancelled_in_prompt = true;
+                break;
+            }
+            if let Some(emb) = &self.gpu_embedding {
+                emb.embed(tok as usize, &mut emb_row);
+            } else {
+                self.model.embed_row_f32(tok, &mut emb_row);
+            }
+            let is_last = pos + 1 == prompt_tokens.len();
+            self.gpu
+                .as_mut()
+                .expect("checked in gpu_mtp_active")
+                .hybrid_forward_with_h(&emb_row, pos, &mut h_tmp, if is_last { Some(&mut logits) } else { None })
+                .map_err(|e| self.abandon_cache(e))?;
+            // MTP catch-up at `pos` uses `pending_h` (zeros for pos 0, else trunk h at pos - 1).
+            let mut unused_h = vec![0.0f32; hidden];
+            self.gpu
+                .as_mut()
+                .expect("checked in gpu_mtp_active")
+                .hybrid_mtp_step(&emb_row, &pending_h, pos, &mut unused_h, None)
+                .map_err(|e| self.abandon_cache(e))?;
+            pending_h.copy_from_slice(&h_tmp);
+            self.kv_cache.mark_position(pos);
+            self.cached_tokens.push(tok);
+        }
+
+        let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1000.0;
+        let t_generation = Instant::now();
+        let mut generated_tokens = 0usize;
+        let mut mtp_stats = MtpStats::default();
+        let eos_id = self.tokenizer.eos_token_id();
+
+        let mut emit_token = |tok: u32,
+                              tokenizer: &QuintritTokenizer,
+                              decoder: &mut StreamDecoder,
+                              pending: &mut String,
+                              full_output: &mut String,
+                              generated_tokens: &mut usize,
+                              finish_reason: &mut FinishReason|
+         -> bool {
+            if Some(tok) == eos_id {
+                *finish_reason = FinishReason::EndOfSequence;
+                return false;
+            }
+            *generated_tokens += 1;
+            let piece = decoder.push(tokenizer, tok);
+            let mut asked = false;
+            let mut proceed = true;
+            let mut hand_over = |text: &str| {
+                asked = true;
+                proceed = callback(text);
+            };
+            if filter_stops(&piece, &active_stops, pending, full_output, &mut hand_over) {
+                *finish_reason = FinishReason::StopSequence;
+                return false;
+            }
+            if !asked {
+                proceed = callback("");
+            }
+            if !proceed {
+                *finish_reason = FinishReason::Cancelled;
+                return false;
+            }
+            if *generated_tokens >= max_tokens {
+                *finish_reason = FinishReason::MaxTokens;
+                return false;
+            }
+            true
+        };
+
+        // 2. Speculative generation loop on GPU
+        if !cancelled_in_prompt && max_tokens > 0 {
+            let mut current_tok = self.sampler.sample(&logits);
+            let mut current_pos = prompt_tokens.len();
+            let mut keep_going = emit_token(
+                current_tok,
+                &self.tokenizer,
+                &mut decoder,
+                &mut pending,
+                &mut full_output,
+                &mut generated_tokens,
+                &mut finish_reason,
+            );
+
+            let mut draft_logits = vec![0.0f32; vocab];
+            let mut h_in = vec![0.0f32; hidden];
+            let mut h_next = vec![0.0f32; hidden];
+
+            while keep_going {
+                if current_pos >= ctx {
+                    if generated_tokens < max_tokens {
+                        finish_reason = FinishReason::ContextFull;
+                    }
+                    break;
+                }
+                let remaining_tokens = max_tokens - generated_tokens;
+                let remaining_ctx = ctx - current_pos;
+                let n_draft = self
+                    .mtp_draft_tokens
+                    .min(remaining_ctx.saturating_sub(1))
+                    .min(remaining_tokens.saturating_sub(1));
+
+                if n_draft == 0 {
+                    if let Some(emb) = &self.gpu_embedding {
+                        emb.embed(current_tok as usize, &mut emb_row);
+                    } else {
+                        self.model.embed_row_f32(current_tok, &mut emb_row);
+                    }
+                    let gpu = self.gpu.as_mut().expect("checked");
+                    gpu.hybrid_forward_with_h(&emb_row, current_pos, &mut pending_h, Some(&mut logits))
+                        .map_err(|e| self.abandon_cache(e))?;
+                    self.kv_cache.mark_position(current_pos);
+                    self.cached_tokens.push(current_tok);
+                    current_pos += 1;
+
+                    current_tok = self.sampler.sample(&logits);
+                    keep_going = emit_token(
+                        current_tok,
+                        &self.tokenizer,
+                        &mut decoder,
+                        &mut pending,
+                        &mut full_output,
+                        &mut generated_tokens,
+                        &mut finish_reason,
+                    );
+                    continue;
+                }
+
+                // 2a. Draft phase on GPU
+                let greedy = self.sampler.is_greedy();
+                let mut draft_tokens = Vec::with_capacity(n_draft);
+                let mut draft_probs: Vec<Vec<f32>> = Vec::new();
+                h_in.copy_from_slice(&pending_h);
+                let mut d_tok = current_tok;
+                for d_idx in 0..n_draft {
+                    if let Some(emb) = &self.gpu_embedding {
+                        emb.embed(d_tok as usize, &mut emb_row);
+                    } else {
+                        self.model.embed_row_f32(d_tok, &mut emb_row);
+                    }
+                    let gpu = self.gpu.as_mut().expect("checked");
+                    gpu.hybrid_mtp_step(&emb_row, &h_in, current_pos + d_idx, &mut h_next, Some(&mut draft_logits))
+                        .map_err(|e| self.abandon_cache(e))?;
+                    let sampled = if greedy {
+                        self.sampler.sample(&draft_logits)
+                    } else {
+                        let q = self.sampler.distribution(&draft_logits);
+                        let s = self.sampler.sample_from_probs(&q);
+                        draft_probs.push(q);
+                        s
+                    };
+                    draft_tokens.push(sampled);
+                    d_tok = sampled;
+                    std::mem::swap(&mut h_in, &mut h_next);
+                    if Some(sampled) == eos_id {
+                        break;
+                    }
+                }
+
+                // 2b. Verify phase on GPU: snapshot recurrent states, run batched trunk on `[current_tok, draft_tokens...]`.
+                let k = draft_tokens.len();
+                let verify_len = k + 1;
+                let mut verify_emb = vec![0.0f32; verify_len * hidden];
+                if let Some(emb) = &self.gpu_embedding {
+                    emb.embed(current_tok as usize, &mut verify_emb[..hidden]);
+                    for (i, &dt) in draft_tokens.iter().enumerate() {
+                        emb.embed(dt as usize, &mut verify_emb[(i + 1) * hidden..(i + 2) * hidden]);
+                    }
+                } else {
+                    self.model.embed_row_f32(current_tok, &mut verify_emb[..hidden]);
+                    for (i, &dt) in draft_tokens.iter().enumerate() {
+                        self.model.embed_row_f32(dt, &mut verify_emb[(i + 1) * hidden..(i + 2) * hidden]);
+                    }
+                }
+                let mut verify_h = vec![0.0f32; verify_len * hidden];
+                let mut verify_logits: Vec<Vec<f32>> = (0..verify_len).map(|_| vec![0.0f32; vocab]).collect();
+                self.gpu
+                    .as_mut()
+                    .expect("checked")
+                    .hybrid_save_recurrent_snapshot()
+                    .map_err(|e| self.abandon_cache(e))?;
+                self.gpu
+                    .as_mut()
+                    .expect("checked")
+                    .hybrid_verify_batch(&verify_emb, current_pos, &mut verify_h, &mut verify_logits)
+                    .map_err(|e| self.abandon_cache(e))?;
+
+                let (accepted, bonus_tok) = self.sampler.verify_speculative(&draft_tokens, &draft_probs, &verify_logits);
+                let a = accepted.len();
+                mtp_stats.rounds += 1;
+                mtp_stats.drafted_tokens += k;
+                mtp_stats.accepted_tokens += a;
+
+                // 2c. Rollback recurrent states if fewer than `k` drafts were accepted.
+                if a < k {
+                    self.gpu
+                        .as_mut()
+                        .expect("checked")
+                        .hybrid_restore_recurrent_snapshot()
+                        .map_err(|e| self.abandon_cache(e))?;
+                    let accepted_len = a + 1;
+                    if accepted_len == 1 {
+                        self.gpu
+                            .as_mut()
+                            .expect("checked")
+                            .prefill_f32(&verify_emb[..hidden], current_pos)
+                            .map_err(|e| self.abandon_cache(e))?;
+                    } else {
+                        self.gpu
+                            .as_mut()
+                            .expect("checked")
+                            .prefill_chunk_f32(&verify_emb[..accepted_len * hidden], current_pos)
+                            .map_err(|e| self.abandon_cache(e))?;
+                    }
+                }
+                self.kv_cache.mark_position(current_pos + a);
+                self.cached_tokens.push(current_tok);
+                self.cached_tokens.extend_from_slice(&accepted);
+
+                // 2d. Catch up MTP KV cache for accepted draft tokens `accepted[0..a]` with trunk `verify_h[0..a]`.
+                if a > 0 {
+                    let mut unused_h = vec![0.0f32; hidden];
+                    for i in 0..a {
+                        self.gpu
+                            .as_mut()
+                            .expect("checked")
+                            .hybrid_mtp_step(
+                                &verify_emb[(i + 1) * hidden..(i + 2) * hidden],
+                                &verify_h[i * hidden..(i + 1) * hidden],
+                                current_pos + 1 + i,
+                                &mut unused_h,
+                                None,
+                            )
+                            .map_err(|e| self.abandon_cache(e))?;
+                    }
+                }
+                pending_h.copy_from_slice(&verify_h[a * hidden..(a + 1) * hidden]);
+
+                for &tok in accepted.iter().chain(std::iter::once(&bonus_tok)) {
+                    keep_going = emit_token(
+                        tok,
+                        &self.tokenizer,
+                        &mut decoder,
+                        &mut pending,
+                        &mut full_output,
+                        &mut generated_tokens,
+                        &mut finish_reason,
+                    );
+                    if !keep_going {
+                        break;
+                    }
+                }
+
+                current_tok = bonus_tok;
+                current_pos += a + 1;
+            }
+        }
+
+        if !matches!(finish_reason, FinishReason::StopSequence | FinishReason::Cancelled) {
+            let mut hand_over = |text: &str| {
+                callback(text);
+            };
+            let rest = decoder.finish(&self.tokenizer);
+            if filter_stops(&rest, &active_stops, &mut pending, &mut full_output, &mut hand_over) {
+                finish_reason = FinishReason::StopSequence;
+            } else if !pending.is_empty() {
+                full_output.push_str(&pending);
+                hand_over(&pending);
+            }
+        }
+
+        self.last_mtp_stats = mtp_stats;
+        self.last_generation = GenerationStats {
+            prompt_tokens: prompt_tokens.len(),
+            reused_prompt_tokens: 0,
+            generated_tokens,
+            prompt_ms,
+            generation_ms: t_generation.elapsed().as_secs_f64() * 1000.0,
+        };
+        Ok(GenerationOutcome {
+            text: full_output,
+            finish_reason,
+            stats: self.last_generation,
+        })
+    }
+
+    /// Whether CPU MTP speculative decoding is active for this engine.
+    fn cpu_mtp_active(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_some() || self.gpu_model.is_some() {
+            return false;
+        }
+        self.mtp_draft_tokens > 0
+            && self.mtp_kv_cache.is_some()
+            && self.model.hybrid.as_ref().is_some_and(|h| h.has_mtp())
+    }
+
+    /// Full MTP speculative decoding generation on the CPU for Qwen3.5 models with `nextn_predict_layers = 1`.
+    ///
+    /// Greedy decoding (`temperature <= 0.0 || top_k == 1`) is bit-identical to non-speculative decoding; stochastic
+    /// decoding uses exact rejection sampling to preserve the target distribution.
+    fn run_generation_cpu_mtp<F: FnMut(&str) -> bool>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        stop_sequences: &[&str],
+        interruptible: bool,
+        mut callback: F,
+    ) -> Result<GenerationOutcome, String> {
+        self.sampler = Sampler::new(sampling.clone());
+        self.last_generation = GenerationStats::default();
+        self.last_mtp_stats = MtpStats::default();
+
+        let prompt_tokens = self.encode_prompt(prompt);
+        if prompt_tokens.is_empty() {
+            return Ok(GenerationOutcome {
+                text: String::new(),
+                finish_reason: FinishReason::EndOfSequence,
+                stats: self.last_generation,
+            });
+        }
+        self.check_prompt(&prompt_tokens)?;
+        let ctx = self.kv_cache.max_seq_len();
+        let hidden = self.model.config.hidden_size;
+        let vocab = self.model.config.vocab_size;
+        let eps = self.model.config.rms_norm_eps;
+
+        let mut full_output = String::new();
+        let mut pending = String::new();
+        let mut decoder = StreamDecoder::new();
+        let mut finish_reason = FinishReason::MaxTokens;
+        let active_stops: Vec<&str> = stop_sequences.iter().copied().filter(|s| !s.is_empty()).collect();
+
+        // 1. Prompt prefill (trunk + MTP KV cache catch-up)
+        let t_prompt = Instant::now();
+        // Reset both caches so MTP KV and pending_h start cleanly aligned.
+        self.kv_cache.reset();
+        self.cached_reset_count = self.kv_cache.reset_count();
+        self.cached_tokens.clear();
+        if let Some(mtp_kv) = &mut self.mtp_kv_cache {
+            mtp_kv.reset();
+        }
+
+        let mut pending_h = vec![0.0f32; hidden];
+        let mut logits = vec![0.0f32; vocab];
+        let chunk_len = crate::batch::CPU_PREFILL_CHUNK;
+        let mut first = 0usize;
+        let mut cancelled_in_prompt = false;
+
+        while first < prompt_tokens.len() {
+            if interruptible && !callback("") {
+                finish_reason = FinishReason::Cancelled;
+                cancelled_in_prompt = true;
+                break;
+            }
+            let end = (first + chunk_len).min(prompt_tokens.len());
+            let chunk = &prompt_tokens[first..end];
+            let n = chunk.len();
+
+            let hy = self.model.hybrid.as_ref().expect("checked in cpu_mtp_active");
+            let mtp = hy.mtp.as_ref().expect("checked in cpu_mtp_active");
+            let mtp_kv = self.mtp_kv_cache.as_mut().expect("checked in cpu_mtp_active");
+
+            // Embed chunk and run trunk layers in one batched pass.
+            let mut x = vec![0.0f32; n * hidden];
+            for (dst, &tok) in x.chunks_exact_mut(hidden).zip(chunk) {
+                hy.embed(tok as usize, dst);
+            }
+            hy.forward_layers_batch(&mut x, first, n, &mut self.kv_cache, eps, &mut self.batch_scratch.hybrid);
+
+            // Apply output_norm to every position in the chunk -> h_tgt[0..n].
+            let mut h_tgt = vec![0.0f32; n * hidden];
+            for (src, dst) in x.chunks_exact(hidden).zip(h_tgt.chunks_exact_mut(hidden)) {
+                crate::ops::rms_norm(src, &self.model.output_norm, eps, dst);
+            }
+
+            // Build shifted h_prev for MTP KV catch-up: token k gets h_tgt[k - 1] (or pending_h for k = 0).
+            let mut h_prev = vec![0.0f32; n * hidden];
+            h_prev[..hidden].copy_from_slice(&pending_h);
+            if n > 1 {
+                h_prev[hidden..].copy_from_slice(&h_tgt[..(n - 1) * hidden]);
+            }
+            mtp.prefill_batch(hy, chunk, &h_prev, first, mtp_kv, eps, &mut self.batch_scratch.hybrid);
+
+            pending_h.copy_from_slice(&h_tgt[(n - 1) * hidden..]);
+            if end == prompt_tokens.len() {
+                hy.output.forward(&pending_h, &mut logits, &mut self.scratchpad.hybrid.proj);
+            }
+            self.cached_tokens.extend_from_slice(chunk);
+            first = end;
+        }
+
+        let prompt_ms = t_prompt.elapsed().as_secs_f64() * 1000.0;
+        let t_generation = Instant::now();
+        let mut generated_tokens = 0usize;
+        let mut mtp_stats = MtpStats::default();
+
+        let eos_id = self.tokenizer.eos_token_id();
+        let mut emit_token = |tok: u32,
+                              tokenizer: &QuintritTokenizer,
+                              decoder: &mut StreamDecoder,
+                              pending: &mut String,
+                              full_output: &mut String,
+                              generated_tokens: &mut usize,
+                              finish_reason: &mut FinishReason|
+         -> bool {
+            if Some(tok) == eos_id {
+                *finish_reason = FinishReason::EndOfSequence;
+                return false;
+            }
+            *generated_tokens += 1;
+            let piece = decoder.push(tokenizer, tok);
+            let mut asked = false;
+            let mut proceed = true;
+            let mut hand_over = |text: &str| {
+                asked = true;
+                proceed = callback(text);
+            };
+            if filter_stops(&piece, &active_stops, pending, full_output, &mut hand_over) {
+                *finish_reason = FinishReason::StopSequence;
+                return false;
+            }
+            if !asked {
+                proceed = callback("");
+            }
+            if !proceed {
+                *finish_reason = FinishReason::Cancelled;
+                return false;
+            }
+            if *generated_tokens >= max_tokens {
+                *finish_reason = FinishReason::MaxTokens;
+                return false;
+            }
+            true
+        };
+
+        // 2. Speculative generation loop
+        if !cancelled_in_prompt && max_tokens > 0 {
+            let mut current_tok = self.sampler.sample(&logits);
+            let mut current_pos = prompt_tokens.len();
+            let mut keep_going = emit_token(
+                current_tok,
+                &self.tokenizer,
+                &mut decoder,
+                &mut pending,
+                &mut full_output,
+                &mut generated_tokens,
+                &mut finish_reason,
+            );
+
+            let mut draft_logits = vec![0.0f32; vocab];
+            let mut h_in = vec![0.0f32; hidden];
+            let mut h_next = vec![0.0f32; hidden];
+            let mut rec_snapshots: Vec<Vec<f32>> = Vec::new();
+
+            while keep_going {
+                if current_pos >= ctx {
+                    if generated_tokens < max_tokens {
+                        finish_reason = FinishReason::ContextFull;
+                    }
+                    break;
+                }
+
+                let remaining_tokens = max_tokens - generated_tokens;
+                let remaining_ctx = ctx - current_pos;
+                // We verify `current_tok` + `n_draft` draft tokens = `n_draft + 1` positions in `current_pos..ctx`.
+                let n_draft = self
+                    .mtp_draft_tokens
+                    .min(remaining_ctx.saturating_sub(1))
+                    .min(remaining_tokens.saturating_sub(1));
+
+                if n_draft == 0 {
+                    // Only 1 token left to generate (or 1 slot left in context): single trunk step suffices.
+                    let hy = self.model.hybrid.as_ref().expect("checked");
+                    let mut x = vec![0.0f32; hidden];
+                    hy.embed(current_tok as usize, &mut x);
+                    hy.forward_layers(&mut x, current_pos, &mut self.kv_cache, eps, &mut self.scratchpad.hybrid);
+                    crate::ops::rms_norm(&x, &self.model.output_norm, eps, &mut pending_h);
+                    hy.output.forward(&pending_h, &mut logits, &mut self.scratchpad.hybrid.proj);
+                    self.cached_tokens.push(current_tok);
+                    current_pos += 1;
+
+                    current_tok = self.sampler.sample(&logits);
+                    keep_going = emit_token(
+                        current_tok,
+                        &self.tokenizer,
+                        &mut decoder,
+                        &mut pending,
+                        &mut full_output,
+                        &mut generated_tokens,
+                        &mut finish_reason,
+                    );
+                    continue;
+                }
+
+                // 2a. Draft phase: run MTP head iteratively for `n_draft` steps.
+                let greedy = self.sampler.is_greedy();
+                let mut draft_tokens = Vec::with_capacity(n_draft);
+                let mut draft_probs: Vec<Vec<f32>> = Vec::new();
+                h_in.copy_from_slice(&pending_h);
+                let mut d_tok = current_tok;
+                {
+                    let hy = self.model.hybrid.as_ref().expect("checked");
+                    let mtp = hy.mtp.as_ref().expect("checked");
+                    let mtp_kv = self.mtp_kv_cache.as_mut().expect("checked");
+                    for d_idx in 0..n_draft {
+                        mtp.forward_token(
+                            hy,
+                            d_tok as usize,
+                            &h_in,
+                            current_pos + d_idx,
+                            mtp_kv,
+                            &self.model.output_norm,
+                            eps,
+                            &mut self.scratchpad.hybrid,
+                            &mut h_next,
+                            Some(&mut draft_logits),
+                        );
+                        let sampled = if greedy {
+                            self.sampler.sample(&draft_logits)
+                        } else {
+                            let q = self.sampler.distribution(&draft_logits);
+                            let s = self.sampler.sample_from_probs(&q);
+                            draft_probs.push(q);
+                            s
+                        };
+                        draft_tokens.push(sampled);
+                        d_tok = sampled;
+                        std::mem::swap(&mut h_in, &mut h_next);
+                        if Some(sampled) == eos_id {
+                            break;
+                        }
+                    }
+                }
+
+                // 2b. Verify phase: run trunk in one batch on `[current_tok, draft_tokens...]`, capturing per-token
+                //     recurrent snapshots so we can roll back without re-evaluating trunk weights.
+                let k = draft_tokens.len();
+                let verify_len = k + 1;
+                if rec_snapshots.len() < k {
+                    rec_snapshots.resize_with(k, Vec::new);
+                }
+                let mut verify_x = vec![0.0f32; verify_len * hidden];
+                let mut verify_h = vec![0.0f32; verify_len * hidden];
+                let mut verify_logits: Vec<Vec<f32>> = (0..verify_len).map(|_| vec![0.0f32; vocab]).collect();
+                {
+                    let hy = self.model.hybrid.as_ref().expect("checked");
+                    hy.embed(current_tok as usize, &mut verify_x[..hidden]);
+                    for (i, &dt) in draft_tokens.iter().enumerate() {
+                        hy.embed(dt as usize, &mut verify_x[(i + 1) * hidden..(i + 2) * hidden]);
+                    }
+                    hy.forward_layers_batch_with_snapshots(
+                        &mut verify_x,
+                        current_pos,
+                        verify_len,
+                        &mut self.kv_cache,
+                        eps,
+                        &mut self.batch_scratch.hybrid,
+                        Some(&mut rec_snapshots[..k]),
+                    );
+                    for i in 0..verify_len {
+                        let h_dst = &mut verify_h[i * hidden..(i + 1) * hidden];
+                        crate::ops::rms_norm(&verify_x[i * hidden..(i + 1) * hidden], &self.model.output_norm, eps, h_dst);
+                        hy.output.forward(h_dst, &mut verify_logits[i], &mut self.scratchpad.hybrid.proj);
+                    }
+                }
+
+                // 2c. Exact speculative acceptance (greedy or rejection sampling).
+                let (accepted, bonus_tok) = self.sampler.verify_speculative(&draft_tokens, &draft_probs, &verify_logits);
+                let a = accepted.len();
+                mtp_stats.rounds += 1;
+                mtp_stats.drafted_tokens += k;
+                mtp_stats.accepted_tokens += a;
+
+                // 2d. Roll back trunk KV cache + recurrent state when fewer than `k` drafts were accepted.
+                if a < k {
+                    self.kv_cache.truncate_hybrid(current_pos + a + 1, &rec_snapshots[a]);
+                }
+                self.cached_tokens.push(current_tok);
+                self.cached_tokens.extend_from_slice(&accepted);
+
+                // 2e. Sync MTP KV cache: `current_pos` already used exact `(current_tok, pending_h)`.
+                //     Any accepted draft tokens `accepted[0..a]` must be refreshed with the trunk's `verify_h[0..a]`.
+                {
+                    let hy = self.model.hybrid.as_ref().expect("checked");
+                    let mtp = hy.mtp.as_ref().expect("checked");
+                    let mtp_kv = self.mtp_kv_cache.as_mut().expect("checked");
+                    mtp_kv.truncate(current_pos + 1);
+                    if a > 0 {
+                        mtp.prefill_batch(
+                            hy,
+                            &accepted,
+                            &verify_h[..a * hidden],
+                            current_pos + 1,
+                            mtp_kv,
+                            eps,
+                            &mut self.batch_scratch.hybrid,
+                        );
+                    }
+                }
+                pending_h.copy_from_slice(&verify_h[a * hidden..(a + 1) * hidden]);
+
+                // 2f. Emit accepted draft tokens followed by the bonus/correction token.
+                for &tok in accepted.iter().chain(std::iter::once(&bonus_tok)) {
+                    keep_going = emit_token(
+                        tok,
+                        &self.tokenizer,
+                        &mut decoder,
+                        &mut pending,
+                        &mut full_output,
+                        &mut generated_tokens,
+                        &mut finish_reason,
+                    );
+                    if !keep_going {
+                        break;
+                    }
+                }
+
+                current_tok = bonus_tok;
+                current_pos += a + 1;
+            }
+        }
+
+        // 3. Hand over any buffered text
+        if !matches!(finish_reason, FinishReason::StopSequence | FinishReason::Cancelled) {
+            let mut hand_over = |text: &str| {
+                callback(text);
+            };
+            let rest = decoder.finish(&self.tokenizer);
+            if filter_stops(&rest, &active_stops, &mut pending, &mut full_output, &mut hand_over) {
+                finish_reason = FinishReason::StopSequence;
+            } else if !pending.is_empty() {
+                full_output.push_str(&pending);
+                hand_over(&pending);
+            }
+        }
+
+        self.last_mtp_stats = mtp_stats;
+        self.last_generation = GenerationStats {
+            prompt_tokens: prompt_tokens.len(),
+            reused_prompt_tokens: 0,
+            generated_tokens,
+            prompt_ms,
+            generation_ms: t_generation.elapsed().as_secs_f64() * 1000.0,
+        };
+        Ok(GenerationOutcome {
+            text: full_output,
+            finish_reason,
+            stats: self.last_generation,
+        })
     }
 
     /// The generation behind [`InferenceEngine::generate_streaming_with_stops`] and
@@ -1064,6 +2263,14 @@ impl InferenceEngine {
     ) -> Result<GenerationOutcome, String> {
         self.sampler = Sampler::new(sampling.clone());
         self.last_generation = GenerationStats::default();
+        self.last_mtp_stats = MtpStats::default();
+        if self.cpu_mtp_active() {
+            return self.run_generation_cpu_mtp(prompt, max_tokens, sampling, stop_sequences, interruptible, callback);
+        }
+        #[cfg(feature = "cuda")]
+        if self.gpu_mtp_active() {
+            return self.run_generation_gpu_mtp(prompt, max_tokens, sampling, stop_sequences, interruptible, callback);
+        }
 
         let prompt_tokens = self.encode_prompt(prompt);
         if prompt_tokens.is_empty() {
@@ -1412,9 +2619,20 @@ fn filter_stops<F: FnMut(&str)>(
     false
 }
 
-/// Loads the projection `name` (`rows x cols`) for the requested kernel: `Q2_0` tensors become block-scaled layers
-/// (one scale per 64 weights), `Q8_0`/`Q4_0`/`Q6_K`/`BF16`/`F16` become dense quantized layers, and the
-/// per-tensor-scaled ternary formats (`I2_S`, `TQ1_0`, `TQ2_0`) are transcoded for `target_kernel`.
+/// Returns true if any `TQ1_0` or `TQ2_0` transformer block projection has differing per-block scales.
+fn has_per_block_tq(gguf: &GgufFile) -> bool {
+    gguf.tensors.iter().any(|(name, t)| {
+        name != "token_embd.weight"
+            && name != "output.weight"
+            && matches!(t.tensor_type, quintrit_format::GGML_TYPE_TQ1_0 | quintrit_format::GGML_TYPE_TQ2_0)
+            && gguf.get_tensor_scale(name).is_none()
+    })
+}
+
+/// Loads the projection `name` (`rows x cols`) for the requested kernel: `Q2_0`/`PTQ1_0` (and per-block-scaled
+/// `TQ1_0`/`TQ2_0`) become block-scaled layers (one scale per 64 weights), `Q8_0`/`Q4_0`/`Q4_1`/`Q4_K`/`Q5_K`/`Q6_K`/`BF16`/`F16`
+/// become dense quantized layers, and uniformly scaled ternary formats (`I2_S`, `TQ1_0`, `TQ2_0`) are transcoded for
+/// `target_kernel`.
 pub(crate) fn load_projection(
     gguf: &GgufFile,
     name: &str,
@@ -1422,6 +2640,18 @@ pub(crate) fn load_projection(
     cols: usize,
     target_kernel: TernaryKernelType,
     num_threads: usize,
+) -> Result<crate::layer::LinearLayer, String> {
+    load_projection_with_tq_mode(gguf, name, rows, cols, target_kernel, num_threads, false)
+}
+
+fn load_projection_with_tq_mode(
+    gguf: &GgufFile,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    target_kernel: TernaryKernelType,
+    num_threads: usize,
+    force_block_scaled_tq: bool,
 ) -> Result<crate::layer::LinearLayer, String> {
     let info = gguf.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
     if info.shape.len() != 2 || info.shape[0] != cols || info.shape[1] != rows {
@@ -1432,6 +2662,11 @@ pub(crate) fn load_projection(
         quintrit_format::GGML_TYPE_Q2_0 => {
             let block = info.block_size.ok_or_else(|| format!("tensor '{name}': unknown Q2_0 block size"))?;
             let layer = crate::layer::BlockScaledLayer::from_q2_0(data, rows, cols, block, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::BlockScaled(layer));
+        }
+        quintrit_format::GGML_TYPE_PTQ1_0 => {
+            let layer = crate::layer::BlockScaledLayer::from_ptq1_0(data, rows, cols, num_threads)
                 .map_err(|e| format!("{name}: {e}"))?;
             return Ok(crate::layer::LinearLayer::BlockScaled(layer));
         }
@@ -1450,6 +2685,16 @@ pub(crate) fn load_projection(
                 .map_err(|e| format!("{name}: {e}"))?;
             return Ok(crate::layer::LinearLayer::Q4_1(layer));
         }
+        quintrit_format::GGML_TYPE_Q4_K => {
+            let layer = crate::quant::Q4KLayer::from_q4_k(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Q4K(layer));
+        }
+        quintrit_format::GGML_TYPE_Q5_K => {
+            let layer = crate::quant::K45Layer::from_q5_k(data, rows, cols, num_threads)
+                .map_err(|e| format!("{name}: {e}"))?;
+            return Ok(crate::layer::LinearLayer::Q5K(layer));
+        }
         quintrit_format::GGML_TYPE_Q6_K => {
             let layer = crate::quant::Q6KLayer::from_q6_k(data, rows, cols, num_threads)
                 .map_err(|e| format!("{name}: {e}"))?;
@@ -1467,16 +2712,37 @@ pub(crate) fn load_projection(
         }
         _ => {}
     }
-    let scale = match gguf.get_tensor_scale(name) {
-        Some(scale) => scale,
-        None => match info.tensor_type {
-            quintrit_format::GGML_TYPE_TQ1_0 | quintrit_format::GGML_TYPE_TQ2_0 => {
-                return Err(format!(
-                    "Tensor '{name}' has differing per-block scales, which a per-tensor weight scale cannot represent"
-                ));
+    if matches!(info.tensor_type, quintrit_format::GGML_TYPE_TQ1_0 | quintrit_format::GGML_TYPE_TQ2_0) {
+        let uniform_scale = if force_block_scaled_tq { None } else { gguf.get_tensor_scale(name) };
+        if let Some(scale) = uniform_scale {
+            return dispatch_ternary_layer(info.tensor_type, data, rows, cols, scale, target_kernel, num_threads);
+        }
+        let layer = match info.tensor_type {
+            quintrit_format::GGML_TYPE_TQ1_0 => {
+                crate::layer::BlockScaledLayer::from_tq1_0(data, rows, cols, num_threads)
+                    .map_err(|e| format!("{name}: {e}"))?
             }
-            _ => 1.0,
-        },
+            quintrit_format::GGML_TYPE_TQ2_0 => {
+                crate::layer::BlockScaledLayer::from_tq2_0(data, rows, cols, num_threads)
+                    .map_err(|e| format!("{name}: {e}"))?
+            }
+            _ => unreachable!(),
+        };
+        return Ok(crate::layer::LinearLayer::BlockScaled(layer));
+    }
+    let scale = match gguf.get_tensor_scale(name) {
+        Some(s) => s,
+        None if matches!(
+            info.tensor_type,
+            quintrit_format::GGML_TYPE_I1_V
+                | quintrit_format::GGML_TYPE_I1_V_2
+                | quintrit_format::GGML_TYPE_I2_V
+                | quintrit_format::GGML_TYPE_I2_V_8
+        ) =>
+        {
+            return Err(format!("VLUT tensor '{name}' is missing its companion F32 '.scale' tensor"));
+        }
+        None => 1.0,
     };
     dispatch_ternary_layer(info.tensor_type, data, rows, cols, scale, target_kernel, num_threads)
 }

@@ -54,6 +54,8 @@ OPTIONS:
                             `--bench` prints `QUINTRIT_BENCH_JSON {{...}}`)
     --chat                  Enter interactive multi-turn chat session
     --stop <TEXT>           Additional stop sequence to halt generation (can be repeated)
+    --mtp-draft <N>         Speculative draft tokens per MTP round (default: 3 when model has MTP; 0 disables)
+    --no-mtp                Disable MTP speculative decoding even when the model has an MTP head
     -h, --help              Print this help information
 "#,
         program = program
@@ -105,6 +107,7 @@ fn main() {
     let mut run_chat = false;
     let mut run_check = false;
     let mut custom_stops: Vec<String> = Vec::new();
+    let mut mtp_draft_override: Option<usize> = None;
 
     let mut i = 1;
     if args.get(1).map(String::as_str) == Some("inspect") {
@@ -212,6 +215,18 @@ fn main() {
             }
             "--chat-template" => {
                 chat_template = true;
+            }
+            "--mtp-draft" => {
+                i += 1;
+                if i < args.len() {
+                    mtp_draft_override = Some(args[i].parse().unwrap_or_else(|_| {
+                        eprintln!("Invalid --mtp-draft value '{}'", args[i]);
+                        exit(1);
+                    }));
+                }
+            }
+            "--no-mtp" => {
+                mtp_draft_override = Some(0);
             }
             "--prompt-file" => {
                 i += 1;
@@ -353,6 +368,10 @@ fn main() {
             exit(1);
         }
     };
+
+    if let Some(n) = mtp_draft_override {
+        engine.set_mtp_draft_tokens(n);
+    }
 
     let sampling_cfg = SamplingConfig {
         temperature,
@@ -570,6 +589,16 @@ Error: {e}");
             stats.generation_ms,
             per_sec(stats.generated_tokens, stats.generation_ms)
         );
+        let mtp_stats = engine.last_mtp_stats();
+        if mtp_stats.rounds > 0 {
+            println!(
+                "MTP Draft:  {}/{} accepted ({:.1}%) across {} rounds",
+                mtp_stats.accepted_tokens,
+                mtp_stats.drafted_tokens,
+                mtp_stats.acceptance_rate() * 100.0,
+                mtp_stats.rounds
+            );
+        }
         println!("-------------------------------------------------------------------------------");
     }
 }

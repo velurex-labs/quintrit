@@ -117,6 +117,67 @@ pub unsafe fn rms_norm_rvv(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32])
     }
 }
 
+/// RVV 1.0 + `Zvfh` table-driven GeGLU matching `GGML_GELU_FP16` bit for bit.
+///
+/// Converts `gate[i]` to IEEE 754 `f16` bits (`vfncvt.f.f.w`), gathers from `table` (`vloxei32.v`),
+/// clamps `x <= -10.0` to `0.0` and `x >= 10.0` to `x`, and multiplies by `up[i]`.
+///
+/// # Safety
+/// The CPU must support RVV 1.0 (`VLEN >= 128`) and `Zvfh`. `gate.len() == up.len() == out.len()`.
+pub unsafe fn geglu_rvv(gate: &[f32], up: &[f32], out: &mut [f32], table: &[f32; 65536]) {
+    let mut rem = gate.len();
+    let mut g_ptr = gate.as_ptr();
+    let mut u_ptr = up.as_ptr();
+    let mut o_ptr = out.as_mut_ptr();
+    let t_ptr = table.as_ptr();
+    let lo = -10.0f32;
+    let hi = 10.0f32;
+    let zero = 0.0f32;
+    let mut vl: usize;
+    while rem > 0 {
+        core::arch::asm!(
+            ".option push",
+            ".option arch, +v, +zvfh",
+            "vsetvli {vl}, {rem}, e16, m1, ta, ma",
+            "vsetvli zero, {vl}, e32, m2, ta, ma",
+            "vle32.v v4, ({g_ptr})",
+            "vle32.v v8, ({u_ptr})",
+            "vsetvli zero, {vl}, e16, m1, ta, ma",
+            "vfncvt.f.f.w v1, v4",
+            "vsetvli zero, {vl}, e32, m2, ta, ma",
+            "vzext.vf2 v2, v1",
+            "vsll.vi v2, v2, 2",
+            "vmfle.vf v0, v4, {lo}",
+            "vmfge.vf v12, v4, {hi}",
+            // Build mask of elements strictly inside (-10, 10) in v0 (invert lo | hi).
+            "vmor.mm v14, v0, v12",
+            "vmnot.m v0, v14",
+            "vfmv.v.f v16, {zero}",
+            "vloxei32.v v16, ({t_ptr}), v2, v0.t",
+            // Replace elements with x >= 10 by x.
+            "vmv1r.v v0, v12",
+            "vmerge.vvm v16, v16, v4, v0",
+            "vfmul.vv v16, v16, v8",
+            "vse32.v v16, ({o_ptr})",
+            ".option pop",
+            vl = out(reg) vl,
+            rem = in(reg) rem,
+            g_ptr = in(reg) g_ptr,
+            u_ptr = in(reg) u_ptr,
+            o_ptr = in(reg) o_ptr,
+            t_ptr = in(reg) t_ptr,
+            lo = in(freg) lo,
+            hi = in(freg) hi,
+            zero = in(freg) zero,
+            options(nostack)
+        );
+        rem -= vl;
+        g_ptr = g_ptr.add(vl);
+        u_ptr = u_ptr.add(vl);
+        o_ptr = o_ptr.add(vl);
+    }
+}
+
 /// RVV 1.0 Squared ReLU: `out[i] = max(0, x[i])^2`.
 ///
 /// # Safety

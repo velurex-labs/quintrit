@@ -42,6 +42,9 @@ pub enum BatchKernel {
     /// AVX-512 F/BW/VBMI/VNNI, 64 rows per pass.
     #[cfg(target_arch = "x86_64")]
     Avx512Vnni,
+    /// AVX2 (`vpshufb` + `vpmaddubsw`), 32 rows per pass.
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
     /// NEON with the dot-product extension, 32 rows per pass.
     #[cfg(target_arch = "aarch64")]
     NeonDot,
@@ -63,6 +66,8 @@ impl BatchKernel {
                     && is_x86_feature_detected!("avx512vbmi")
                     && is_x86_feature_detected!("avx512vnni")
             }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => is_x86_feature_detected!("avx2"),
             #[cfg(target_arch = "aarch64")]
             Self::NeonDot => std::arch::is_aarch64_feature_detected!("dotprod"),
             #[cfg(target_arch = "riscv64")]
@@ -77,6 +82,9 @@ impl BatchKernel {
         {
             if Self::Avx512Vnni.available() {
                 return Some(Self::Avx512Vnni);
+            }
+            if Self::Avx2.available() {
+                return Some(Self::Avx2);
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -180,15 +188,38 @@ struct OutPtr(*mut f32);
 unsafe impl Send for OutPtr {}
 unsafe impl Sync for OutPtr {}
 
+/// Reusable pool of packed activation buffers so batched projections avoid allocating per call.
+static PACKED_POOL: std::sync::Mutex<Vec<Vec<i8>>> = std::sync::Mutex::new(Vec::new());
+
+fn take_packed_buf(len: usize) -> Vec<i8> {
+    let mut buf = PACKED_POOL.lock().ok().and_then(|mut p| p.pop()).unwrap_or_default();
+    if buf.len() < len {
+        buf.resize(len, 0);
+    } else {
+        buf.truncate(len);
+    }
+    buf
+}
+
+fn return_packed_buf(buf: Vec<i8>) {
+    if let Ok(mut p) = PACKED_POOL.lock() {
+        if p.len() < 8 {
+            p.push(buf);
+        }
+    }
+}
+
 /// Packs the `tokens` activation vectors of `cols` values in `acts`, on the threads of the current pool.
 fn prepare_input(kernel: BatchKernel, acts: &[i8], tokens: usize, cols: usize) -> Input {
     use rayon::prelude::*;
     let sum = |t: usize| acts[t * cols..(t + 1) * cols].iter().map(|&v| v as i32).sum::<i32>();
     if kernel == BatchKernel::Portable {
-        return Input { packed: acts[..tokens * cols].to_vec(), sums: (0..tokens).map(sum).collect() };
+        let mut packed = take_packed_buf(tokens * cols);
+        packed.copy_from_slice(&acts[..tokens * cols]);
+        return Input { packed, sums: (0..tokens).map(sum).collect() };
     }
     let n = packed_len(kernel, cols);
-    let mut packed = vec![0i8; tokens * n];
+    let mut packed = take_packed_buf(tokens * n);
     let sums = packed
         .par_chunks_mut(n.max(1))
         .enumerate()
@@ -213,6 +244,9 @@ unsafe fn run_group(kernel: BatchKernel, job: &Prepared<'_>, input: &Input, toke
         #[cfg(target_arch = "x86_64")]
         // SAFETY: guaranteed by the caller.
         BatchKernel::Avx512Vnni => unsafe { avx512::run_group(job, input, tokens, first, n_rows) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: guaranteed by the caller.
+        BatchKernel::Avx2 => unsafe { avx2::run_group(job, input, tokens, first, n_rows) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: guaranteed by the caller.
         BatchKernel::NeonDot => unsafe { neon::run_group_dot(job, input, tokens, first, n_rows) },
@@ -291,6 +325,9 @@ pub fn gemv_batch_with(kernel: BatchKernel, jobs: Vec<BatchJob<'_>>, tokens: usi
     } else {
         use rayon::prelude::*;
         pool.install(|| groups.par_iter().for_each(run));
+    }
+    for input in packed {
+        return_packed_buf(input.packed);
     }
 }
 
@@ -521,6 +558,250 @@ mod avx512 {
                         let r = (l / 4) * 16 + j * 4 + l % 4;
                         if r < n_rows {
                             *out.add(r) = (acc[t * 64 + j * 16 + l] - input.sums[t]) as f32;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Input, Prepared, ZERO_TRITS};
+    use crate::pack::tile_row_bytes;
+    use std::arch::x86_64::*;
+    use std::cell::RefCell;
+
+    /// Units (of four byte columns) decoded into the scratch buffer at a time.
+    const SEGMENT: usize = 16;
+    /// Tokens per pass of the micro-kernel: 4 accumulators each, 12 of the 16 YMM registers.
+    const TOKENS: usize = 3;
+
+    #[repr(C, align(32))]
+    #[derive(Clone, Copy)]
+    struct Line([u8; 32]);
+
+    /// Repeated 16-byte lookup table (identical in both 128-bit lanes for `_mm256_shuffle_epi8`).
+    const fn rep16(t: [u8; 16]) -> Line {
+        let mut out = [0u8; 32];
+        let mut i = 0;
+        while i < 16 {
+            out[i] = t[i];
+            out[i + 16] = t[i];
+            i += 1;
+        }
+        Line(out)
+    }
+
+    const fn high_tbl(what: u32) -> Line {
+        let mut t = [0u8; 16];
+        let mut q = 0u32;
+        while q < 9 {
+            t[q as usize] = match what {
+                0 => 28 * q,
+                1 => q % 3,
+                _ => q / 3,
+            } as u8;
+            q += 1;
+        }
+        rep16(t)
+    }
+
+    const fn low_tbl(div: u32, offset: u32) -> Line {
+        let mut t = [0u8; 16];
+        let mut i = 0u32;
+        while i < 16 {
+            let l = offset + i;
+            if l < 27 {
+                t[i as usize] = ((l / div) % 3) as u8;
+            }
+            i += 1;
+        }
+        rep16(t)
+    }
+
+    static T28: Line = high_tbl(0);
+    static TD3: Line = high_tbl(1);
+    static TD4: Line = high_tbl(2);
+    static TD0_LO: Line = low_tbl(1, 0);
+    static TD0_HI: Line = low_tbl(1, 16);
+    static TD1_LO: Line = low_tbl(3, 0);
+    static TD1_HI: Line = low_tbl(3, 16);
+    static TD2_LO: Line = low_tbl(9, 0);
+    static TD2_HI: Line = low_tbl(9, 16);
+
+    thread_local! {
+        /// Decoded weights of a segment and accumulators of a row group, reused across calls.
+        static SCRATCH: RefCell<(Vec<Line>, Vec<i32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    /// Decodes `w` (32 bytes, each `0..243`) into 5 vectors of unsigned trit codes `{0, 1, 2}`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn decode_bytes(w: __m256i) -> [__m256i; 5] {
+        unsafe {
+            let mask_even = _mm256_set1_epi16(0x00FF);
+            let mult37 = _mm256_set1_epi16(37);
+            let h_u16_even = _mm256_srli_epi16::<2>(_mm256_and_si256(w, mask_even));
+            let h_u16_odd = _mm256_srli_epi16::<2>(_mm256_srli_epi16::<8>(w));
+            // Exact `u / 7` for all `0 <= u <= 60` via `(u * 37) >> 8`.
+            let q_even = _mm256_srli_epi16::<8>(_mm256_mullo_epi16(h_u16_even, mult37));
+            let q_odd = _mm256_andnot_si256(mask_even, _mm256_mullo_epi16(h_u16_odd, mult37));
+            let q = _mm256_or_si256(q_even, q_odd);
+
+            let t28 = _mm256_shuffle_epi8(_mm256_load_si256(T28.0.as_ptr() as *const _), q);
+            let d3 = _mm256_shuffle_epi8(_mm256_load_si256(TD3.0.as_ptr() as *const _), q);
+            let d4 = _mm256_shuffle_epi8(_mm256_load_si256(TD4.0.as_ptr() as *const _), q);
+
+            let l = _mm256_sub_epi8(w, t28);
+            let l_m16 = _mm256_sub_epi8(l, _mm256_set1_epi8(16));
+            let ge16 = _mm256_cmpgt_epi8(l, _mm256_set1_epi8(15));
+
+            let d0 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(_mm256_load_si256(TD0_LO.0.as_ptr() as *const _), l),
+                _mm256_shuffle_epi8(_mm256_load_si256(TD0_HI.0.as_ptr() as *const _), l_m16),
+                ge16,
+            );
+            let d1 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(_mm256_load_si256(TD1_LO.0.as_ptr() as *const _), l),
+                _mm256_shuffle_epi8(_mm256_load_si256(TD1_HI.0.as_ptr() as *const _), l_m16),
+                ge16,
+            );
+            let d2 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(_mm256_load_si256(TD2_LO.0.as_ptr() as *const _), l),
+                _mm256_shuffle_epi8(_mm256_load_si256(TD2_HI.0.as_ptr() as *const _), l_m16),
+                ge16,
+            );
+            [d0, d1, d2, d3, d4]
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn decode_segment(base: *const u8, stride: usize, row_bytes: usize, seg: usize, n: usize, buf: &mut [Line]) {
+        unsafe {
+            let zero_trits = _mm256_set1_epi8(ZERO_TRITS as i8);
+            let out = buf.as_mut_ptr() as *mut __m256i;
+            for q in 0..n {
+                let c0 = (seg + q) * 4;
+                let col = |k: usize| {
+                    let c = c0 + k;
+                    if c >= row_bytes {
+                        zero_trits
+                    } else {
+                        _mm256_loadu_si256(base.add(c * stride) as *const __m256i)
+                    }
+                };
+                _mm_prefetch::<_MM_HINT_T0>(base.wrapping_add((c0 + 32) * stride) as *const i8);
+                let (c0v, c1v, c2v, c3v) = (col(0), col(1), col(2), col(3));
+                let ab_lo = _mm256_unpacklo_epi8(c0v, c1v);
+                let ab_hi = _mm256_unpackhi_epi8(c0v, c1v);
+                let cd_lo = _mm256_unpacklo_epi8(c2v, c3v);
+                let cd_hi = _mm256_unpackhi_epi8(c2v, c3v);
+                let quarters = [
+                    _mm256_unpacklo_epi16(ab_lo, cd_lo),
+                    _mm256_unpackhi_epi16(ab_lo, cd_lo),
+                    _mm256_unpacklo_epi16(ab_hi, cd_hi),
+                    _mm256_unpackhi_epi16(ab_hi, cd_hi),
+                ];
+                for (j, &w) in quarters.iter().enumerate() {
+                    let d = decode_bytes(w);
+                    for p in 0..5 {
+                        _mm256_store_si256(out.add(q * 20 + p * 4 + j), d[p]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn accumulate<const R: usize>(buf: &[Line], n: usize, acts: [*const i8; R], acc: *mut i32) {
+        unsafe {
+            let ones = _mm256_set1_epi16(1);
+            let mut a = [[_mm256_setzero_si256(); 4]; R];
+            for t in 0..R {
+                for j in 0..4 {
+                    a[t][j] = _mm256_loadu_si256(acc.add(t * 32 + j * 8) as *const _);
+                }
+            }
+            let w = buf.as_ptr() as *const __m256i;
+            for i in 0..5 * n {
+                let x: [__m256i; R] =
+                    core::array::from_fn(|t| _mm256_set1_epi32(core::ptr::read_unaligned(acts[t].add(i * 4) as *const i32)));
+                for j in 0..4 {
+                    let wv = _mm256_load_si256(w.add(i * 4 + j));
+                    for t in 0..R {
+                        let p16 = _mm256_maddubs_epi16(wv, x[t]);
+                        a[t][j] = _mm256_add_epi32(a[t][j], _mm256_madd_epi16(p16, ones));
+                    }
+                }
+            }
+            for t in 0..R {
+                for j in 0..4 {
+                    _mm256_storeu_si256(acc.add(t * 32 + j * 8) as *mut _, a[t][j]);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn accumulate_all(
+        buf: &[Line],
+        n: usize,
+        packed: *const i8,
+        stride: usize,
+        offset: usize,
+        tokens: usize,
+        acc: *mut i32,
+    ) {
+        macro_rules! pass {
+            ($r:literal, $t:ident) => {{
+                let acts: [*const i8; $r] = core::array::from_fn(|k| packed.add(($t + k) * stride + offset));
+                accumulate::<$r>(buf, n, acts, acc.add($t * 32));
+            }};
+        }
+        unsafe {
+            let mut t = 0;
+            while t + TOKENS <= tokens {
+                pass!(3, t);
+                t += TOKENS;
+            }
+            match tokens - t {
+                2 => pass!(2, t),
+                1 => pass!(1, t),
+                _ => {}
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn run_group(job: &Prepared<'_>, input: &Input, tokens: usize, first: usize, n_rows: usize) {
+        let row_bytes = tile_row_bytes(job.cols);
+        let units = row_bytes.div_ceil(4);
+        let stride = job.tile_rows;
+        let base_off = (first / stride) * stride * row_bytes + first % stride;
+        SCRATCH.with_borrow_mut(|(buf, acc)| unsafe {
+            if buf.len() < SEGMENT * 20 {
+                buf.resize(SEGMENT * 20, Line([0; 32]));
+            }
+            acc.clear();
+            acc.resize(tokens * 32, 0);
+            let base = job.weights.as_ptr().add(base_off);
+            let mut seg = 0;
+            while seg < units {
+                let n = SEGMENT.min(units - seg);
+                decode_segment(base, stride, row_bytes, seg, n, buf);
+                accumulate_all(buf, n, input.packed.as_ptr(), units * 20, seg * 20, tokens, acc.as_mut_ptr());
+                seg += n;
+            }
+            // The weights were codes `trit + 1`: subtract the activation sum of the token.
+            for t in 0..tokens {
+                let out = job.out.0.add(t * job.rows + first);
+                for j in 0..4 {
+                    for l in 0..8 {
+                        let r = (l / 4) * 16 + j * 4 + l % 4;
+                        if r < n_rows {
+                            *out.add(r) = (acc[t * 32 + j * 8 + l] - input.sums[t]) as f32;
                         }
                     }
                 }
@@ -1042,6 +1323,8 @@ mod tests {
         let mut k = vec![BatchKernel::Portable];
         #[cfg(target_arch = "x86_64")]
         k.push(BatchKernel::Avx512Vnni);
+        #[cfg(target_arch = "x86_64")]
+        k.push(BatchKernel::Avx2);
         #[cfg(target_arch = "aarch64")]
         k.push(BatchKernel::NeonDot);
         #[cfg(target_arch = "riscv64")]

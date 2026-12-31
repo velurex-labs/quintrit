@@ -1,7 +1,8 @@
 //! # Quintrit HTTP server (`quintrit-server`)
 //!
 //! Serves one model of the Quintrit runtime over HTTP with a subset of the OpenAI API: `GET /health`,
-//! `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/completions`, with and without streaming. The binary
+//! `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`,
+//! and `POST /v1/embeddings`, with and without streaming. The binary
 //! `quintrit-server` is the usual way to run it; this library is what the binary is made of, for programs that load the
 //! engine themselves or serve the routes next to their own.
 //!
@@ -31,12 +32,14 @@ mod error;
 mod prompt;
 mod queue;
 mod request;
+mod responses;
 mod server;
 mod tools;
 
 pub use backend::Backend;
 pub use request::{MAX_STOP_SEQUENCES, MAX_STOP_SEQUENCE_BYTES};
 pub use server::{Server, ServerConfig, MAX_REQUEST_BYTES, SHUTDOWN_GRACE};
+pub use tools::ThinkingMode;
 
 /// Compiles the Rust examples of the crate README as doctests, so that they cannot drift from the API.
 #[cfg(doctest)]

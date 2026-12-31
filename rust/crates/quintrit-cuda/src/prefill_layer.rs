@@ -12,9 +12,9 @@ use crate::gemv::Activation;
 use crate::layer::{attention_chunk_positions, attention_shared_bytes, AttentionLayout, RopeKvLayout, RopeMode, ATTENTION_CHUNKS, ATTENTION_THREADS, MAX_CONTEXT, SHARED_LIMIT};
 use crate::pack::act_stride;
 
-/// Threads per block of the batched norm and quantization (with a norm) and the largest column count of each of its three instantiations.
+/// Threads per block of the batched norm and quantization (with a norm) and the largest column count of each of its four instantiations.
 const RMS_QUANT_THREADS: u32 = 256;
-const RMS_QUANT_MAX_COLS: [usize; 3] = [12 * 256, 16 * 256, 28 * 256];
+const RMS_QUANT_MAX_COLS: [usize; 4] = [12 * 256, 16 * 256, 28 * 256, 36 * 256];
 
 /// Threads per block of the batched attention, with both accumulators, for the head dimensions 32, 64, 128 and 256 (see `ATTENTION_BATCH_ENTRY` in
 /// `kernels/prefill_layer.cu`).
@@ -52,11 +52,15 @@ impl AttentionBatchWorkspace {
 
 /// The loaded layer kernels of the batched pass of one device.
 pub struct PrefillLayer {
-    rms_quant: [Function; 3],
+    rms_quant: [Function; 4],
     rope_kv: Function,
     attention: [Function; 4],
     attention_f32: [Function; 4],
+    attention_any: Function,
+    attention_any_f32: Function,
     gated: Function,
+    post_scale_copy_batch: Function,
+    post_scale_gated_batch: Function,
     shared_limit: usize,
 }
 
@@ -71,7 +75,12 @@ impl PrefillLayer {
             Ok(f)
         };
         Ok(PrefillLayer {
-            rms_quant: [with_shared("rms_quant_nat_p12")?, with_shared("rms_quant_nat_p16")?, with_shared("rms_quant_nat_p28")?],
+            rms_quant: [
+                with_shared("rms_quant_nat_p12")?,
+                with_shared("rms_quant_nat_p16")?,
+                with_shared("rms_quant_nat_p28")?,
+                with_shared("rms_quant_nat_p36")?,
+            ],
             rope_kv: module.function("rope_kv_batch")?,
             attention: [with_shared("attention_batch_h32")?, with_shared("attention_batch_h64")?, with_shared("attention_batch_h128")?, with_shared("attention_batch_h256")?],
             attention_f32: [
@@ -80,7 +89,11 @@ impl PrefillLayer {
                 with_shared("attention_batch_h128_f32")?,
                 with_shared("attention_batch_h256_f32")?,
             ],
+            attention_any: with_shared("attention_batch_any")?,
+            attention_any_f32: with_shared("attention_batch_any_f32")?,
             gated: module.function("gated_batch")?,
+            post_scale_copy_batch: module.function("post_scale_copy_batch")?,
+            post_scale_gated_batch: module.function("post_scale_gated_batch")?,
             shared_limit,
         })
     }
@@ -231,12 +244,14 @@ impl PrefillLayer {
         pos_dev: &DeviceBuffer<i32>,
         workspace: &AttentionBatchWorkspace,
     ) -> Result<()> {
+        let f32_acc = std::ptr::eq(functions, &self.attention_f32);
         let idx = match layout.head_dim {
-            32 => 0,
-            64 => 1,
-            128 => 2,
-            256 => 3,
-            other => return Err(Error::InvalidArgument(format!("head dimension {other} is not supported (32, 64, 128 or 256)"))),
+            32 => Some(0),
+            64 => Some(1),
+            128 => Some(2),
+            256 => Some(3),
+            hd if (2..=256).contains(&hd) && hd.is_multiple_of(2) => None,
+            other => return Err(Error::InvalidArgument(format!("head dimension {other} is not supported (even 2..=256)"))),
         };
         if layout.kv_heads == 0 || layout.q_heads % layout.kv_heads != 0 {
             return Err(Error::InvalidArgument("the number of query heads must be a multiple of the number of key-value heads".into()));
@@ -247,21 +262,35 @@ impl PrefillLayer {
         if workspace.q_heads < layout.q_heads || workspace.head_dim != layout.head_dim || workspace.tokens < tokens {
             return Err(Error::InvalidArgument("the attention workspace was made for another head geometry or a smaller batch".into()));
         }
-        let chunk_positions = attention_chunk_positions(layout.cache_len, layout.max_len);
-        let shared = attention_shared_bytes(layout.head_dim, chunk_positions);
-        if shared > self.shared_limit {
-            return Err(Error::InvalidArgument(format!("the attention needs {shared} bytes of shared memory, the limit is {}", self.shared_limit)));
-        }
         let cache_elems = layout.kv_heads * layout.cache_len * layout.head_dim;
         check_len(k_cache, cache_elems, "key cache")?;
         check_len(v_cache, cache_elems, "value cache")?;
         check_len(q, tokens * layout.q_heads * layout.head_dim, "query")?;
         check_len(out, tokens * layout.q_heads * layout.head_dim, "attention output")?;
         check_len(pos_dev, tokens, "positions")?;
+        let Some(idx) = idx else {
+            let chunk_positions = layout.max_len.min(if layout.sliding_window > 0 { layout.sliding_window } else { layout.max_len });
+            let shared = ((2 * chunk_positions + 3) & !3) * 4;
+            if shared > self.shared_limit {
+                return Err(Error::InvalidArgument(format!("the attention needs {shared} bytes of shared memory, the limit is {}", self.shared_limit)));
+            }
+            let mut a = Args::new();
+            a.buf(k_cache).buf(v_cache).buf(q).buf(out);
+            a.push((layout.q_heads / layout.kv_heads) as i32).push(layout.head_dim as i32).push(layout.cache_len as i32).push(scale).buf(pos_dev);
+            a.push(chunk_positions as i32).push(layout.q_heads as i32).push(layout.sliding_window as i32);
+            let func = if f32_acc { &self.attention_any_f32 } else { &self.attention_any };
+            // SAFETY: the arguments match `attention_batch_any*`.
+            return unsafe { func.launch(stream, (layout.q_heads as u32, 1, tokens as u32), (ATTENTION_THREADS, 1, 1), shared as u32, &a) };
+        };
+        let chunk_positions = attention_chunk_positions(layout.cache_len, layout.max_len, layout.sliding_window);
+        let shared = attention_shared_bytes(layout.head_dim, chunk_positions);
+        if shared > self.shared_limit {
+            return Err(Error::InvalidArgument(format!("the attention needs {shared} bytes of shared memory, the limit is {}", self.shared_limit)));
+        }
         let mut a = Args::new();
         a.buf(k_cache).buf(v_cache).buf(q).buf(out).buf(&workspace.part).buf(&workspace.arrivals);
         a.push((layout.q_heads / layout.kv_heads) as i32).push(layout.cache_len as i32).push(scale).buf(pos_dev);
-        a.push(chunk_positions as i32).push(layout.q_heads as i32);
+        a.push(chunk_positions as i32).push(layout.q_heads as i32).push(layout.sliding_window as i32);
         // SAFETY: the arguments match `attention_batch_h<HD>`; the positions read from `pos_dev` must be below `layout.max_len` (the caller's contract).
         unsafe {
             functions[idx].launch(stream, (layout.q_heads as u32, ATTENTION_CHUNKS as u32, tokens as u32), (threads[idx], 1, 1), shared as u32, &a)
@@ -286,8 +315,85 @@ impl PrefillLayer {
         check_len(act_scale, tokens, "act_scale")?;
         check_len(v, tokens * inter, "gated output")?;
         let mut a = Args::new();
-        a.buf(gu).buf(act_scale).buf(v).push(inter as i32).push(scales.0).push(scales.1).push(matches!(activation, Activation::Relu2) as i32);
+        let act_id = match activation {
+            Activation::Silu => 0i32,
+            Activation::Relu2 => 1i32,
+            Activation::Gelu => 2i32,
+        };
+        a.buf(gu).buf(act_scale).buf(v).push(inter as i32).push(scales.0).push(scales.1).push(act_id);
         // SAFETY: the arguments match `gated_batch`.
         unsafe { self.gated.launch(stream, (inter.div_ceil(256) as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Batched gated activation supporting SiLU (0), ReLU² (1), and `GGML_GELU_FP16` (2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_act(
+        &self,
+        stream: &Stream,
+        tokens: usize,
+        inter: usize,
+        gu: &DeviceBuffer<i32>,
+        act_scale: &DeviceBuffer<f32>,
+        v: &DeviceBuffer<f32>,
+        scales: (f32, f32),
+        activation_id: i32,
+    ) -> Result<()> {
+        check_len(gu, tokens * 2 * inter, "gate/up result")?;
+        check_len(act_scale, tokens, "act_scale")?;
+        check_len(v, tokens * inter, "gated output")?;
+        let mut a = Args::new();
+        a.buf(gu).buf(act_scale).buf(v).push(inter as i32).push(scales.0).push(scales.1).push(activation_id);
+        // SAFETY: the arguments match `gated_batch`.
+        unsafe { self.gated.launch(stream, (inter.div_ceil(256) as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Batched dequantization of `raw[t * cols + i]` by `post_scale(weight_scale, act_scale[t])` into `dst[t * dst_stride + dst_off + i]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_scale_copy_batch(
+        &self,
+        stream: &Stream,
+        tokens: usize,
+        raw: &DeviceBuffer<i32>,
+        act_scale: &DeviceBuffer<f32>,
+        weight_scale: f32,
+        dst: &DeviceBuffer<f32>,
+        dst_stride: usize,
+        dst_off: usize,
+        cols: usize,
+    ) -> Result<()> {
+        check_len(raw, tokens * cols, "post_scale_copy_batch raw")?;
+        check_len(act_scale, tokens, "post_scale_copy_batch act_scale")?;
+        check_len(dst, tokens * dst_stride, "post_scale_copy_batch dst")?;
+        let mut a = Args::new();
+        a.buf(raw).buf(act_scale).push(weight_scale).buf(dst).push(dst_stride as i32).push(dst_off as i32).push(cols as i32);
+        // SAFETY: the arguments match `post_scale_copy_batch`.
+        unsafe { self.post_scale_copy_batch.launch(stream, (cols.div_ceil(256) as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Batched gated activation of separately projected gate/up `pf.gemm` outputs with independent per-token scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_scale_gated_batch(
+        &self,
+        stream: &Stream,
+        tokens: usize,
+        inter: usize,
+        raw_gate: &DeviceBuffer<i32>,
+        scale_gate: &DeviceBuffer<f32>,
+        ws_gate: f32,
+        raw_up: &DeviceBuffer<i32>,
+        scale_up: &DeviceBuffer<f32>,
+        ws_up: f32,
+        activation_id: i32,
+        dst: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        check_len(raw_gate, tokens * inter, "post_scale_gated_batch gate")?;
+        check_len(scale_gate, tokens, "post_scale_gated_batch scale_gate")?;
+        check_len(raw_up, tokens * inter, "post_scale_gated_batch up")?;
+        check_len(scale_up, tokens, "post_scale_gated_batch scale_up")?;
+        check_len(dst, tokens * inter, "post_scale_gated_batch dst")?;
+        let mut a = Args::new();
+        a.buf(raw_gate).buf(scale_gate).push(ws_gate).buf(raw_up).buf(scale_up).push(ws_up).push(activation_id).buf(dst).push(inter as i32);
+        // SAFETY: the arguments match `post_scale_gated_batch`.
+        unsafe { self.post_scale_gated_batch.launch(stream, (inter.div_ceil(256) as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
     }
 }

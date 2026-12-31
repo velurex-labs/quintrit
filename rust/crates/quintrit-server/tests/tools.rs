@@ -4,7 +4,7 @@ mod common;
 
 use common::{Command, Script};
 use quintrit_runtime::{FinishReason, ModelArchitecture};
-use quintrit_server::ServerConfig;
+use quintrit_server::{ServerConfig, ThinkingMode};
 use serde_json::{json, Value};
 
 fn weather_tool() -> Value {
@@ -152,4 +152,77 @@ fn tool_choice_none_omits_tools_from_prompt() {
     let json = conn.response().ok();
     assert_eq!(json["choices"][0]["finish_reason"], "stop");
     assert_eq!(json["choices"][0]["message"]["content"], "Plain reply.");
+}
+
+#[test]
+fn models_endpoint_lists_reasoning_efforts_for_reasoning_architectures() {
+    let (server, _script) = Script::server_with_arch(config(), ModelArchitecture::Qwen35);
+    let list = server.get("/v1/models?detailed=true").ok();
+    let efforts = list["data"][0]["reasoning_efforts"].as_array().expect("reasoning_efforts must be present");
+    assert!(efforts.iter().any(|v| v == "none"));
+    assert!(efforts.iter().any(|v| v == "minimal"));
+    assert!(efforts.iter().any(|v| v == "high"));
+    assert!(efforts.iter().any(|v| v == "max"));
+
+    let single = server.get("/v1/models/test-tools").ok();
+    assert_eq!(single["id"], "test-tools");
+    assert!(single["reasoning_efforts"].is_array());
+}
+
+#[test]
+fn accepts_dotted_tool_names_more_than_64_tools_and_effort_aliases() {
+    let (server, script) = Script::server_with_arch_and_context(config(), ModelArchitecture::Qwen35, 32_768);
+    let mut tools: Vec<Value> = (0..80)
+        .map(|i| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": format!("mcp.tool_{i}"),
+                    "description": "Synthetic tool",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}
+                }
+            })
+        })
+        .collect();
+    tools.push(weather_tool());
+
+    let body = json!({
+        "messages": [
+            {"role": "user", "content": "Think first."},
+            {"role": "assistant", "content": null, "reasoning_content": "Brief thought."},
+            {"role": "user", "content": "Now call tool."}
+        ],
+        "tools": tools,
+        "reasoning_effort": "minimal",
+        "parallel_tool_calls": false
+    });
+    let conn = server.start_post("/v1/chat/completions", &body);
+    let prompt = script.began();
+    assert!(prompt.contains("Reasoning effort is set to low."), "{prompt}");
+    assert!(prompt.contains("Call at most ONE function in your next reply."), "{prompt}");
+    assert!(prompt.contains("mcp.tool_79"), "{prompt}");
+    let raw = "OK</think>\n\n\
+               <tool_call><function=mcp.tool_0><parameter=x>\n1\n</parameter></function></tool_call>\n\
+               <tool_call><function=mcp.tool_1><parameter=x>\n2\n</parameter></function></tool_call>";
+    script.send(Command::Text(raw));
+    script.send(Command::Finish(FinishReason::EndOfSequence));
+    let json = conn.response().ok();
+    let calls = json["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "parallel_tool_calls=false must cap emitted calls to one: {calls:?}");
+    assert_eq!(calls[0]["function"]["name"], "mcp.tool_0");
+}
+
+#[test]
+fn default_thinking_mode_on_opens_think_without_tools() {
+    let cfg = ServerConfig { default_thinking: ThinkingMode::On, ..config() };
+    let (server, script) = Script::server_with_arch(cfg, ModelArchitecture::Qwen35);
+    let body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+    let conn = server.start_post("/v1/chat/completions", &body);
+    let prompt = script.began();
+    assert!(prompt.ends_with("<|im_start|>assistant\n<think>\n"), "{prompt}");
+    script.send(Command::Text("Reasoning.</think>\n\nHi!"));
+    script.send(Command::Finish(FinishReason::EndOfSequence));
+    let json = conn.response().ok();
+    assert_eq!(json["choices"][0]["message"]["reasoning_content"], "Reasoning.");
+    assert_eq!(json["choices"][0]["message"]["content"], "Hi!");
 }

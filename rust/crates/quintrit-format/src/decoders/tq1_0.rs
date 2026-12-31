@@ -9,7 +9,7 @@
 //! - Decoding needs no division: $d_n = \lfloor 3 (3^n q \bmod 256) / 256 \rfloor$.
 //! - `d`: 2-byte FP16 per-block scale factor.
 
-use super::TernaryDecoder;
+use super::{half_to_f32, TernaryDecoder};
 use crate::gguf::GGML_TYPE_TQ1_0;
 use quintrit_core::pack::PARALLEL_MIN_WEIGHTS;
 use rayon::prelude::*;
@@ -124,4 +124,88 @@ impl TernaryDecoder for Tq1_0Decoder {
     fn transcode_to_velurex_tiled(&self, data: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
         crate::transcoder::transcode_to_tiled(self, data, rows, cols, 32)
     }
+}
+
+/// Weights per output scale block (`quintrit_core::block_scaled::SCALE_BLOCK`).
+const SCALE_BLOCK: usize = 64;
+/// Rows decoded and packed together by [`decode_tq1_0_packed`].
+const PACKED_GROUP_ROWS: usize = 8;
+
+/// Decodes one 54-byte `TQ1_0` block into 256 trits.
+#[inline]
+fn decode_tq1_0_block(block: &[u8], out_block: &mut [i8]) {
+    const POW3: [u32; 5] = [1, 3, 9, 27, 81];
+    let digit = |byte: u8, n: usize| -> i8 {
+        let q = (byte as u32 * POW3[n]) as u8 as u32;
+        (((q * 3) >> 8) as i16 - 1) as i8
+    };
+    let qs = &block[0..48];
+    let qh = &block[48..52];
+    let (out_32, rest) = out_block.split_at_mut(160);
+    let (out_16, out_4) = rest.split_at_mut(80);
+    for (n, plane) in out_32.chunks_exact_mut(32).enumerate() {
+        for m in 0..32 {
+            plane[m] = digit(qs[m], n);
+        }
+    }
+    for (n, plane) in out_16.chunks_exact_mut(16).enumerate() {
+        for m in 0..16 {
+            plane[m] = digit(qs[32 + m], n);
+        }
+    }
+    for (n, plane) in out_4.chunks_exact_mut(4).enumerate() {
+        for j in 0..4 {
+            plane[j] = digit(qh[j], n);
+        }
+    }
+}
+
+/// Decodes a `TQ1_0` tensor directly into the 5-planar layout of [`quintrit_core::pack::pack_matrix`]
+/// (`rows * cols.div_ceil(160) * 32` bytes) and one `f32` scale per 64 weights (each 256-weight
+/// `TQ1_0` block contributes its `f16` scale four times).
+pub fn decode_tq1_0_packed(data: &[u8], rows: usize, cols: usize) -> Result<(Vec<u8>, Vec<f32>), String> {
+    use quintrit_core::pack::{pack_matrix_into, BLOCK_BYTES_5, QK_5};
+    if cols == 0 || !cols.is_multiple_of(QK_TQ1_0) {
+        return Err(format!("a TQ1_0 row of {cols} weights is not a multiple of the block size {QK_TQ1_0}"));
+    }
+    let n = rows.checked_mul(cols).ok_or("TQ1_0 tensor too large")?;
+    let expected = n / QK_TQ1_0 * BLOCK_BYTES_TQ1_0;
+    if data.len() != expected {
+        return Err(format!("TQ1_0 data of {} bytes does not hold {rows} x {cols} weights (expected {expected})", data.len()));
+    }
+    let row_bytes = cols / QK_TQ1_0 * BLOCK_BYTES_TQ1_0;
+    let packed_row_bytes = cols.div_ceil(QK_5) * BLOCK_BYTES_5;
+    let mut packed = vec![0u8; rows * packed_row_bytes];
+    let mut scales = vec![0f32; n / SCALE_BLOCK];
+    if rows == 0 {
+        return Ok((packed, scales));
+    }
+    let scales_per_row = cols / SCALE_BLOCK;
+    let per_block = QK_TQ1_0 / SCALE_BLOCK;
+
+    let convert = |trits: &mut Vec<i8>, data: &[u8], packed: &mut [u8], scales: &mut [f32]| {
+        let group_rows = data.len() / row_bytes;
+        trits.resize(group_rows * cols, 0);
+        for ((dst, block_scales), block) in trits
+            .chunks_exact_mut(QK_TQ1_0)
+            .zip(scales.chunks_exact_mut(per_block))
+            .zip(data.chunks_exact(BLOCK_BYTES_TQ1_0))
+        {
+            decode_tq1_0_block(block, dst);
+            block_scales.fill(half_to_f32(u16::from_le_bytes([block[52], block[53]])));
+        }
+        pack_matrix_into(trits, group_rows, cols, packed);
+    };
+
+    if n >= PARALLEL_MIN_WEIGHTS {
+        packed
+            .par_chunks_mut(PACKED_GROUP_ROWS * packed_row_bytes)
+            .zip(scales.par_chunks_mut(PACKED_GROUP_ROWS * scales_per_row))
+            .zip(data.par_chunks(PACKED_GROUP_ROWS * row_bytes))
+            .for_each_init(Vec::new, |trits, ((p, s), d)| convert(trits, d, p, s));
+    } else {
+        let mut trits = Vec::new();
+        convert(&mut trits, data, &mut packed, &mut scales);
+    }
+    Ok((packed, scales))
 }

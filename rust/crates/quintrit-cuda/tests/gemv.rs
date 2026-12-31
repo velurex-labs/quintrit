@@ -178,6 +178,17 @@ fn gated_epilogue_matches_the_reference_activation() {
                     let p = gv.max(0.0);
                     ((p * p) * uv) as f64
                 }
+                Activation::Gelu => {
+                    let a = if gv <= -10.0 {
+                        0.0
+                    } else if gv >= 10.0 {
+                        gv as f64
+                    } else {
+                        let x = gv as f64;
+                        0.5 * x * (1.0 + (0.7978845608028654 * x * (1.0 + 0.044715 * x * x)).tanh())
+                    };
+                    a * uv as f64
+                }
             };
             assert!(close(got[i], want, 2e-5, 1e-6), "{activation:?} row {i}: gpu {} want {want}", got[i]);
             max_abs = max_abs.max((got[i] as f64).abs());

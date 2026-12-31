@@ -17,6 +17,8 @@ pub enum Activation {
     Silu,
     /// Squared ReLU: `max(gate, 0)^2 * up`.
     Relu2,
+    /// GeGLU: `gelu_fp16(gate) * up` matching `ops::geglu`.
+    Gelu,
 }
 
 /// Arguments of the epilogues; mirrors `EpArgs` of `kernels/gemv.cu` (128 bytes).
@@ -248,6 +250,7 @@ impl Gemv {
             activation: match activation {
                 Activation::Silu => 0,
                 Activation::Relu2 => 1,
+                Activation::Gelu => 2,
             },
             sum_out: sum_out.ptr().0,
             ..EpilogueArgs::default()

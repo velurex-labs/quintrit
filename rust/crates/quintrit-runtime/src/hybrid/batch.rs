@@ -156,6 +156,21 @@ impl Proj {
                     l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
                 }
             }
+            Weights::Q2K(l) => {
+                for t in 0..tokens {
+                    l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                }
+            }
+            Weights::Q3K(l) => {
+                for t in 0..tokens {
+                    l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                }
+            }
+            Weights::Q4K(l) => {
+                for t in 0..tokens {
+                    l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
+                }
+            }
             Weights::Q6K(l) => {
                 for t in 0..tokens {
                     l.forward_f32(&x[t * cols..(t + 1) * cols], &mut out[t * rows..(t + 1) * rows]);
@@ -179,7 +194,15 @@ struct Chunk {
 }
 
 impl GatedDeltaNet {
-    fn forward_batch(&self, x: &[f32], kv: &mut KVCache, out: &mut [f32], s: &mut HybridBatch, c: Chunk) {
+    fn forward_batch(
+        &self,
+        x: &[f32],
+        kv: &mut KVCache,
+        out: &mut [f32],
+        s: &mut HybridBatch,
+        c: Chunk,
+        mut snapshots: Option<&mut [Vec<f32>]>,
+    ) {
         let Chunk { tokens: n, threads, .. } = c;
         let hd = self.head_dim;
         let ch = self.channels();
@@ -205,18 +228,40 @@ impl GatedDeltaNet {
         }
 
         // The causal convolution, channel by channel over the tokens.
+        let (rec_off, conv_len, ssm_len) = kv.recurrent_layout_entry(self.rec_index);
         let (conv_state, ssm_state) = kv.recurrent_state_mut(self.rec_index);
         let km1 = self.kernel - 1;
         let conv = sized(&mut s.c, n * ch);
         let (a, kernel) = (&*a, self.kernel);
+        let capture_snaps = snapshots.as_ref().is_some_and(|sn| n > 1 && sn.len() >= n - 1);
+        let mut conv_snaps_local: Vec<Vec<f32>> = if capture_snaps {
+            vec![vec![0.0f32; conv_len]; n - 1]
+        } else {
+            Vec::new()
+        };
+        let mut ssm_snaps_local: Vec<Vec<f32>> = if capture_snaps {
+            vec![vec![0.0f32; ssm_len]; n - 1]
+        } else {
+            Vec::new()
+        };
+        let conv_snap_ptrs: Vec<usize> = conv_snaps_local.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+        let ssm_snap_ptrs: Vec<usize> = ssm_snaps_local.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
         pool.install(|| {
             columns(conv, ch, CHANNELS).into_par_iter().zip(conv_state.par_chunks_mut(km1 * CHANNELS)).for_each(
                 |(mut run, state)| {
                     let (first, width) = (run.first, run.rows[0].len());
                     let weights = &self.conv_w[first * kernel..(first + width) * kernel];
+                    let state_off = first * km1;
                     for (t, o) in run.rows.iter_mut().enumerate() {
                         let input = &a[t * ch + first..t * ch + first + width];
                         causal_conv_step(state, weights, kernel, input, None, o);
+                        if capture_snaps && t + 1 < n {
+                            // SAFETY: each parallel task owns disjoint `[state_off..state_off + state.len()]`.
+                            unsafe {
+                                let dst = (conv_snap_ptrs[t] as *mut f32).add(state_off);
+                                std::ptr::copy_nonoverlapping(state.as_ptr(), dst, state.len());
+                            }
+                        }
                     }
                 },
             );
@@ -262,6 +307,13 @@ impl GatedDeltaNet {
                             delta[j] = (v[j] - sum) * beta[t * nv + h];
                         }
                         rank_one_update(st, k, &delta, hd);
+                        if capture_snaps && t + 1 < n {
+                            // SAFETY: each parallel task owns disjoint head `h` at `h * hd * hd`.
+                            unsafe {
+                                let dst = (ssm_snap_ptrs[t] as *mut f32).add(h * hd * hd);
+                                std::ptr::copy_nonoverlapping(st.as_ptr(), dst, st.len());
+                            }
+                        }
                         for j in 0..hd {
                             out[j] = ggml_vec_dot_f32(&st[j * hd..(j + 1) * hd], q) * scale;
                         }
@@ -282,6 +334,14 @@ impl GatedDeltaNet {
                 }
             });
         });
+        if capture_snaps {
+            if let Some(snaps) = snapshots.as_deref_mut() {
+                for t in 0..n - 1 {
+                    snaps[t][rec_off..rec_off + conv_len].copy_from_slice(&conv_snaps_local[t]);
+                    snaps[t][rec_off + conv_len..rec_off + conv_len + ssm_len].copy_from_slice(&ssm_snaps_local[t]);
+                }
+            }
+        }
         self.out.forward_batch(o, out, n, &mut s.proj, threads);
     }
 }
@@ -659,6 +719,29 @@ impl HybridModel {
         eps: f32,
         s: &mut HybridBatch,
     ) {
+        self.forward_layers_batch_with_snapshots(x, pos0, tokens, kv, eps, s, None);
+    }
+
+    /// Like [`HybridModel::forward_layers_batch`], but when `snapshots` is `Some` (length at least `tokens - 1`, each
+    /// sized to `kv.recurrent_len()`), captures the exact post-token recurrent state after each token `0..tokens - 1`
+    /// so speculative decoding can roll back a hybrid model to any accepted prefix without recomputing the trunk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_layers_batch_with_snapshots(
+        &self,
+        x: &mut [f32],
+        pos0: usize,
+        tokens: usize,
+        kv: &mut KVCache,
+        eps: f32,
+        s: &mut HybridBatch,
+        mut snapshots: Option<&mut [Vec<f32>]>,
+    ) {
+        if let Some(snaps) = snapshots.as_deref_mut() {
+            let rlen = kv.recurrent_len();
+            for snap in snaps.iter_mut().take(tokens.saturating_sub(1)) {
+                snap.resize(rlen, 0.0);
+            }
+        }
         let h = x.len() / tokens;
         let threads = self.threads();
         let c = Chunk { pos0, tokens, threads };
@@ -674,7 +757,7 @@ impl HybridModel {
         for layer in &self.layers {
             norm(x, &layer.attn_norm, xn_s);
             match &layer.mixer {
-                Mixer::DeltaNet(m) => m.forward_batch(xn_s, kv, mix_s, s, c),
+                Mixer::DeltaNet(m) => m.forward_batch(xn_s, kv, mix_s, s, c, snapshots.as_deref_mut()),
                 Mixer::Attention(m) => m.forward_batch(xn_s, kv, mix_s, s, c),
                 Mixer::Mamba2(m) => m.forward_batch(xn_s, kv, mix_s, s, c),
                 Mixer::PlainAttention(m) => m.forward_batch(xn_s, kv, mix_s, s, c),
@@ -694,6 +777,65 @@ impl HybridModel {
                 pool.install(|| x.par_chunks_mut(h).zip(mix_s.par_chunks(h)).for_each(|(x, m)| add_residual(x, m)));
             }
         }
+        s.xn = xn;
+        s.mix = mix;
+    }
+}
+
+impl super::MtpHead {
+    /// Batched MTP KV-cache catch-up for `tokens` consecutive positions `pos0..pos0 + tokens`:
+    /// `tok_ids[i]` is paired with `h_prev[i * h .. (i + 1) * h]`. Does not compute LM-head logits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_batch(
+        &self,
+        model: &HybridModel,
+        tok_ids: &[u32],
+        h_prev: &[f32],
+        pos0: usize,
+        mtp_kv: &mut KVCache,
+        eps: f32,
+        s: &mut HybridBatch,
+    ) {
+        let tokens = tok_ids.len();
+        if tokens == 0 {
+            return;
+        }
+        let h = h_prev.len() / tokens;
+        let threads = model.threads();
+        let c = Chunk { pos0, tokens, threads };
+        let pool = quintrit_core::threading::get_thread_pool(threads);
+
+        let mut concat = vec![0.0f32; tokens * 2 * h];
+        pool.install(|| {
+            concat
+                .par_chunks_mut(2 * h)
+                .zip(tok_ids.par_iter())
+                .zip(h_prev.par_chunks(h))
+                .for_each(|((dst, &tok), hp)| {
+                    let mut e_buf = vec![0.0f32; h];
+                    if let Some(emb) = &self.embed_tokens {
+                        emb.dequantize_row(tok as usize, &mut e_buf);
+                    } else {
+                        model.embed(tok as usize, &mut e_buf);
+                    }
+                    rms_norm(&e_buf, &self.enorm, eps, &mut dst[..h]);
+                    rms_norm(hp, &self.hnorm, eps, &mut dst[h..]);
+                });
+        });
+
+        let mut cur = vec![0.0f32; tokens * h];
+        self.eh_proj.forward_batch(&concat, &mut cur, tokens, &mut s.proj, threads);
+
+        let mut xn = std::mem::take(&mut s.xn);
+        let mut mix = std::mem::take(&mut s.mix);
+        let (xn_s, mix_s) = (sized(&mut xn, tokens * h), sized(&mut mix, tokens * h));
+        pool.install(|| {
+            xn_s.par_chunks_mut(h)
+                .zip(cur.par_chunks(h))
+                .for_each(|(o, x)| rms_norm(x, &self.attn_norm, eps, o));
+        });
+        self.attn.forward_batch(xn_s, mtp_kv, mix_s, s, c);
+        // Only the attention KV cache is needed for subsequent draft steps; FFN and output norm have no persistent state.
         s.xn = xn;
         s.mix = mix;
     }
@@ -855,6 +997,11 @@ mod tests {
             .collect();
         let recurrent_lens = vec![(3 * channels, nv * dhd * dhd), (3 * (di + 2 * ng * ds), ds * di)];
         HybridModel {
+            nemochonk: None,
+            qwen3next: None,
+            udream: None,
+            vortiax: None,
+            mtp: None,
             layers,
             embedding: r.f32(VOCAB, H),
             embedding_inverse: None,
@@ -915,5 +1062,199 @@ mod tests {
             assert_eq!(bits(gc), bits(wc), "convolution state {index}");
             assert_eq!(bits(gs), bits(ws), "recurrent state {index}");
         }
+    }
+
+    #[test]
+    fn deltanet_snapshots_match_token_by_token_states() {
+        let mut m = model(19);
+        // Keep only DeltaNet + GatedAttention layers (Qwen3.5 structure).
+        m.layers.truncate(2);
+        m.attn_layers = 1;
+        m.recurrent_lens.truncate(1);
+        let tokens = 6usize;
+        let mut ref_cache = KVCache::try_new_hybrid(1, tokens + 4, KV_HEADS, HEAD, &m.recurrent_lens).unwrap();
+        let mut scratch = HybridScratch::default();
+        let mut want_snaps: Vec<Vec<f32>> = Vec::new();
+        for t in 0..tokens {
+            let mut x = vec![0.0f32; H];
+            m.embed((t * 7 + 3) % VOCAB, &mut x);
+            m.forward_layers(&mut x, t, &mut ref_cache, 1e-6, &mut scratch);
+            let mut snap = Vec::new();
+            ref_cache.save_recurrent(&mut snap);
+            want_snaps.push(snap);
+        }
+
+        let mut got_cache = KVCache::try_new_hybrid(1, tokens + 4, KV_HEADS, HEAD, &m.recurrent_lens).unwrap();
+        let mut batch = HybridBatch::default();
+        let mut x = vec![0.0f32; tokens * H];
+        for t in 0..tokens {
+            m.embed((t * 7 + 3) % VOCAB, &mut x[t * H..(t + 1) * H]);
+        }
+        let mut snaps = vec![Vec::new(); tokens - 1];
+        m.forward_layers_batch_with_snapshots(&mut x, 0, tokens, &mut got_cache, 1e-6, &mut batch, Some(&mut snaps));
+
+        for t in 0..tokens - 1 {
+            assert_eq!(bits(&snaps[t]), bits(&want_snaps[t]), "recurrent snapshot mismatch at token {t}");
+        }
+        // Verify rollback via truncate_hybrid restores exact state at token 2 and subsequent tokens match ref_cache.
+        got_cache.truncate_hybrid(3, &snaps[2]);
+        let mut after_rollback = Vec::new();
+        got_cache.save_recurrent(&mut after_rollback);
+        assert_eq!(bits(&after_rollback), bits(&want_snaps[2]));
+    }
+
+    #[test]
+    fn mtp_prefill_batch_matches_token_by_token_and_greedy_speculative_parity() {
+        let mut r = Rng(42);
+        let mut m = model(42);
+        m.layers.truncate(2);
+        m.attn_layers = 1;
+        m.recurrent_lens.truncate(1);
+        let mtp = crate::hybrid::MtpHead {
+            eh_proj: r.f32(H, 2 * H),
+            enorm: r.norm(H),
+            hnorm: r.norm(H),
+            attn_norm: r.norm(H),
+            attn: GatedAttention {
+                q: r.f32(2 * 4 * HEAD, H),
+                k: r.f32(KV_HEADS * HEAD, H),
+                v: r.f32(KV_HEADS * HEAD, H),
+                o: r.f32(H, 4 * HEAD),
+                q_norm: r.norm(HEAD),
+                k_norm: r.norm(HEAD),
+                n_head: 4,
+                n_kv: KV_HEADS,
+                head_dim: HEAD,
+                rope: RopeConfig::plain(RopeMode::Neox, 16, 10_000.0, 4096),
+                eps: 1e-6,
+                attn_index: 0,
+            },
+            post_norm: r.norm(H),
+            ffn: r.swiglu(),
+            shared_head_norm: Some(r.norm(H)),
+            embed_tokens: None,
+            shared_head_head: None,
+        };
+        let out_norm = r.norm(H);
+        let eps = 1e-6;
+
+        // 1. Check MtpHead::prefill_batch leaves bit-identical KV cache to MtpHead::forward_token.
+        let tok_ids: Vec<u32> = vec![1, 5, 11, 23, 3];
+        let h_prevs = r.floats(tok_ids.len() * H, 0.5);
+        let mut kv_ref = KVCache::try_new(1, 32, KV_HEADS, HEAD).unwrap();
+        let mut scratch = HybridScratch::default();
+        let mut h_out = vec![0.0f32; H];
+        for (pos, &tok) in tok_ids.iter().enumerate() {
+            mtp.forward_token(&m, tok as usize, &h_prevs[pos * H..(pos + 1) * H], pos, &mut kv_ref, &out_norm, eps, &mut scratch, &mut h_out, None);
+        }
+        let mut kv_batch = KVCache::try_new(1, 32, KV_HEADS, HEAD).unwrap();
+        let mut batch = HybridBatch::default();
+        mtp.prefill_batch(&m, &tok_ids, &h_prevs, 0, &mut kv_batch, eps, &mut batch);
+        for pos in 0..tok_ids.len() {
+            for head in 0..KV_HEADS {
+                assert_eq!(kv_batch.get_key(0, pos, head), kv_ref.get_key(0, pos, head), "MTP K mismatch at pos {pos}");
+                assert_eq!(kv_batch.get_val(0, pos, head), kv_ref.get_val(0, pos, head), "MTP V mismatch at pos {pos}");
+            }
+        }
+
+        // 2. Check greedy speculative verification + rollback produces 100% identical tokens to non-speculative greedy.
+        let prompt = [2u32, 9, 17];
+        let gen_len = 12usize;
+        let mut sampler = crate::sampler::Sampler::new(crate::sampler::SamplingConfig::greedy());
+
+        // Reference non-speculative greedy tokens:
+        let mut kv_plain = KVCache::try_new_hybrid(1, 64, KV_HEADS, HEAD, &m.recurrent_lens).unwrap();
+        let mut logits = vec![0.0f32; VOCAB];
+        let mut x = vec![0.0f32; H];
+        let mut xn = vec![0.0f32; H];
+        for (pos, &tok) in prompt.iter().enumerate() {
+            m.embed(tok as usize, &mut x);
+            m.forward_layers(&mut x, pos, &mut kv_plain, eps, &mut scratch);
+        }
+        rms_norm(&x, &out_norm, eps, &mut xn);
+        m.output.forward(&xn, &mut logits, &mut scratch.proj);
+        let mut want_tokens = Vec::with_capacity(gen_len);
+        let mut cur_tok = sampler.sample(&logits);
+        want_tokens.push(cur_tok);
+        for step in 1..gen_len {
+            let pos = prompt.len() + step - 1;
+            m.embed(cur_tok as usize, &mut x);
+            m.forward_layers(&mut x, pos, &mut kv_plain, eps, &mut scratch);
+            rms_norm(&x, &out_norm, eps, &mut xn);
+            m.output.forward(&xn, &mut logits, &mut scratch.proj);
+            cur_tok = sampler.sample(&logits);
+            want_tokens.push(cur_tok);
+        }
+
+        // Speculative greedy tokens with n_draft = 3:
+        let mut kv_spec = KVCache::try_new_hybrid(1, 64, KV_HEADS, HEAD, &m.recurrent_lens).unwrap();
+        let mut kv_mtp = KVCache::try_new(1, 64, KV_HEADS, HEAD).unwrap();
+        let mut pending_h = vec![0.0f32; H];
+        let mut prompt_x = vec![0.0f32; prompt.len() * H];
+        for (i, &tok) in prompt.iter().enumerate() {
+            m.embed(tok as usize, &mut prompt_x[i * H..(i + 1) * H]);
+        }
+        m.forward_layers_batch(&mut prompt_x, 0, prompt.len(), &mut kv_spec, eps, &mut batch);
+        let mut prompt_h = vec![0.0f32; prompt.len() * H];
+        for i in 0..prompt.len() {
+            rms_norm(&prompt_x[i * H..(i + 1) * H], &out_norm, eps, &mut prompt_h[i * H..(i + 1) * H]);
+        }
+        let mut h_prev_p = vec![0.0f32; prompt.len() * H];
+        h_prev_p[H..].copy_from_slice(&prompt_h[..(prompt.len() - 1) * H]);
+        mtp.prefill_batch(&m, &prompt, &h_prev_p, 0, &mut kv_mtp, eps, &mut batch);
+        pending_h.copy_from_slice(&prompt_h[(prompt.len() - 1) * H..]);
+        m.output.forward(&pending_h, &mut logits, &mut scratch.proj);
+
+        let mut got_tokens = Vec::with_capacity(gen_len);
+        let mut cur_tok = sampler.sample(&logits);
+        got_tokens.push(cur_tok);
+        let mut cur_pos = prompt.len();
+        let mut draft_logits = vec![0.0f32; VOCAB];
+        let mut snaps = vec![Vec::new(); 3];
+        while got_tokens.len() < gen_len {
+            let n_draft = 3.min(gen_len - got_tokens.len());
+            let mut h_in = pending_h.clone();
+            let mut h_next = vec![0.0f32; H];
+            let mut d_tok = cur_tok;
+            let mut drafts = Vec::with_capacity(n_draft);
+            for d_idx in 0..n_draft {
+                mtp.forward_token(&m, d_tok as usize, &h_in, cur_pos + d_idx, &mut kv_mtp, &out_norm, eps, &mut scratch, &mut h_next, Some(&mut draft_logits));
+                let s = sampler.sample(&draft_logits);
+                drafts.push(s);
+                d_tok = s;
+                std::mem::swap(&mut h_in, &mut h_next);
+            }
+            let verify_len = drafts.len() + 1;
+            let mut vx = vec![0.0f32; verify_len * H];
+            m.embed(cur_tok as usize, &mut vx[..H]);
+            for (i, &dt) in drafts.iter().enumerate() {
+                m.embed(dt as usize, &mut vx[(i + 1) * H..(i + 2) * H]);
+            }
+            m.forward_layers_batch_with_snapshots(&mut vx, cur_pos, verify_len, &mut kv_spec, eps, &mut batch, Some(&mut snaps[..drafts.len()]));
+            let mut vh = vec![0.0f32; verify_len * H];
+            let mut vlogits = vec![vec![0.0f32; VOCAB]; verify_len];
+            for i in 0..verify_len {
+                rms_norm(&vx[i * H..(i + 1) * H], &out_norm, eps, &mut vh[i * H..(i + 1) * H]);
+                m.output.forward(&vh[i * H..(i + 1) * H], &mut vlogits[i], &mut scratch.proj);
+            }
+            let (accepted, bonus) = sampler.verify_speculative(&drafts, &[], &vlogits);
+            let a = accepted.len();
+            if a < drafts.len() {
+                kv_spec.truncate_hybrid(cur_pos + a + 1, &snaps[a]);
+            }
+            kv_mtp.truncate(cur_pos + 1);
+            if a > 0 {
+                mtp.prefill_batch(&m, &accepted, &vh[..a * H], cur_pos + 1, &mut kv_mtp, eps, &mut batch);
+            }
+            pending_h.copy_from_slice(&vh[a * H..(a + 1) * H]);
+            for &t in accepted.iter().chain(std::iter::once(&bonus)) {
+                if got_tokens.len() < gen_len {
+                    got_tokens.push(t);
+                }
+            }
+            cur_tok = bonus;
+            cur_pos += a + 1;
+        }
+        assert_eq!(got_tokens, want_tokens, "greedy MTP speculative tokens must match non-speculative greedy bit-for-bit");
     }
 }

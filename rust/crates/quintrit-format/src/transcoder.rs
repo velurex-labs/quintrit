@@ -228,6 +228,13 @@ pub fn load_and_transcode_gguf_tensor(
         .get(tensor_name)
         .ok_or_else(|| format!("Tensor '{}' not found in GGUF file", tensor_name))?;
 
+    if tensor_info.is_sasori_tq3p {
+        return Err(format!(
+            "Tensor '{}' uses unsupported Sasori TQ3P format (GGML type 43, 198 bytes per 256 weights)",
+            tensor_name
+        ));
+    }
+
     let decoder = get_ternary_decoder(tensor_info.tensor_type)?;
 
     let raw_data = gguf

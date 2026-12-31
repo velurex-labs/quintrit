@@ -479,6 +479,66 @@ impl BlockScaledLayer {
         })
     }
 
+    /// Builds a block-scaled layer from PrismML `PTQ1_0` bytes (128 weights in 28 bytes, 1.75 bpw).
+    pub fn from_ptq1_0(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        use quintrit_core::block_scaled::SCALE_BLOCK;
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(SCALE_BLOCK) {
+            return Err(format!(
+                "a {rows} x {cols} block-scaled projection needs a column count that is a multiple of {SCALE_BLOCK}"
+            ));
+        }
+        let (packed, scales) = quintrit_format::decode_ptq1_0_packed(data, rows, cols)?;
+        Ok(Self {
+            packed,
+            scales,
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            k3_ime2: None,
+        })
+    }
+
+    /// Builds a block-scaled layer from llama.cpp `TQ1_0` bytes (256 weights in 54 bytes, per-block `f16` scale).
+    pub fn from_tq1_0(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        use quintrit_core::block_scaled::SCALE_BLOCK;
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(SCALE_BLOCK) {
+            return Err(format!(
+                "a {rows} x {cols} block-scaled projection needs a column count that is a multiple of {SCALE_BLOCK}"
+            ));
+        }
+        let (packed, scales) = quintrit_format::decode_tq1_0_packed(data, rows, cols)?;
+        Ok(Self {
+            packed,
+            scales,
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            k3_ime2: None,
+        })
+    }
+
+    /// Builds a block-scaled layer from llama.cpp `TQ2_0` bytes (256 weights in 66 bytes, per-block `f16` scale).
+    pub fn from_tq2_0(data: &[u8], rows: usize, cols: usize, num_threads: usize) -> Result<Self, String> {
+        use quintrit_core::block_scaled::SCALE_BLOCK;
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(SCALE_BLOCK) {
+            return Err(format!(
+                "a {rows} x {cols} block-scaled projection needs a column count that is a multiple of {SCALE_BLOCK}"
+            ));
+        }
+        let (packed, scales) = quintrit_format::decode_tq2_0_packed(data, rows, cols)?;
+        Ok(Self {
+            packed,
+            scales,
+            rows,
+            cols,
+            num_threads: num_threads.max(1),
+            #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
+            k3_ime2: None,
+        })
+    }
+
     pub fn set_num_threads(&mut self, threads: usize) {
         self.num_threads = threads.max(1);
     }
@@ -574,6 +634,10 @@ pub enum LinearLayer {
     Q4_0(crate::quant::Q4_0Layer),
     /// Dense `Q4_1` weights (4-bit unsigned nibbles, one F16 scale and min per 32 weights, fed with `Q8_0` activations).
     Q4_1(crate::quant::Q4_1Layer),
+    /// Dense `Q4_K` weights (4-bit K-quant super-blocks of 256 weights, fed with `Q8_K` activations).
+    Q4K(crate::quant::Q4KLayer),
+    /// Dense `Q5_K` weights, fed with `Q8_K` activations.
+    Q5K(crate::quant::K45Layer),
     /// Dense `Q6_K` weights (6-bit super-blocks of 256 weights, fed with `Q8_K` activations).
     Q6K(crate::quant::Q6KLayer),
     /// Dense `BF16` weights (`ggml_vec_dot_bf16`).
@@ -605,7 +669,7 @@ impl LinearLayer {
     pub fn is_dense_quant(&self) -> bool {
         matches!(
             self,
-            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_)
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q4K(_) | Self::Q5K(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_)
         )
     }
 
@@ -620,6 +684,8 @@ impl LinearLayer {
             Self::Q8_0(_) => "Q8_0",
             Self::Q4_0(_) => "Q4_0",
             Self::Q4_1(_) => "Q4_1",
+            Self::Q4K(_) => "Q4_K",
+            Self::Q5K(_) => "Q5_K",
             Self::Q6K(_) => "Q6_K",
             Self::Bf16(_) => "BF16",
             Self::F16(_) => "F16",
@@ -634,6 +700,7 @@ impl LinearLayer {
             Self::Q8_0(l) => l.dequantize_row(row, out),
             Self::Q4_0(l) => l.dequantize_row(row, out),
             Self::Q4_1(l) => l.dequantize_row(row, out),
+            Self::Q4K(l) | Self::Q5K(l) => l.dequantize_row(row, out),
             Self::Q6K(l) => l.dequantize_row(row, out),
             Self::Bf16(l) => l.dequantize_row(row, out),
             Self::F16(l) => l.dequantize_row(row, out),
@@ -647,6 +714,7 @@ impl LinearLayer {
             Self::Q8_0(l) => l.forward_f32(x, out),
             Self::Q4_0(l) => l.forward_f32(x, out),
             Self::Q4_1(l) => l.forward_f32(x, out),
+            Self::Q4K(l) | Self::Q5K(l) => l.forward_f32(x, out),
             Self::Q6K(l) => l.forward_f32(x, out),
             Self::Bf16(l) => l.forward_f32(x, out),
             Self::F16(l) => l.forward_f32(x, out),
@@ -700,7 +768,7 @@ impl LinearLayer {
             Self::QuintritAVX512(layer) => layer.kernel_type(),
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.kernel_type(),
-            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => {
+            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q4K(_) | Self::Q5K(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => {
                 TernaryKernelType::QuintritBlockScaled
             }
         }
@@ -718,6 +786,7 @@ impl LinearLayer {
             Self::Q8_0(layer) => layer.memory_bytes(),
             Self::Q4_0(layer) => layer.memory_bytes(),
             Self::Q4_1(layer) => layer.memory_bytes(),
+            Self::Q4K(layer) | Self::Q5K(layer) => layer.memory_bytes(),
             Self::Q6K(layer) => layer.memory_bytes(),
             Self::Bf16(layer) => layer.memory_bytes(),
             Self::F16(layer) => layer.memory_bytes(),
@@ -736,6 +805,7 @@ impl LinearLayer {
             Self::Q8_0(layer) => layer.shape(),
             Self::Q4_0(layer) => layer.shape(),
             Self::Q4_1(layer) => layer.shape(),
+            Self::Q4K(layer) | Self::Q5K(layer) => layer.shape(),
             Self::Q6K(layer) => layer.shape(),
             Self::Bf16(layer) => layer.shape(),
             Self::F16(layer) => layer.shape(),
@@ -750,7 +820,7 @@ impl LinearLayer {
             Self::QuintritAVX512(layer) => layer.weight_scale(),
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(layer) => layer.weight_scale(),
-            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => 1.0,
+            Self::BlockScaled(_) | Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q4K(_) | Self::Q5K(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => 1.0,
         }
     }
 
@@ -766,6 +836,7 @@ impl LinearLayer {
             Self::Q8_0(l) => l.num_threads(),
             Self::Q4_0(l) => l.num_threads(),
             Self::Q4_1(l) => l.num_threads(),
+            Self::Q4K(l) | Self::Q5K(l) => l.num_threads(),
             Self::Q6K(l) => l.num_threads(),
             Self::Bf16(l) => l.num_threads(),
             Self::F16(l) => l.num_threads(),
@@ -811,6 +882,7 @@ impl LinearLayer {
             Self::Q8_0(l) => l.set_num_threads(t),
             Self::Q4_0(l) => l.set_num_threads(t),
             Self::Q4_1(l) => l.set_num_threads(t),
+            Self::Q4K(l) | Self::Q5K(l) => l.set_num_threads(t),
             Self::Q6K(l) => l.set_num_threads(t),
             Self::Bf16(l) => l.set_num_threads(t),
             Self::F16(l) => l.set_num_threads(t),
@@ -829,7 +901,7 @@ impl LinearLayer {
             Self::Quintrit(_) | Self::QuintritAVX512(_) | Self::BlockScaled(_) => true,
             #[cfg(feature = "bitnet-baseline")]
             Self::BitnetMad(_) => false,
-            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => false,
+            Self::Q8_0(_) | Self::Q4_0(_) | Self::Q4_1(_) | Self::Q4K(_) | Self::Q5K(_) | Self::Q6K(_) | Self::Bf16(_) | Self::F16(_) => false,
         }
     }
 
@@ -849,6 +921,50 @@ impl LinearLayer {
 /// [`LinearLayer::forward`] of several layers that share their input, for `tokens` activation vectors at once:
 /// `outs[i][t * rows ..]` receives layer `i` applied to `acts[t * cols ..]` with the activation scale `act_scales[t]`,
 /// bit for bit the value of the single-vector kernels. The products of all layers form one parallel region.
+/// Like [`forward_batch_int8`], but each layer takes its own quantized activations and scales so layers with
+/// distinct per-projection input norms (`*_norm_in`) still share one parallel region and one post-scaling pass.
+pub(crate) fn forward_batch_int8_multi(
+    layers: &[&LinearLayer],
+    outs: &mut [&mut [f32]],
+    acts: &[&[i8]],
+    act_scales: &[&[f32]],
+    tokens: usize,
+    threads: usize,
+) {
+    use quintrit_core::batch::{gemv_batch_with, BatchJob, BatchKernel};
+    use rayon::prelude::*;
+    assert_eq!(layers.len(), outs.len(), "one output per layer");
+    assert_eq!(layers.len(), acts.len(), "one activation slice per layer");
+    assert_eq!(layers.len(), act_scales.len(), "one scale slice per layer");
+    let kernel = BatchKernel::best().unwrap_or(BatchKernel::Portable);
+    let jobs = layers
+        .iter()
+        .zip(outs.iter_mut())
+        .zip(acts.iter())
+        .map(|((layer, out), act)| {
+            let (weights, tile_rows, rows, cols, _) = layer.tiles();
+            BatchJob { weights, tile_rows, rows, cols, acts: &act[..tokens * cols], out: &mut out[..tokens * rows] }
+        })
+        .collect();
+    gemv_batch_with(kernel, jobs, tokens, threads);
+    // One parallel region for post-scaling all layers (`weight_scale / act_scale` computed once per `(layer, token)`).
+    quintrit_core::threading::get_thread_pool(threads).install(|| {
+        layers.par_iter().zip(outs.par_iter_mut()).zip(act_scales.par_iter()).for_each(|((layer, out), scales)| {
+            let (_, _, rows, _, weight_scale) = layer.tiles();
+            out[..tokens * rows].par_chunks_mut(rows).zip(&scales[..tokens]).for_each(|(out, &act_scale)| {
+                if act_scale > 0.0 {
+                    let post_scale = weight_scale / act_scale;
+                    for v in out.iter_mut() {
+                        *v *= post_scale;
+                    }
+                } else {
+                    out.fill(0.0);
+                }
+            });
+        });
+    });
+}
+
 pub(crate) fn forward_batch_int8(
     layers: &[&LinearLayer],
     outs: &mut [&mut [f32]],

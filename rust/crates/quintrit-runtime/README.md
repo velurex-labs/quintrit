@@ -75,8 +75,8 @@ the tokens one by one.
 
 | Where | Chunk | Models |
 |---|---|---|
-| CPU with AVX-512 VNNI, or AArch64 with the NEON dot product | up to 64 tokens | all supported models |
-| NVIDIA GPU (feature `cuda`) | up to 256 tokens | all supported models |
+| CPU with AVX-512 VNNI, or AArch64 with the NEON dot product | up to 64 tokens | Models with batched CPU kernels |
+| NVIDIA GPU (feature `cuda`) | up to 256 tokens | Models with batched CUDA kernels |
 | other CPUs (for example x86-64 with AVX2 only) | one token | – |
 
 `InferenceEngine::batched_prefill` says whether an engine takes the batched path, `prefill_step_len` the chunk length;
@@ -114,6 +114,11 @@ The weights are transcoded into the GPU layout while the file is read, the KV ca
 replayed CUDA graph. Execution defaults to `GpuMode::Fast` (Flash-Decoding F32 attention and INT8 Tensor-Core `Q2_0`
 batched prefill); `InferenceEngine::load_from_gguf_on_gpu_with_mode(..., GpuMode::Exact)` (or `--exact` in the CLI) selects
 bit-identical CPU parity. `I2_S` models and block-scaled `Q2_0` models (dense, hybrid Qwen3.5 and the mixture-of-experts model Nemotron-H) are supported (head dimensions 32, 64, 128 and 256, contexts up to 7936 tokens); a model the GPU path cannot run is refused with an error that says why.
+
+The NemoChonk Nano text decoder runs mixed-precision GGUF models with `PTQ1_0` routed experts, including
+Ternary Bonsai 3.2. It processes prompts one token at a time. CUDA keeps the quantized projection and expert
+weights on the device while the host maintains attention and recurrent state. The 95B Bonsai 3.2 variant needs
+about 21.9 GiB of device memory for weights, plus execution buffers.
 `quintrit_runtime::gpu::GpuModel` holds the weights and makes independent sessions (`GpuModel::new_session`), each with its own KV
 cache. The example `examples/gpu_decode_bench.rs` measures the device time of a token. See
 [the GPU guide](../../../docs/guides/gpu.md).
@@ -129,16 +134,16 @@ encoding; the C library and the Python package do not include them. Build with
 ## Modules
 
 - **`config`**: Architecture and hyperparameter detection from GGUF metadata (BitNet b1.58, Falcon3, LLaMA, Qwen2, Qwen3,
-  Qwen3.5, Nemotron-H MoE), including RoPE pairing, partial rotation and YaRN scaling.
+  Qwen3.5, Nemotron-H MoE, NemoChonk Nano), including RoPE pairing, partial rotation and YaRN scaling.
 - **`hybrid`**: The layers that are not plain attention blocks: Qwen3.5 (Gated DeltaNet linear attention, gated
-  attention, Hadamard-folded weights) and Nemotron-H (Mamba-2, attention without RoPE, mixture of experts). The
-  recurrent state lives in the `KVCache`.
+  attention, Hadamard-folded weights), Nemotron-H (Mamba-2, attention without RoPE, mixture of experts), and
+  NemoChonk Nano (Gated DeltaProduct, sparse attention and latent experts). Recurrent state lives in the `KVCache`.
 - **`ops`**: High-performance mathematical primitives (RMSNorm, RoPE, Int8 activation quantization, SiLU, Squared ReLU, SwiGLU, FP16 conversions).
 - **`kv_cache`**: Contiguous preallocated Key-Value cache storing FP16 projections.
 - **`attention`**: Grouped-Query Attention with causal masking and sub-layer normalization.
 - **`layer`**: Unified ternary linear layer container dispatching to the 1.60 bpw Velurex tiled GEMV kernels.
 - **`model`**: Full transformer forward execution graph.
-- **`quant`**: Quantized embedding, output head, and mixed-precision CPU block support (`Q4_0`, `Q6_K`, `Q8_0`, `BF16`, `F16`) and 1D norm/bias promotion to `F32`.
+- **`quant`**: Quantized embedding, output head, and mixed-precision CPU block support (`Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, `BF16`, `F16`) and 1D norm/bias promotion to `F32`.
 - **`validate`**: Fast preflight compatibility checks (`preflight_check`) validating GGUF architectures, tensor types, tokenizers, and metadata before loading weights.
 - **`sampler`**: Autoregressive sampling strategies (greedy argmax, temperature, top-k, nucleus top-p).
 - **`tokenizer`**: Byte-level BPE (`gpt2`) and SentencePiece (`llama`) tokenizers loaded directly from GGUF embedded metadata (control tokens such as `<|endoftext|>` keep their ids) or external `tokenizer.json`, and `StreamDecoder`, which decodes generated tokens one at a time without splitting multi-byte UTF-8 characters.

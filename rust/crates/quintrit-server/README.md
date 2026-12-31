@@ -3,13 +3,14 @@
 An HTTP server that serves one ternary GGUF model with a subset of the OpenAI API, built on the
 [Quintrit](https://github.com/velurex-labs/quintrit) runtime (`quintrit-runtime`). Pure Rust; no C++ or Python runtime.
 
-- `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`
+- `GET /health`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, `POST /v1/embeddings`
 - with and without streaming (server-sent events)
 - one request at a time, further ones in a bounded first-in, first-out queue
 - a request is cancelled when its client disconnects
 - the KV cache of the previous request is reused for the common prefix of the prompts
 - on the CPU, or on an NVIDIA GPU with the cargo feature `cuda`
 - OpenAI-compatible tool calling (`tools`, `tool_choice`, `tool_calls`, role `tool`) and reasoning (`reasoning_content`) for `Qwen3`, `Qwen3.5`, and `Nemotron-H` models
+- OpenAI Responses API (`POST /v1/responses`) for clients that require `wire_api = "responses"` (such as Codex CLI and VS Code Copilot Chat with `apiType: "responses"`)
 
 ## Install and run
 
@@ -54,7 +55,9 @@ cargo build --release -p quintrit-server --features cuda
 | `--cors-origin <ORIGIN>` | none | allow browser pages of this origin; `*` for all; repeatable |
 | `--model-id <NAME>` | from the file | name of the model in the API |
 | `--max-queue <N>` | `32` | requests that may wait while one is processed |
+| `--max-body-bytes <N>` | `16777216` | maximum accepted HTTP request body size in bytes (16 MiB) |
 | `--default-max-tokens <N>` | `512` | token limit of a request that names none |
+| `--thinking <MODE>` | `auto` | default `<think>` policy when omitted by a request: `auto`, `on` or `off` |
 | `--threads <N>` | CPU cores | worker threads |
 | `--kernel <NAME>` | `quintrit` | `quintrit` (AVX2, NEON) or `quintrit_512` (AVX-512) |
 | `--device <DEVICE>` | `cpu` | `cpu`, `cuda` or `cuda:<index>` |
@@ -65,8 +68,8 @@ cargo build --release -p quintrit-server --features cuda
 
 **Taken from a request:** `messages` (roles `system`, `developer`, `user`, `assistant`, and `tool` on tool-capable
 architectures; content as a string or text parts; `assistant` messages may carry `tool_calls` and `reasoning_content`),
-`tools` (function tools, on `Qwen3`, `Qwen3.5`, and `Nemotron-H` models), `tool_choice` (`none`, `auto`, `required`, or
-a named function), `parallel_tool_calls`, `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`),
+`tools` (function tools, up to 256 per request, on `Qwen3`, `Qwen3.5`, and `Nemotron-H` models), `tool_choice` (`none`, `auto`, `required`, or
+a named function), `parallel_tool_calls`, `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`),
 `chat_template_kwargs.enable_thinking`, `prompt` (a string or an array with one string), `max_tokens`,
 `max_completion_tokens`, `temperature` (0 to 100, default 0.7), `top_p` (0 to 1, default 0.9), `top_k` (default 40, 0
 disables it), `seed`, `stop` (at most 16 strings of at most 256 bytes), `stream`, `stream_options.include_usage`.
@@ -94,8 +97,8 @@ stored in the file.
 
 The server listens on the loopback interface by default and warns when it listens elsewhere without an API key. It
 speaks plain HTTP: put a reverse proxy with TLS in front of it on networks you do not trust. Cross-origin access is off
-unless allowed, request bodies are limited to 1 MiB and must be declared as `application/json`, and the log never holds
-the content of requests or answers.
+unless allowed, request bodies are limited to 16 MiB by default (configurable with `--max-body-bytes`) and must be
+declared as `application/json`, and the log never holds the content of requests or answers.
 
 ## Library use
 

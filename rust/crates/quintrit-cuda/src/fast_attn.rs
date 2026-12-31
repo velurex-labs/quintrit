@@ -55,6 +55,9 @@ pub struct FastAttentionKernels {
     combine_q8: [Function; 4],
     batch: [Function; 4],
     batch_tile: [Function; 4],
+    partial_any: Function,
+    combine_any: Function,
+    batch_any: Function,
 }
 
 impl FastAttentionKernels {
@@ -95,6 +98,9 @@ impl FastAttentionKernels {
                 module.function("fast_attn_batch_tile_h128")?,
                 module.function("fast_attn_batch_tile_h256")?,
             ],
+            partial_any: module.function("fast_attn_partial_any")?,
+            combine_any: module.function("fast_attn_combine_any")?,
+            batch_any: module.function("fast_attn_batch_any")?,
         })
     }
 
@@ -121,15 +127,41 @@ impl FastAttentionKernels {
         if ws.head_dim != layout.head_dim || ws.q_heads < layout.q_heads {
             return Err(Error::InvalidArgument("fast attention workspace does not match the head geometry".into()));
         }
-        let idx = hd_index(layout.head_dim)?;
+        let gqa = layout.q_heads / layout.kv_heads;
+        let idx = match layout.head_dim {
+            32 => Some(0),
+            64 => Some(1),
+            128 => Some(2),
+            256 => Some(3),
+            hd if (2..=256).contains(&hd) && hd.is_multiple_of(2) => None,
+            other => return Err(Error::InvalidArgument(format!("attention head dimension {other} is not supported (even 2..=256)"))),
+        };
         let kv_elems = layout.kv_heads * layout.cache_len * layout.head_dim;
         check_len(k_cache, kv_elems, "k_cache")?;
         check_len(v_cache, kv_elems, "v_cache")?;
         check_len(q, layout.q_heads * layout.head_dim, "q")?;
         check_len(out, layout.q_heads * layout.head_dim, "attn out")?;
         check_len(pos, 1, "pos")?;
-
-        let gqa = layout.q_heads / layout.kv_heads;
+        let Some(idx) = idx else {
+            let mut a = Args::new();
+            a.buf(k_cache)
+                .buf(v_cache)
+                .buf(q)
+                .buf(&ws.part)
+                .push(gqa as i32)
+                .push(layout.head_dim as i32)
+                .push(layout.cache_len as i32)
+                .push(scale)
+                .buf(pos)
+                .push(FAST_ATTN_SPLITS as i32)
+                .push(layout.sliding_window as i32);
+            // SAFETY: arguments match `fast_attn_partial_any`.
+            unsafe { self.partial_any.launch(stream, (FAST_ATTN_SPLITS as u32, layout.q_heads as u32, 1), (FAST_ATTN_THREADS, 1, 1), 0, &a)? };
+            let mut b = Args::new();
+            b.buf(&ws.part).buf(out).push(layout.head_dim as i32).push(FAST_ATTN_SPLITS as i32);
+            // SAFETY: arguments match `fast_attn_combine_any`.
+            return unsafe { self.combine_any.launch(stream, (layout.q_heads as u32, 1, 1), (256, 1, 1), 0, &b) };
+        };
         // Share K/V loads across GQA query heads for head_dim <= 128; head_dim = 256 keeps G = 1 to avoid high register pressure and low SM occupancy.
         let g = if layout.head_dim <= 128 {
             [4usize, 3, 2, 1].into_iter().find(|&c| gqa.is_multiple_of(c)).unwrap_or(1)
@@ -150,7 +182,8 @@ impl FastAttentionKernels {
             .push(layout.cache_len as i32)
             .push(scale)
             .buf(pos)
-            .push(FAST_ATTN_SPLITS as i32);
+            .push(FAST_ATTN_SPLITS as i32)
+            .push(layout.sliding_window as i32);
         // SAFETY: arguments match `fast_attn_partial_h*_g*` and buffers were checked above.
         unsafe { self.partial[idx][g - 1].launch(stream, grid, (FAST_ATTN_THREADS, 1, 1), smem as u32, &a)? };
 
@@ -214,7 +247,8 @@ impl FastAttentionKernels {
             .push(layout.cache_len as i32)
             .push(scale)
             .buf(pos)
-            .push(FAST_ATTN_SPLITS as i32);
+            .push(FAST_ATTN_SPLITS as i32)
+            .push(layout.sliding_window as i32);
         // SAFETY: arguments match `fast_attn_partial_h*_g*` and buffers were checked above.
         unsafe { self.partial[idx][g - 1].launch(stream, grid, (FAST_ATTN_THREADS, 1, 1), smem as u32, &a)? };
 
@@ -247,15 +281,37 @@ impl FastAttentionKernels {
         if layout.max_len == 0 || layout.max_len > MAX_CONTEXT || layout.max_len > layout.cache_len {
             return Err(Error::InvalidArgument(format!("attention max_len {} out of range 1..={}", layout.max_len, layout.cache_len.min(MAX_CONTEXT))));
         }
-        let idx = hd_index(layout.head_dim)?;
+        let gqa = layout.q_heads / layout.kv_heads;
+        let idx = match layout.head_dim {
+            32 => Some(0),
+            64 => Some(1),
+            128 => Some(2),
+            256 => Some(3),
+            hd if (2..=256).contains(&hd) && hd.is_multiple_of(2) => None,
+            other => return Err(Error::InvalidArgument(format!("attention head dimension {other} is not supported (even 2..=256)"))),
+        };
         let kv_elems = layout.kv_heads * layout.cache_len * layout.head_dim;
         check_len(k_cache, kv_elems, "k_cache")?;
         check_len(v_cache, kv_elems, "v_cache")?;
         check_len(q, tokens * layout.q_heads * layout.head_dim, "q batch")?;
         check_len(out, tokens * layout.q_heads * layout.head_dim, "attn batch out")?;
         check_len(pos, tokens, "pos batch")?;
-
-        let gqa = layout.q_heads / layout.kv_heads;
+        let Some(idx) = idx else {
+            let mut a = Args::new();
+            a.buf(k_cache)
+                .buf(v_cache)
+                .buf(q)
+                .buf(out)
+                .push(gqa as i32)
+                .push(layout.head_dim as i32)
+                .push(layout.cache_len as i32)
+                .push(scale)
+                .buf(pos)
+                .push(layout.q_heads as i32)
+                .push(layout.sliding_window as i32);
+            // SAFETY: arguments match `fast_attn_batch_any`.
+            return unsafe { self.batch_any.launch(stream, (layout.q_heads as u32, tokens as u32, 1), (FAST_ATTN_THREADS, 1, 1), 0, &a) };
+        };
         let min_tile_tokens = if layout.head_dim >= 256 { 256 } else { 4 };
         if tokens >= min_tile_tokens {
             let mut a = Args::new();
@@ -268,7 +324,8 @@ impl FastAttentionKernels {
                 .push(scale)
                 .buf(pos)
                 .push(layout.q_heads as i32)
-                .push(tokens as i32);
+                .push(tokens as i32)
+                .push(layout.sliding_window as i32);
             let grid = (tokens.div_ceil(FAST_ATTN_WARPS) as u32, layout.q_heads as u32, 1);
             // SAFETY: arguments match `fast_attn_batch_tile_h*` and buffers were checked above.
             return unsafe { self.batch_tile[idx].launch(stream, grid, (FAST_ATTN_THREADS, 1, 1), 0, &a) };
@@ -282,7 +339,8 @@ impl FastAttentionKernels {
             .push(layout.cache_len as i32)
             .push(scale)
             .buf(pos)
-            .push(layout.q_heads as i32);
+            .push(layout.q_heads as i32)
+            .push(layout.sliding_window as i32);
         // SAFETY: arguments match `fast_attn_batch_h*` and buffers were checked above.
         unsafe { self.batch[idx].launch(stream, (layout.q_heads as u32, tokens as u32, 1), (FAST_ATTN_THREADS, 1, 1), 0, &a) }
     }

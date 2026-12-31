@@ -184,10 +184,14 @@ fn test_synthetic_gguf_parsing_and_transcoding() {
 fn test_modular_decoders_registry_and_formats() {
     // 1. Verify format registry
     let formats = supported_ternary_formats();
-    assert_eq!(formats.len(), 3);
+    assert_eq!(formats.len(), 7);
     assert!(is_supported_ternary_type(GGML_TYPE_I2_S));
     assert!(is_supported_ternary_type(GGML_TYPE_TQ1_0));
     assert!(is_supported_ternary_type(GGML_TYPE_TQ2_0));
+    assert!(is_supported_ternary_type(quintrit_format::GGML_TYPE_I1_V));
+    assert!(is_supported_ternary_type(quintrit_format::GGML_TYPE_I1_V_2));
+    assert!(is_supported_ternary_type(quintrit_format::GGML_TYPE_I2_V));
+    assert!(is_supported_ternary_type(quintrit_format::GGML_TYPE_I2_V_8));
     assert!(!is_supported_ternary_type(9999));
 
     // 2. Test TQ1_0 decoder
@@ -213,6 +217,77 @@ fn test_modular_decoders_registry_and_formats() {
     let synthetic_tq2_block = vec![0u8; 66];
     let decoded_tq2_trits = tq2_decoder.unpack_trits(&synthetic_tq2_block, 1, 256).unwrap();
     assert_eq!(decoded_tq2_trits.len(), 256);
+}
+
+#[test]
+fn test_type_43_disambiguates_i2_v_8_and_sasori_tq3p() {
+    use quintrit_format::{load_and_transcode_gguf_tensor, GGML_TYPE_F32, GGML_TYPE_I2_V_8};
+
+    let build_gguf = |tensors: &[(&str, &[u64], u32, &[u8])]| -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.write_all(b"GGUF").unwrap();
+        buf.write_u32::<LittleEndian>(3).unwrap();
+        buf.write_u64::<LittleEndian>(tensors.len() as u64).unwrap();
+        buf.write_u64::<LittleEndian>(0).unwrap(); // no metadata
+
+        let mut offset = 0u64;
+        for &(name, dims, ty, data) in tensors {
+            write_test_string(&mut buf, name);
+            buf.write_u32::<LittleEndian>(dims.len() as u32).unwrap();
+            for &d in dims {
+                buf.write_u64::<LittleEndian>(d).unwrap();
+            }
+            buf.write_u32::<LittleEndian>(ty).unwrap();
+            buf.write_u64::<LittleEndian>(offset).unwrap();
+            let padded = data.len().next_multiple_of(32);
+            offset += padded as u64;
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        for &(_, _, _, data) in tensors {
+            buf.write_all(data).unwrap();
+            let rem = data.len() % 32;
+            if rem != 0 {
+                buf.resize(buf.len() + (32 - rem), 0);
+            }
+        }
+        buf
+    };
+
+    // 1. Valid vlut.cpp I2_V_8 tensor (256 elements = 64 bytes) with companion .scale tensor.
+    let i2v8_bytes = vec![40u8; 64]; // 40 = all-zero 4-trit base-3 code
+    let scale_bytes = 1.5f32.to_le_bytes();
+    let i2v8_file = build_gguf(&[
+        ("blk.0.ffn_up.weight", &[256, 1], GGML_TYPE_I2_V_8, &i2v8_bytes),
+        ("blk.0.ffn_up.scale", &[1], GGML_TYPE_F32, &scale_bytes),
+    ]);
+    let p_i2v8 = std::env::temp_dir().join("quintrit_test_type43_i2v8.gguf");
+    std::fs::write(&p_i2v8, &i2v8_file).unwrap();
+    let g_i2v8 = GgufFile::open(&p_i2v8).unwrap();
+    let info = g_i2v8.tensors.get("blk.0.ffn_up.weight").unwrap();
+    assert!(!info.is_sasori_tq3p);
+    assert_eq!(info.byte_len(), Some(64));
+    assert!(g_i2v8.get_tensor_data("blk.0.ffn_up.weight").is_some());
+    assert_eq!(g_i2v8.get_tensor_scale("blk.0.ffn_up.weight"), Some(1.5));
+    drop(g_i2v8);
+    let _ = std::fs::remove_file(&p_i2v8);
+
+    // 2. Sasori TQ3P tensor (256 elements = 198 bytes, no companion .scale tensor) using the same type ID 43.
+    let tq3p_bytes = vec![0u8; 198];
+    let tq3p_file = build_gguf(&[("blk.0.ffn_up.weight", &[256, 1], GGML_TYPE_I2_V_8, &tq3p_bytes)]);
+    let p_tq3p = std::env::temp_dir().join("quintrit_test_type43_tq3p.gguf");
+    std::fs::write(&p_tq3p, &tq3p_file).unwrap();
+    let g_tq3p = GgufFile::open(&p_tq3p).unwrap();
+    let info = g_tq3p.tensors.get("blk.0.ffn_up.weight").unwrap();
+    assert!(info.is_sasori_tq3p);
+    assert_eq!(info.byte_len(), Some(198));
+    assert!(g_tq3p.get_tensor_data("blk.0.ffn_up.weight").is_none());
+    assert!(g_tq3p.get_tensor_scale("blk.0.ffn_up.weight").is_none());
+    let err = load_and_transcode_gguf_tensor(&g_tq3p, "blk.0.ffn_up.weight", 1, 256).unwrap_err();
+    assert!(err.contains("TQ3P"), "unexpected error: {err}");
+    drop(g_tq3p);
+    let _ = std::fs::remove_file(&p_tq3p);
 }
 
 fn write_test_string<W: Write>(w: &mut W, s: &str) {

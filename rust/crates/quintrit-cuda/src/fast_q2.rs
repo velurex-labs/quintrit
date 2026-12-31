@@ -9,8 +9,8 @@ use crate::q2::{BlockScaledMatrix, ACT_BLOCK};
 
 const PREFETCH_LINES: i32 = 3;
 const RMS_QUANT_PREFETCH_BLOCKS: u32 = 24;
-const RMS_QUANT_MAX_COLS: [usize; 3] = [6 * 512, 8 * 512, 14 * 512];
-const RMS_QUANT_NAT_MAX_COLS: [usize; 3] = [12 * 256, 16 * 256, 28 * 256];
+const RMS_QUANT_MAX_COLS: [usize; 4] = [6 * 512, 8 * 512, 14 * 512, 18 * 512];
+const RMS_QUANT_NAT_MAX_COLS: [usize; 4] = [12 * 256, 16 * 256, 28 * 256, 36 * 256];
 
 fn check_len<T: Copy>(b: &DeviceBuffer<T>, need: usize, what: &str) -> Result<()> {
     if b.len() < need {
@@ -35,8 +35,8 @@ pub struct FastBlockScaledKernels {
     final_norm: Function,
     lm_head: Function,
     lm_head_q12: Function,
-    rms_quant: [Function; 3],
-    rms_quant_nat: [Function; 3],
+    rms_quant: [Function; 4],
+    rms_quant_nat: [Function; 4],
     shared_limit: usize,
 }
 
@@ -66,11 +66,13 @@ impl FastBlockScaledKernels {
                 with_shared("rms_quant_i2s_fast_p6")?,
                 with_shared("rms_quant_i2s_fast_p8")?,
                 with_shared("rms_quant_i2s_fast_p14")?,
+                with_shared("rms_quant_i2s_fast_p18")?,
             ],
             rms_quant_nat: [
                 with_shared("rms_quant_nat_i2s_fast_p12")?,
                 with_shared("rms_quant_nat_i2s_fast_p16")?,
                 with_shared("rms_quant_nat_i2s_fast_p28")?,
+                with_shared("rms_quant_nat_i2s_fast_p36")?,
             ],
             shared_limit,
         })
@@ -243,7 +245,7 @@ impl FastBlockScaledKernels {
         unsafe { self.rms_norm_q8_quant.launch(stream, (tokens as u32, 1, 1), (256, 1, 1), shared as u32, &a) }
     }
 
-    /// Multi-block fused activation + `Q8_0` quantization (`mode`: `0 = unary relu2`, `1 = paired swiglu`, `2 = paired relu2*up`).
+    /// Multi-block fused activation + `Q8_0` quantization (`mode`: `0 = unary relu2`, `1 = paired swiglu`, `2 = paired relu2*up`, `3 = paired geglu`).
     #[allow(clippy::too_many_arguments)]
     pub fn act_q8_quant(
         &self,
@@ -256,7 +258,7 @@ impl FastBlockScaledKernels {
         q_stride: usize,
         mode: i32,
     ) -> Result<()> {
-        if tokens == 0 || cols == 0 || !cols.is_multiple_of(ACT_BLOCK) || q_stride < cols || !(0..=2).contains(&mode) {
+        if tokens == 0 || cols == 0 || !cols.is_multiple_of(ACT_BLOCK) || q_stride < cols || !(0..=3).contains(&mode) {
             return Err(Error::InvalidArgument("invalid act_q8_quant arguments".into()));
         }
         let src_cols = if mode == 0 { cols } else { 2 * cols };
@@ -351,7 +353,7 @@ impl FastBlockScaledKernels {
             let i = RMS_QUANT_MAX_COLS
                 .iter()
                 .position(|&m| cols <= m)
-                .ok_or_else(|| Error::InvalidArgument(format!("norm over {cols} cols exceeds {}", RMS_QUANT_MAX_COLS[2])))?;
+                .ok_or_else(|| Error::InvalidArgument(format!("norm over {cols} cols exceeds {}", RMS_QUANT_MAX_COLS[3])))?;
             (i, 512)
         } else {
             (0, 1024)
@@ -411,7 +413,7 @@ impl FastBlockScaledKernels {
             let i = RMS_QUANT_NAT_MAX_COLS
                 .iter()
                 .position(|&m| cols <= m)
-                .ok_or_else(|| Error::InvalidArgument(format!("norm over {cols} cols exceeds {}", RMS_QUANT_NAT_MAX_COLS[2])))?;
+                .ok_or_else(|| Error::InvalidArgument(format!("norm over {cols} cols exceeds {}", RMS_QUANT_NAT_MAX_COLS[3])))?;
             (i, 256)
         } else {
             (0, 1024)

@@ -162,7 +162,7 @@ fn fast_attention_decode_and_batch_match_cpu_within_tolerance() {
             let q_dev = g.device.upload(&q_host).unwrap();
             let out_dev = g.device.alloc_zeroed::<f32>(qh * hd).unwrap();
             let pos_dev = g.device.upload(&[(len - 1) as i32]).unwrap();
-            let layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len, max_len: len };
+            let layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len, max_len: len, sliding_window: 0 };
             g.attn.attention(&g.stream, layout, scale, &k_dev, &v_dev, &q_dev, &out_dev, &pos_dev, &ws).unwrap();
             g.stream.synchronize().unwrap();
             let got = out_dev.to_vec().unwrap();
@@ -186,7 +186,7 @@ fn fast_attention_decode_and_batch_match_cpu_within_tolerance() {
             let q_dev = g.device.upload(&q_batch).unwrap();
             let pos_dev = g.device.upload(&batch_pos).unwrap();
             let out_dev = g.device.alloc_zeroed::<f32>(batch_tokens * qh * hd).unwrap();
-            let layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len, max_len: cache_len };
+            let layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len, max_len: cache_len, sliding_window: 0 };
             g.attn.attention_batch(&g.stream, batch_tokens, layout, scale, &k_dev, &v_dev, &q_dev, &out_dev, &pos_dev).unwrap();
             g.stream.synchronize().unwrap();
             let got_batch = out_dev.to_vec().unwrap();
@@ -627,7 +627,7 @@ fn fast_exp7_fusions_and_i2s_paths_match_exact_within_tolerance() {
     let (k_dev, v_dev, q_dev) = (g.device.upload(&k_host).unwrap(), g.device.upload(&v_host).unwrap(), g.device.upload(&q_host).unwrap());
     let pos_dev = g.device.upload(&[(len - 1) as i32]).unwrap();
     let ws = FastAttentionWorkspace::new(&g.device, qh, hd).unwrap();
-    let layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len, max_len: len };
+    let layout = AttentionLayout { q_heads: qh, kv_heads: kvh, head_dim: hd, cache_len, max_len: len, sliding_window: 0 };
     let scale = 1.0 / (hd as f32).sqrt();
     let attn_out_dev = g.device.alloc_zeroed::<f32>(q_dim).unwrap();
     let qs_dev = g.device.alloc_zeroed::<i8>(q_dim).unwrap();

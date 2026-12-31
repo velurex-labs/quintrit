@@ -1,6 +1,8 @@
 //! What the server needs from the thing that generates text.
 
-use quintrit_runtime::{GenerationOutcome, InferenceEngine, ModelArchitecture, SamplingConfig};
+use quintrit_runtime::{
+    EmbeddingOptions, EmbeddingResult, GenerationOutcome, InferenceEngine, ModelArchitecture, SamplingConfig,
+};
 
 /// A text generator the server can serve: [`InferenceEngine`], or something that wraps it.
 ///
@@ -26,6 +28,11 @@ pub trait Backend {
         stop_sequences: &[&str],
         callback: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationOutcome, String>;
+
+    /// Computes a pooled (and optionally L2-normalized) embedding for `text`.
+    fn embed(&mut self, _text: &str, _options: EmbeddingOptions) -> Result<EmbeddingResult, String> {
+        Err("embedding extraction is not supported by this backend".to_string())
+    }
 }
 
 impl Backend for InferenceEngine {
@@ -50,5 +57,9 @@ impl Backend for InferenceEngine {
         callback: &mut dyn FnMut(&str) -> bool,
     ) -> Result<GenerationOutcome, String> {
         self.generate_cancellable(prompt, max_tokens, sampling, stop_sequences, callback)
+    }
+
+    fn embed(&mut self, text: &str, options: EmbeddingOptions) -> Result<EmbeddingResult, String> {
+        InferenceEngine::embed(self, text, options)
     }
 }

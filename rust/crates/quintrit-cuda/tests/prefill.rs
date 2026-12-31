@@ -167,7 +167,7 @@ fn batched_attention_equals_the_decode_attention_at_every_border() {
             let out = g.device.alloc_zeroed::<f32>(tokens * q_heads * hd).unwrap();
             let ws = AttentionBatchWorkspace::new(&g.device, tokens, q_heads, hd).unwrap();
             let max_len = *positions.iter().max().unwrap() as usize + 1;
-            let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len };
+            let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len, sliding_window: 0 };
             if f32_values {
                 batched.attention_f32(&g.stream, tokens, layout, scale, &kb, &vb, &qb, &out, &pos, &ws).unwrap();
             } else {
@@ -180,7 +180,7 @@ fn batched_attention_equals_the_decode_attention_at_every_border() {
                 let one_q = g.device.upload(&q[t * q_heads * hd..(t + 1) * q_heads * hd]).unwrap();
                 let one_pos = g.device.upload(&[p]).unwrap();
                 let one_out = g.device.alloc_zeroed::<f32>(q_heads * hd).unwrap();
-                let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len: p as usize + 1 };
+                let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len: p as usize + 1, sliding_window: 0 };
                 if f32_values {
                     single.attention_f32(&g.stream, layout, scale, &kb, &vb, &one_q, &one_out, &one_pos, &single_ws).unwrap();
                 } else {

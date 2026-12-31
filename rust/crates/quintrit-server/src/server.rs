@@ -11,9 +11,10 @@ use crate::backend::Backend;
 use crate::error::ApiError;
 use crate::queue::{work, Event, Queue, Ticket};
 use crate::request::{self, Defaults, GenerationRequest};
-use crate::tools::{parse_output, StreamParser, StreamPiece, ToolDialect, ToolSpec};
+use crate::responses;
+use crate::tools::{parse_output, tool_dialect, StreamParser, StreamPiece, ThinkingMode, ToolDialect, ToolSpec};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -35,8 +36,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
-/// Largest accepted request body, in bytes.
-pub const MAX_REQUEST_BYTES: usize = 1 << 20;
+/// Default largest accepted request body, in bytes (16 MiB).
+pub const MAX_REQUEST_BYTES: usize = 16 << 20;
 /// How long [`Server::serve`] waits for open connections to end after it has been told to shut down.
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -54,6 +55,10 @@ pub struct ServerConfig {
     pub max_queue: usize,
     /// Token limit of a request that names none.
     pub default_max_tokens: usize,
+    /// Maximum accepted HTTP request body size, in bytes.
+    pub max_body_bytes: usize,
+    /// Default policy for `<think>...</think>` blocks when a request does not specify one explicitly.
+    pub default_thinking: ThinkingMode,
 }
 
 impl Default for ServerConfig {
@@ -64,6 +69,8 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             max_queue: 32,
             default_max_tokens: 512,
+            max_body_bytes: MAX_REQUEST_BYTES,
+            default_thinking: ThinkingMode::Auto,
         }
     }
 }
@@ -154,11 +161,14 @@ impl Server {
         let mut router = Router::new()
             .route("/health", get(health))
             .route("/v1/models", get(models))
+            .route("/v1/models/{id}", get(model_by_id))
             .route("/v1/chat/completions", post(chat_completions))
             .route("/v1/completions", post(completions))
+            .route("/v1/responses", post(responses_handler))
+            .route("/v1/embeddings", post(embeddings))
             .fallback(unknown_route)
             .method_not_allowed_fallback(unknown_route)
-            .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+            .layer(DefaultBodyLimit::max(self.app.config.max_body_bytes))
             .layer(from_fn_with_state(Arc::clone(&self.app), require_api_key));
         // The outermost layer: it answers the preflight requests, which carry no key, and adds its headers to errors.
         if let Some(cors) = &self.cors {
@@ -272,16 +282,28 @@ async fn health(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 
+fn model_card(app: &App) -> ModelCard {
+    let reasoning_efforts = tool_dialect(app.architecture)
+        .map(|_| vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    ModelCard {
+        id: app.config.model_id.clone(),
+        object: "model",
+        created: app.started,
+        owned_by: "quintrit",
+        reasoning_efforts,
+    }
+}
+
 async fn models(State(app): State<Arc<App>>) -> Json<ModelList> {
-    Json(ModelList {
-        object: "list",
-        data: vec![ModelCard {
-            id: app.config.model_id.clone(),
-            object: "model",
-            created: app.started,
-            owned_by: "quintrit",
-        }],
-    })
+    Json(ModelList { object: "list", data: vec![model_card(&app)] })
+}
+
+async fn model_by_id(State(app): State<Arc<App>>, AxumPath(id): AxumPath<String>) -> Result<Json<ModelCard>, ApiError> {
+    if id == app.config.model_id {
+        Ok(Json(model_card(&app)))
+    } else {
+        Err(ApiError::not_found(format!("model '{id}' not found")))
+    }
 }
 
 /// The two generation routes, which differ in the shape of their request and of their answer.
@@ -299,11 +321,119 @@ async fn completions(State(app): State<Arc<App>>, body: Result<Json<Value>, Json
     generate(app, Api::Completion, body).await.unwrap_or_else(IntoResponse::into_response)
 }
 
-fn body_error(rejection: JsonRejection) -> ApiError {
+async fn responses_handler(State(app): State<Arc<App>>, body: Result<Json<Value>, JsonRejection>) -> Response {
+    responses_inner(app, body).await.unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn responses_inner(app: Arc<App>, body: Result<Json<Value>, JsonRejection>) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|r| body_error(r, app.config.max_body_bytes))?;
+    let (number, seed) = app.next_request();
+    let defaults = Defaults {
+        max_tokens: app.config.default_max_tokens,
+        seed,
+        thinking: app.config.default_thinking,
+    };
+    let request = responses::parse_request(&body, app.architecture, defaults)?;
+    let stream = request.stream;
+    let thinking_open = request.thinking_open;
+    let tool_dialect = request.tool_dialect;
+    let tools = request.tools.clone();
+    let parallel_tool_calls = request.parallel_tool_calls;
+
+    let (ticket, mut events) = app.queue.submit(request)?;
+    match events.recv().await {
+        Some(Event::Started) => {}
+        Some(Event::Failed(error)) => return Err(error),
+        _ => return Err(ApiError::internal("the inference worker has stopped")),
+    }
+    let request_hash = mix(app.run ^ number.rotate_left(32));
+    let id = format!("resp_{request_hash:016x}");
+    let created = unix_time();
+    let model = app.config.model_id.clone();
+
+    if stream {
+        let parser = (thinking_open || tool_dialect.is_some())
+            .then(|| StreamParser::new(thinking_open, tool_dialect, tools));
+        return Ok(responses::stream_response(
+            id,
+            created,
+            model,
+            request_hash,
+            parser,
+            parallel_tool_calls,
+            ticket,
+            events,
+            tool_call_id,
+        ));
+    }
+    loop {
+        match events.recv().await {
+            Some(Event::Finished(outcome)) => {
+                return responses::whole_response(
+                    id,
+                    created,
+                    model,
+                    request_hash,
+                    outcome,
+                    thinking_open,
+                    tool_dialect,
+                    &tools,
+                    parallel_tool_calls,
+                    tool_call_id,
+                );
+            }
+            Some(Event::Failed(error)) => return Err(error),
+            Some(Event::Started | Event::Text(_)) => {}
+            Some(Event::Embedded(_)) => {
+                return Err(ApiError::internal("unexpected embedding event on responses request"));
+            }
+            None => return Err(ApiError::internal("the inference worker has stopped")),
+        }
+    }
+}
+
+async fn embeddings(State(app): State<Arc<App>>, body: Result<Json<Value>, JsonRejection>) -> Response {
+    embeddings_inner(app, body).await.unwrap_or_else(IntoResponse::into_response)
+}
+
+async fn embeddings_inner(app: Arc<App>, body: Result<Json<Value>, JsonRejection>) -> Result<Response, ApiError> {
+    let Json(body) = body.map_err(|r| body_error(r, app.config.max_body_bytes))?;
+    let request = request::embedding(&body)?;
+    let (_ticket, mut events) = app.queue.submit_embed(request)?;
+    match events.recv().await {
+        Some(Event::Started) => {}
+        Some(Event::Failed(error)) => return Err(error),
+        _ => return Err(ApiError::internal("the inference worker has stopped")),
+    }
+    match events.recv().await {
+        Some(Event::Embedded(results)) => {
+            let mut prompt_tokens = 0usize;
+            let data = results
+                .into_iter()
+                .enumerate()
+                .map(|(index, res)| {
+                    prompt_tokens += res.prompt_tokens;
+                    EmbeddingData { object: "embedding", embedding: res.embedding, index }
+                })
+                .collect();
+            Ok(Json(EmbeddingResponse {
+                object: "list",
+                data,
+                model: app.config.model_id.clone(),
+                usage: EmbeddingUsage { prompt_tokens, total_tokens: prompt_tokens },
+            })
+            .into_response())
+        }
+        Some(Event::Failed(error)) => Err(error),
+        _ => Err(ApiError::internal("the inference worker has stopped")),
+    }
+}
+
+fn body_error(rejection: JsonRejection, max_bytes: usize) -> ApiError {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         return ApiError::bad_request(
             "request_too_large",
-            format!("the request body is larger than {MAX_REQUEST_BYTES} bytes"),
+            format!("the request body is larger than {max_bytes} bytes"),
         );
     }
     match rejection {
@@ -315,9 +445,13 @@ fn body_error(rejection: JsonRejection) -> ApiError {
 }
 
 async fn generate(app: Arc<App>, api: Api, body: Result<Json<Value>, JsonRejection>) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(body_error)?;
+    let Json(body) = body.map_err(|r| body_error(r, app.config.max_body_bytes))?;
     let (number, seed) = app.next_request();
-    let defaults = Defaults { max_tokens: app.config.default_max_tokens, seed };
+    let defaults = Defaults {
+        max_tokens: app.config.default_max_tokens,
+        seed,
+        thinking: app.config.default_thinking,
+    };
     let request: GenerationRequest = match api {
         Api::Chat => request::chat(&body, app.architecture, defaults)?,
         Api::Completion => request::completion(&body, defaults)?,
@@ -326,6 +460,7 @@ async fn generate(app: Arc<App>, api: Api, body: Result<Json<Value>, JsonRejecti
     let thinking_open = request.thinking_open;
     let tool_dialect = request.tool_dialect;
     let tools = request.tools.clone();
+    let parallel_tool_calls = request.parallel_tool_calls;
 
     // The ticket lives as long as somebody waits: this future, or the stream of the response. Both are dropped when the
     // client disconnects.
@@ -354,15 +489,36 @@ async fn generate(app: Arc<App>, api: Api, body: Result<Json<Value>, JsonRejecti
     if stream {
         let parser = (api == Api::Chat && (thinking_open || tool_dialect.is_some()))
             .then(|| StreamParser::new(thinking_open, tool_dialect, tools));
-        return Ok(stream_response(AnswerStream::new(api, header, request_hash, include_usage, parser, ticket, events)));
+        return Ok(stream_response(AnswerStream::new(
+            api,
+            header,
+            request_hash,
+            include_usage,
+            parser,
+            parallel_tool_calls,
+            ticket,
+            events,
+        )));
     }
     loop {
         match events.recv().await {
             Some(Event::Finished(outcome)) => {
-                return whole_response(api, header, request_hash, outcome, thinking_open, tool_dialect, &tools);
+                return whole_response(
+                    api,
+                    header,
+                    request_hash,
+                    outcome,
+                    thinking_open,
+                    tool_dialect,
+                    &tools,
+                    parallel_tool_calls,
+                );
             }
             Some(Event::Failed(error)) => return Err(error),
             Some(Event::Started | Event::Text(_)) => {}
+            Some(Event::Embedded(_)) => {
+                return Err(ApiError::internal("unexpected embedding event on generation request"));
+            }
             None => return Err(ApiError::internal("the inference worker has stopped")),
         }
     }
@@ -378,6 +534,7 @@ fn tool_call_id(request_hash: u64, index: usize) -> String {
 }
 
 /// The answer of a request without streaming.
+#[allow(clippy::too_many_arguments)]
 fn whole_response(
     api: Api,
     header: Header,
@@ -386,6 +543,7 @@ fn whole_response(
     thinking_open: bool,
     tool_dialect: Option<ToolDialect>,
     tools: &[ToolSpec],
+    parallel_tool_calls: bool,
 ) -> Result<Response, ApiError> {
     let mut finish_reason = finish_reason(&outcome)?;
     let usage = Some(Some(outcome.stats.into()));
@@ -397,10 +555,12 @@ fn whole_response(
                     None
                 } else {
                     finish_reason = ApiFinishReason::ToolCalls;
+                    let limit = if parallel_tool_calls { parsed.tool_calls.len() } else { 1 };
                     Some(
                         parsed
                             .tool_calls
                             .into_iter()
+                            .take(limit)
                             .enumerate()
                             .map(|(i, tc)| ApiToolCall {
                                 id: tool_call_id(request_hash, i),
@@ -441,6 +601,7 @@ struct AnswerStream {
     request_hash: u64,
     include_usage: bool,
     parser: Option<StreamParser>,
+    parallel_tool_calls: bool,
     next_tool_index: usize,
     /// `None` once the last event has been queued.
     events: Option<UnboundedReceiver<Event>>,
@@ -449,12 +610,14 @@ struct AnswerStream {
 }
 
 impl AnswerStream {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         api: Api,
         header: Header,
         request_hash: u64,
         include_usage: bool,
         parser: Option<StreamParser>,
+        parallel_tool_calls: bool,
         ticket: Ticket,
         events: UnboundedReceiver<Event>,
     ) -> Self {
@@ -464,6 +627,7 @@ impl AnswerStream {
             request_hash,
             include_usage,
             parser,
+            parallel_tool_calls,
             next_tool_index: 0,
             events: Some(events),
             queued: VecDeque::new(),
@@ -507,6 +671,9 @@ impl AnswerStream {
                 self.queue_chat_chunk(Delta { content: Some(content), ..Delta::default() }, None);
             }
             StreamPiece::ToolCall(tc) => {
+                if !self.parallel_tool_calls && self.next_tool_index >= 1 {
+                    return;
+                }
                 let index = self.next_tool_index;
                 self.next_tool_index += 1;
                 let delta = ApiToolCallDelta {
@@ -581,6 +748,7 @@ impl AnswerStream {
                 Err(error) => error,
             },
             Some(Event::Failed(error)) => error,
+            Some(Event::Embedded(_)) => ApiError::internal("unexpected embedding event on generation stream"),
             None => ApiError::internal("the inference worker has stopped"),
         };
         // An error ends the stream; there is no `[DONE]` after it.

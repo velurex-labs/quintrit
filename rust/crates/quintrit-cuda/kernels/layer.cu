@@ -144,6 +144,7 @@ __device__ __forceinline__ void prefetch_rows(const char* __restrict__ base, siz
 RMS_QUANT_ENTRY(6)   // cols <= 3072
 RMS_QUANT_ENTRY(8)   // cols <= 4096
 RMS_QUANT_ENTRY(14)  // cols <= 7168
+RMS_QUANT_ENTRY(18)  // cols <= 9216
 
 // Quantization of a vector whose maximum was collected by the gated epilogue of the projection kernel (cells[par], float bits): many blocks, one thread per
 // permuted entry, the activation sum by atomicAdd (exact integers). Block 0 writes the scale. `act_sum` must have been zeroed by the epilogue.
@@ -362,17 +363,21 @@ constexpr int EPT = 2;
 template <int HD, bool F32, int NTH = NT>
 __device__ __forceinline__ void attention_body(const __half* __restrict__ K, const __half* __restrict__ V, const float* __restrict__ q, float* __restrict__ out,
                                                float* __restrict__ part, unsigned* __restrict__ arrivals, int gqa, int cache_len, float scale,
-                                               const int* __restrict__ pos_dev, int l_chunk) {
+                                               const int* __restrict__ pos_dev, int l_chunk, int sliding_window) {
     constexpr int CPR = HD / 8;  // 16-byte chunks per row of K or V
     static_assert(HD <= NTH && NTH % 32 == 0, "a block holds one lane per element of the head dimension, in whole warps");
     extern __shared__ __align__(16) float sm[];
     const int L = pos_dev[0] + 1;
+    const int t_start = (sliding_window > 0 && L > sliding_window) ? (L - sliding_window) : 0;
+    const int span = L - t_start;
     const int n_kv = min(cache_len, max(ATTN_PAD, (L + ATTN_PAD - 1) / ATTN_PAD * ATTN_PAD));
-    const bool split = n_kv >= ATTN_SPLIT_MIN;
+    const bool use_swa = sliding_window > 0 && L > sliding_window;
+    const bool split = !use_swa && (n_kv >= ATTN_SPLIT_MIN);
     const int c = blockIdx.y;
     if (!split && c > 0) return;  // one softmax over all positions: the block of chunk 0 does it
-    const int chunk_len = split ? (n_kv + ATTN_CHUNKS - 1) / ATTN_CHUNKS : L;
-    const int cs = c * chunk_len, ce = min(min(cs + chunk_len, n_kv), L);
+    const int chunk_len = split ? (n_kv + ATTN_CHUNKS - 1) / ATTN_CHUNKS : span;
+    const int cs = t_start + c * chunk_len;
+    const int ce = split ? min(min(cs + chunk_len, n_kv), L) : L;
     const int n = max(ce - cs, 0);
     float* vsa = sm;
     float* msa = sm + l_chunk;
@@ -613,8 +618,9 @@ __device__ __forceinline__ void attention_body(const __half* __restrict__ K, con
     extern "C" __global__ void __launch_bounds__(NT, 2) attention_h##HD##SUFFIX(const __half* __restrict__ K, const __half* __restrict__ V,         \
                                                                      const float* __restrict__ q, float* __restrict__ out,                       \
                                                                      float* __restrict__ part, unsigned* __restrict__ arrivals, int gqa,         \
-                                                                     int cache_len, float scale, const int* __restrict__ pos_dev, int l_chunk) { \
-        attention_body<HD, F32>(K, V, q, out, part, arrivals, gqa, cache_len, scale, pos_dev, l_chunk);                                             \
+                                                                     int cache_len, float scale, const int* __restrict__ pos_dev, int l_chunk,   \
+                                                                     int sliding_window) {                                                       \
+        attention_body<HD, F32>(K, V, q, out, part, arrivals, gqa, cache_len, scale, pos_dev, l_chunk, sliding_window);                          \
     }
 ATTENTION_ENTRY(32, , false)
 ATTENTION_ENTRY(64, , false)
@@ -624,3 +630,206 @@ ATTENTION_ENTRY(32, _f32, true)
 ATTENTION_ENTRY(64, _f32, true)
 ATTENTION_ENTRY(128, _f32, true)
 ATTENTION_ENTRY(256, _f32, true)
+
+// Exact single-block attention for any even head dimension 2 <= hd <= 256 not divisible by 32 (e.g. BitNet 3B hd=100).
+// Matches `ggml_vec_dot_f16_f32` (F32=true) / `ggml_vec_dot_f16` (F32=false) including scalar tail handling.
+template <bool F32, int NTH = NT>
+__device__ __forceinline__ void attention_any_body(const __half* __restrict__ K, const __half* __restrict__ V, const float* __restrict__ q,
+                                                   float* __restrict__ out, int gqa, int hd, int cache_len, float scale,
+                                                   const int* __restrict__ pos_dev, int l_chunk, int sliding_window) {
+    extern __shared__ __align__(16) float sm[];
+    const int L = pos_dev[0] + 1;
+    const int t_start = (sliding_window > 0 && L > sliding_window) ? (L - sliding_window) : 0;
+    const int n = max(L - t_start, 0);
+    const int h = blockIdx.x, kvh = h / gqa, d = threadIdx.x, warp = d >> 5, lane = d & 31;
+    if (n == 0) {
+        if (d < hd) out[h * hd + d] = 0.f;
+        return;
+    }
+    float* vsa = sm;
+    float* msa = sm + l_chunk;
+    float2* mv = reinterpret_cast<float2*>(sm);
+    __shared__ __align__(16) float qs[256];
+    __shared__ float warp_max[NTH / 32];
+    if (d < hd) qs[d] = F32 ? q[h * hd + d] : __half2float(__float2half(q[h * hd + d]));
+    __syncthreads();
+
+    // Scores: one position per thread iteration, exact CPU accumulator layout.
+    for (int idx = d; idx < n; idx += NTH) {
+        const int p = t_start + idx;
+        const __half* kr = K + ((size_t)kvh * cache_len + p) * hd;
+        float acc[4][8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) acc[j][l] = 0.f;
+        }
+        int i = 0;
+        while (i + 32 <= hd) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int k = i + 8 * j + l;
+                    acc[j][l] = fmaf(__half2float(kr[k]), qs[k], acc[j][l]);
+                }
+            }
+            i += 32;
+        }
+        while (i + 8 <= hd) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                acc[0][l] = fmaf(__half2float(kr[i + l]), qs[i + l], acc[0][l]);
+            }
+            i += 8;
+        }
+        float a[8];
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            if constexpr (F32) a[l] = (acc[0][l] + acc[1][l]) + (acc[2][l] + acc[3][l]);
+            else a[l] = (acc[0][l] + acc[2][l]) + (acc[1][l] + acc[3][l]);
+        }
+        double sum;
+        if constexpr (F32) {
+            const float r0 = a[0] + a[4], r1 = a[1] + a[5], r2 = a[2] + a[6], r3 = a[3] + a[7];
+            sum = static_cast<double>((r0 + r2) + (r1 + r3));
+        } else {
+            const float t0 = a[0] + a[4], t1 = a[1] + a[5], t2 = a[2] + a[6], t3 = a[3] + a[7];
+            sum = static_cast<double>((t0 + t1) + (t2 + t3));
+        }
+        for (int k = i; k < hd; ++k) {
+            sum += static_cast<double>(__half2float(kr[k]) * qs[k]);
+        }
+        vsa[idx] = __fmul_rn(static_cast<float>(sum), scale);
+    }
+    __syncthreads();
+
+    // Prefix maximum.
+    const int per = (n + NTH - 1) / NTH;
+    const int lo = min(d * per, n), hi = min(lo + per, n);
+    float m = -INFINITY;
+    for (int p = lo; p < hi; ++p) {
+        const float sc = vsa[p];
+        if (sc > m) m = sc;
+        msa[p] = m;
+    }
+    float inc = m;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const float other = __shfl_up_sync(0xffffffffu, inc, o);
+        if (lane >= o && other > inc) inc = other;
+    }
+    float excl = __shfl_up_sync(0xffffffffu, inc, 1);
+    if (lane == 0) excl = -INFINITY;
+    if (lane == 31) warp_max[warp] = inc;
+    __syncthreads();
+    float carry = excl;
+    for (int w = 0; w < warp; ++w) carry = fmaxf(carry, warp_max[w]);
+    for (int p = lo; p < hi; ++p) msa[p] = fmaxf(msa[p], carry);
+    __syncthreads();
+
+    // Two-pass safe store into mv[p] without clobbering msa[p-1] read by neighbor threads.
+    for (int pass = 0; pass < n; pass += NTH) {
+        const int p = pass + d;
+        float ms = 1.0f, vs = 1.0f;
+        if (p < n) {
+            const float score = vsa[p], pm = msa[p];
+            const float prev = p == 0 ? -INFINITY : msa[p - 1];
+            if (score > prev) ms = glibc_expf(prev - pm);
+            else vs = glibc_expf(score - pm);
+        }
+        __syncthreads();
+        if (p < n) mv[p] = make_float2(ms, vs);
+        __syncthreads();
+    }
+
+    // Value accumulation: one thread per head element d < hd.
+    if (d < hd) {
+        float s_sum = 0.f;
+        float xs = 0.f;
+        const __half* vh = V + (size_t)kvh * cache_len * hd + d;
+        for (int p = 0; p < n; ++p) {
+            const float ms = mv[p].x, vs = mv[p].y;
+            const float v = __half2float(vh[(size_t)(t_start + p) * hd]);
+            s_sum = fmaf(s_sum, ms, vs);
+            if constexpr (F32) {
+                if (ms != 1.0f) xs = __fmul_rn(xs, ms);
+                xs = fmaf(v, vs, xs);
+            } else {
+                if (ms != 1.0f) xs = __half2float(__float2half(xs * ms));
+                xs = __half2float(__float2half(fmaf(v, vs, xs)));
+            }
+        }
+        const float f = s_sum == 0.f ? 0.f : 1.0f / s_sum;
+        out[h * hd + d] = xs * f;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(NT) attention_any(const __half* __restrict__ K, const __half* __restrict__ V,
+                                                               const float* __restrict__ q, float* __restrict__ out,
+                                                               int gqa, int hd, int cache_len, float scale,
+                                                               const int* __restrict__ pos_dev, int l_chunk, int sliding_window) {
+    attention_any_body<false>(K, V, q, out, gqa, hd, cache_len, scale, pos_dev, l_chunk, sliding_window);
+}
+
+extern "C" __global__ void __launch_bounds__(NT) attention_any_f32(const __half* __restrict__ K, const __half* __restrict__ V,
+                                                                   const float* __restrict__ q, float* __restrict__ out,
+                                                                   int gqa, int hd, int cache_len, float scale,
+                                                                   const int* __restrict__ pos_dev, int l_chunk, int sliding_window) {
+    attention_any_body<true>(K, V, q, out, gqa, hd, cache_len, scale, pos_dev, l_chunk, sliding_window);
+}
+
+#include "ggml_silu.cuh"
+
+// Dequantizes `gemv.plain` output (`raw[i]` already has `act_sum` subtracted) by `post_scale(weight_scale, act_scale[0])`.
+extern "C" __global__ void post_scale_copy(const int* __restrict__ raw, const int* __restrict__ act_sum,
+                                           const float* __restrict__ act_scale, float weight_scale,
+                                           float* __restrict__ dst, int n) {
+    (void)act_sum;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float ps = post_scale(weight_scale, act_scale[0]);
+        dst[i] = (float)raw[i] * ps;
+    }
+}
+
+// Combines separately projected `gemv.plain` gate and up outputs (already centered by `act_sum`) with their own scales:
+// activation 0 = SiLU (SwiGLU), 1 = squared ReLU, 2 = GGML_GELU_FP16 (GeGLU).
+extern "C" __global__ void post_scale_gated(const int* __restrict__ raw_gate, const int* __restrict__ sum_gate,
+                                            const float* __restrict__ scale_gate, float ws_gate,
+                                            const int* __restrict__ raw_up, const int* __restrict__ sum_up,
+                                            const float* __restrict__ scale_up, float ws_up,
+                                            int activation, float* __restrict__ dst, int n) {
+    (void)sum_gate;
+    (void)sum_up;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = (float)raw_gate[i] * post_scale(ws_gate, scale_gate[0]);
+        const float u = (float)raw_up[i] * post_scale(ws_up, scale_up[0]);
+        float a;
+        if (activation == 0) {
+            a = ggml_silu(g);
+        } else if (activation == 1) {
+            const float p = g > 0.0f ? g : 0.0f;
+            a = __fmul_rn(p, p);
+        } else {
+            if (g <= -10.0f) {
+                a = 0.0f;
+            } else if (g >= 10.0f) {
+                a = g;
+            } else {
+                const float x16 = __half2float(__float2half_rn(g));
+                const float y = 0.5f * x16 * (1.0f + tanhf(0.7978845608028654f * x16 * (1.0f + 0.044715f * x16 * x16)));
+                a = __half2float(__float2half_rn(y));
+            }
+        }
+        dst[i] = a * u;
+    }
+}
+
+extern "C" __global__ void add_f32_inplace(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] += src[i];
+    }
+}

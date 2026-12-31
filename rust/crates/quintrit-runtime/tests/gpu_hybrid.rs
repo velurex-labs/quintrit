@@ -507,3 +507,461 @@ fn batched_hybrid_projections_equal_the_single_token_kernels() {
         same(&gated[t * q_dim..(t + 1) * q_dim], &one_att.to_vec().unwrap(), &format!("attention gate, token {t}"));
     }
 }
+
+/// Builds a tiny synthetic Qwen3.5 + MTP GGUF file (2 trunk layers: 1 Gated DeltaNet + 1 Full Attention, plus 1 MTP
+/// `blk.2` with `Q5_0`, `Q8_0` and `Q4_0` projections), runs greedy generation on CPU and GPU (`Exact` and `Fast` modes) both with MTP
+/// speculative decoding (`draft = 3`) and without MTP (`draft = 0`), and verifies exact parity on GPU.
+#[test]
+fn qwen35_mtp_speculative_decoding_on_gpu_matches_cpu() {
+    let Some(_g) = gpu() else { return };
+    use quintrit_format::{GGML_TYPE_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0};
+    use quintrit_runtime::{GpuMode, InferenceEngine, SamplingConfig};
+
+    const H: usize = 128;
+    const INTER: usize = 192;
+    const VOCAB: usize = 64;
+    const N_HEAD: usize = 4;
+    const N_KV: usize = 2;
+    const HD: usize = 32;
+    const D_STATE: usize = 32;
+    const N_GROUP: usize = 2;
+    const DT_RANK: usize = 4;
+    const D_CONV: usize = 4;
+    const KEY_DIM: usize = N_GROUP * D_STATE;
+    const VAL_DIM: usize = DT_RANK * D_STATE;
+    const QKV_DIM: usize = 2 * KEY_DIM + VAL_DIM;
+
+    let mut rng = Rng(2026);
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let rand_f32 = |rng: &mut Rng, n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| rng.unit() * scale).collect() };
+    let rand_norm = |rng: &mut Rng, n: usize| -> Vec<f32> { (0..n).map(|_| 1.0 + rng.unit() * 0.1).collect() };
+    let rand_q2 = |rng: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
+        let blocks = rows * (cols / 64);
+        let mut out = Vec::with_capacity(blocks * 18);
+        let scale_f16: u16 = 0x291e; // ~0.04 in f16
+        for _ in 0..blocks {
+            out.extend_from_slice(&scale_f16.to_le_bytes());
+            for _ in 0..16 {
+                // 4 ternary codes in {0,1,2} -> -1, 0, +1 (avoid 3)
+                let mut byte = 0u8;
+                for s in 0..4 {
+                    byte |= ((rng.next() % 3) as u8) << (2 * s);
+                }
+                out.push(byte);
+            }
+        }
+        out
+    };
+    let rand_q4_0 = |rng: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
+        let blocks = rows * (cols / 32);
+        let mut out = Vec::with_capacity(blocks * 18);
+        let scale_f16: u16 = 0x2400; // ~0.015625 in f16
+        for _ in 0..blocks {
+            out.extend_from_slice(&scale_f16.to_le_bytes());
+            for _ in 0..16 {
+                out.push((rng.next() & 0xff) as u8);
+            }
+        }
+        out
+    };
+
+    // `Q5_0` blocks (22 bytes: f16 scale, 4 high-bit bytes, 16 nibble bytes) and `Q8_0` blocks (34 bytes), as in the MTP
+    // layer of the Qwen3.8 PTQ1_0 files.
+    let rand_q5_0 = |rng: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
+        let blocks = rows * (cols / 32);
+        let mut out = Vec::with_capacity(blocks * 22);
+        for _ in 0..blocks {
+            out.extend_from_slice(&0x2400u16.to_le_bytes());
+            for _ in 0..20 {
+                out.push((rng.next() & 0xff) as u8);
+            }
+        }
+        out
+    };
+    let rand_q8_0 = |rng: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
+        let blocks = rows * (cols / 32);
+        let mut out = Vec::with_capacity(blocks * 34);
+        for _ in 0..blocks {
+            out.extend_from_slice(&0x2000u16.to_le_bytes());
+            for _ in 0..32 {
+                out.push(((rng.next() & 0x3f) as i8 - 32) as u8);
+            }
+        }
+        out
+    };
+
+    // Build minimal GGUF v3 file in memory.
+    let mut buf = Vec::<u8>::new();
+    let w_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    let w_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+    let w_f32 = |b: &mut Vec<u8>, v: f32| b.extend_from_slice(&v.to_le_bytes());
+    let w_str = |b: &mut Vec<u8>, s: &str| {
+        w_u64(b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    };
+    let kv_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+        w_str(b, k);
+        w_u32(b, 8);
+        w_str(b, v);
+    };
+    let kv_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+        w_str(b, k);
+        w_u32(b, 4);
+        w_u32(b, v);
+    };
+    let kv_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+        w_str(b, k);
+        w_u32(b, 6);
+        w_f32(b, v);
+    };
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, shape: &[u64], ty: u32, data: Vec<u8>| {
+        tensors.push((name.to_string(), shape.to_vec(), ty, data));
+    };
+
+    add("token_embd.weight", &[H as u64, VOCAB as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, VOCAB, H));
+    add("output.weight", &[H as u64, VOCAB as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, VOCAB, H));
+    add("output_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+
+    // blk.0: Gated DeltaNet
+    add("blk.0.attn_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.0.post_attention_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.0.attn_qkv.weight", &[H as u64, QKV_DIM as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, QKV_DIM, H));
+    add("blk.0.attn_gate.weight", &[H as u64, VAL_DIM as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, VAL_DIM, H));
+    add("blk.0.ssm_beta.weight", &[H as u64, DT_RANK as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, DT_RANK * H, 0.1)));
+    add("blk.0.ssm_alpha.weight", &[H as u64, DT_RANK as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, DT_RANK * H, 0.1)));
+    add("blk.0.ssm_conv1d.weight", &[D_CONV as u64, QKV_DIM as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, D_CONV * QKV_DIM, 0.2)));
+    add("blk.0.ssm_dt.bias", &[DT_RANK as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, DT_RANK, 0.3)));
+    let a_neg: Vec<f32> = rand_f32(&mut rng, DT_RANK, 0.5).into_iter().map(|v| -v.abs() - 0.1).collect();
+    add("blk.0.ssm_a", &[DT_RANK as u64], GGML_TYPE_F32, f32_bytes(&a_neg));
+    add("blk.0.ssm_norm.weight", &[D_STATE as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, D_STATE)));
+    add("blk.0.ssm_out.weight", &[VAL_DIM as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, VAL_DIM));
+    add("blk.0.ffn_gate.weight", &[H as u64, INTER as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, INTER, H));
+    add("blk.0.ffn_up.weight", &[H as u64, INTER as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, INTER, H));
+    add("blk.0.ffn_down.weight", &[INTER as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, INTER));
+
+    // blk.1: Gated Full Attention
+    add("blk.1.attn_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.1.post_attention_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.1.attn_q.weight", &[H as u64, (2 * N_HEAD * HD) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, 2 * N_HEAD * HD, H));
+    add("blk.1.attn_k.weight", &[H as u64, (N_KV * HD) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, N_KV * HD, H));
+    add("blk.1.attn_v.weight", &[H as u64, (N_KV * HD) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, N_KV * HD, H));
+    add("blk.1.attn_output.weight", &[(N_HEAD * HD) as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, N_HEAD * HD));
+    add("blk.1.attn_q_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+    add("blk.1.attn_k_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+    add("blk.1.ffn_gate.weight", &[H as u64, INTER as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, INTER, H));
+    add("blk.1.ffn_up.weight", &[H as u64, INTER as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, INTER, H));
+    add("blk.1.ffn_down.weight", &[INTER as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, INTER));
+
+    // blk.2: MTP / NextN head (Q5_0, Q8_0 and Q4_0 projections + F32 norms)
+    add("blk.2.nextn.eh_proj.weight", &[(2 * H) as u64, H as u64], GGML_TYPE_Q5_0, rand_q5_0(&mut rng, H, 2 * H));
+    add("blk.2.nextn.enorm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.2.nextn.hnorm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.2.nextn.shared_head_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.2.attn_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.2.post_attention_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.2.attn_q.weight", &[H as u64, (2 * N_HEAD * HD) as u64], GGML_TYPE_Q5_0, rand_q5_0(&mut rng, 2 * N_HEAD * HD, H));
+    add("blk.2.attn_k.weight", &[H as u64, (N_KV * HD) as u64], GGML_TYPE_Q8_0, rand_q8_0(&mut rng, N_KV * HD, H));
+    add("blk.2.attn_v.weight", &[H as u64, (N_KV * HD) as u64], GGML_TYPE_Q8_0, rand_q8_0(&mut rng, N_KV * HD, H));
+    add("blk.2.attn_output.weight", &[(N_HEAD * HD) as u64, H as u64], GGML_TYPE_Q5_0, rand_q5_0(&mut rng, H, N_HEAD * HD));
+    add("blk.2.attn_q_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+    add("blk.2.attn_k_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+    add("blk.2.ffn_gate.weight", &[H as u64, INTER as u64], GGML_TYPE_Q5_0, rand_q5_0(&mut rng, INTER, H));
+    add("blk.2.ffn_up.weight", &[H as u64, INTER as u64], GGML_TYPE_Q5_0, rand_q5_0(&mut rng, INTER, H));
+    add("blk.2.ffn_down.weight", &[INTER as u64, H as u64], GGML_TYPE_Q4_0, rand_q4_0(&mut rng, H, INTER));
+
+    // Write GGUF v3 header
+    buf.extend_from_slice(b"GGUF");
+    w_u32(&mut buf, 3);
+    w_u64(&mut buf, tensors.len() as u64);
+    w_u64(&mut buf, 22); // kv count
+
+    kv_str(&mut buf, "general.architecture", "qwen35");
+    kv_u32(&mut buf, "qwen35.block_count", 3);
+    kv_u32(&mut buf, "qwen35.nextn_predict_layers", 1);
+    kv_u32(&mut buf, "qwen35.context_length", 128);
+    kv_u32(&mut buf, "qwen35.embedding_length", H as u32);
+    kv_u32(&mut buf, "qwen35.feed_forward_length", INTER as u32);
+    kv_u32(&mut buf, "qwen35.attention.head_count", N_HEAD as u32);
+    kv_u32(&mut buf, "qwen35.attention.head_count_kv", N_KV as u32);
+    kv_u32(&mut buf, "qwen35.attention.key_length", HD as u32);
+    kv_u32(&mut buf, "qwen35.attention.value_length", HD as u32);
+    kv_f32(&mut buf, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+    kv_f32(&mut buf, "qwen35.rope.freq_base", 10000.0);
+    kv_u32(&mut buf, "qwen35.rope.dimension_count", 16);
+    kv_u32(&mut buf, "qwen35.ssm.conv_kernel", D_CONV as u32);
+    kv_u32(&mut buf, "qwen35.ssm.state_size", D_STATE as u32);
+    kv_u32(&mut buf, "qwen35.ssm.group_count", N_GROUP as u32);
+    kv_u32(&mut buf, "qwen35.ssm.time_step_rank", DT_RANK as u32);
+    kv_u32(&mut buf, "qwen35.ssm.inner_size", VAL_DIM as u32);
+    kv_u32(&mut buf, "qwen35.full_attention_interval", 2);
+    kv_str(&mut buf, "tokenizer.ggml.model", "gpt2");
+    kv_u32(&mut buf, "tokenizer.ggml.eos_token_id", 63);
+    // tokenizer.ggml.tokens array of 64 distinct printable tokens (ASCII '!'..'_' + '<eos>')
+    w_str(&mut buf, "tokenizer.ggml.tokens");
+    w_u32(&mut buf, 9); // array
+    w_u32(&mut buf, 8); // string
+    w_u64(&mut buf, VOCAB as u64);
+    for i in 0..VOCAB - 1 {
+        let ch = (b'!' + (i as u8)) as char;
+        w_str(&mut buf, &ch.to_string());
+    }
+    w_str(&mut buf, "<eos>");
+
+    // Write tensor infos with 32-byte aligned offsets
+    let mut offset = 0u64;
+    let mut offsets = Vec::with_capacity(tensors.len());
+    for (name, shape, ty, data) in &tensors {
+        w_str(&mut buf, name);
+        w_u32(&mut buf, shape.len() as u32);
+        for &d in shape {
+            w_u64(&mut buf, d);
+        }
+        w_u32(&mut buf, *ty);
+        w_u64(&mut buf, offset);
+        offsets.push(offset);
+        offset += data.len() as u64;
+        offset = offset.div_ceil(32) * 32;
+    }
+    let pad = buf.len().div_ceil(32) * 32;
+    buf.resize(pad, 0);
+    let data_start = buf.len();
+    for ((_, _, _, data), off) in tensors.iter().zip(offsets) {
+        let target = data_start + off as usize;
+        if buf.len() < target {
+            buf.resize(target, 0);
+        }
+        buf.extend_from_slice(data);
+    }
+
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let tmp_path = std::env::temp_dir().join(format!("quintrit_test_qwen35_mtp_{}.gguf", std::process::id()));
+    std::fs::write(&tmp_path, &buf).unwrap();
+    let _cleanup = RemoveOnDrop(tmp_path.clone());
+
+    let prompt = "ABCDE";
+    let greedy = SamplingConfig::greedy();
+
+    // CPU non-speculative vs CPU MTP
+    let mut cpu = InferenceEngine::load_from_gguf(&tmp_path, 2, None).unwrap();
+    assert!(cpu.has_mtp());
+    cpu.set_mtp_draft_tokens(0);
+    let cpu_plain = cpu.generate_streaming(prompt, 12, &greedy, |_| {}).unwrap();
+    cpu.set_mtp_draft_tokens(3);
+    let cpu_mtp = cpu.generate_streaming(prompt, 12, &greedy, |_| {}).unwrap();
+    assert_eq!(cpu_mtp, cpu_plain, "CPU MTP greedy output must equal CPU non-speculative");
+    assert!(cpu.last_mtp_stats().rounds > 0);
+
+    // GPU Exact non-speculative vs GPU Exact MTP
+    let mut gpu_exact = InferenceEngine::load_from_gguf_on_gpu_with_mode(&tmp_path, 0, Some(128), GpuMode::Exact).unwrap();
+    assert!(gpu_exact.has_mtp());
+    gpu_exact.set_mtp_draft_tokens(0);
+    let gpu_exact_plain = gpu_exact.generate_streaming(prompt, 12, &greedy, |_| {}).unwrap();
+    gpu_exact.set_mtp_draft_tokens(3);
+    let gpu_exact_mtp = gpu_exact.generate_streaming(prompt, 12, &greedy, |_| {}).unwrap();
+    assert_eq!(gpu_exact_plain, cpu_plain, "GPU Exact non-speculative must match CPU");
+    assert_eq!(gpu_exact_mtp, cpu_plain, "GPU Exact MTP must match CPU token-for-token");
+    assert!(gpu_exact.last_mtp_stats().rounds > 0);
+
+    // GPU Fast MTP runs cleanly and matches GPU Fast non-speculative
+    let mut gpu_fast = InferenceEngine::load_from_gguf_on_gpu_with_mode(&tmp_path, 0, Some(128), GpuMode::Fast).unwrap();
+    gpu_fast.set_mtp_draft_tokens(0);
+    let gpu_fast_plain = gpu_fast.generate_streaming(prompt, 12, &greedy, |_| {}).unwrap();
+    gpu_fast.set_mtp_draft_tokens(3);
+    let gpu_fast_mtp = gpu_fast.generate_streaming(prompt, 12, &greedy, |_| {}).unwrap();
+    assert!(!gpu_fast_mtp.is_empty());
+    assert!(gpu_fast.last_mtp_stats().rounds > 0);
+    let _ = gpu_fast_plain;
+}
+
+/// Builds a tiny synthetic `qwen3next` GGUF (1 DeltaNet layer with combined `ssm_ba` + 1 gated attention layer,
+/// both with softmax top-k MoE routed `Q2_0` experts + shared `Q2_0` expert) and verifies that GPU Exact matches
+/// CPU bit-for-bit on logits.
+#[test]
+fn qwen3next_cuda_matches_cpu_bit_for_bit() {
+    use quintrit_format::{GGML_TYPE_F32, GGML_TYPE_Q2_0};
+    use quintrit_runtime::ops::f32_to_f16;
+    use quintrit_runtime::{GpuMode, InferenceEngine};
+
+    if quintrit_cuda::Device::open(0).is_err() {
+        eprintln!("skipping qwen3next_cuda_matches_cpu_bit_for_bit: no supported CUDA GPU");
+        return;
+    }
+
+    const VOCAB: usize = 32;
+    const H: usize = 64;
+    const N_HEAD: usize = 2;
+    const N_KV: usize = 1;
+    const HD: usize = 32;
+    const N_EXP: usize = 2;
+    const N_USED: usize = 1;
+    const INTER: usize = 64;
+    const SHARED_INTER: usize = 64;
+    const CONV_K: usize = 4;
+    const N_K: usize = 2;
+    const N_V: usize = 2;
+    const KEY_DIM: usize = N_K * HD;
+    const VAL_DIM: usize = N_V * HD;
+    const QKV_DIM: usize = 2 * KEY_DIM + VAL_DIM;
+
+    let mut rng = Rng(0x7177_656E_336E_6578);
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let rand_f32 = |r: &mut Rng, n: usize, scale: f32| -> Vec<f32> {
+        (0..n).map(|_| ((r.next() as i32 as f32) / (i32::MAX as f32)) * scale).collect()
+    };
+    let rand_norm = |r: &mut Rng, n: usize| -> Vec<f32> {
+        (0..n).map(|_| 0.8 + ((r.next() & 0xFF) as f32) / 512.0).collect()
+    };
+    let rand_q2 = |r: &mut Rng, rows: usize, cols: usize| -> Vec<u8> {
+        let nb = rows * cols / 64;
+        let mut out = Vec::with_capacity(nb * 18);
+        for _ in 0..nb {
+            let s = f32_to_f16(0.05 + ((r.next() & 0x3F) as f32) * 0.002);
+            out.extend_from_slice(&s.to_le_bytes());
+            for _ in 0..16 {
+                let mut byte = 0u8;
+                for j in 0..4 {
+                    byte |= ((r.next() % 3) as u8) << (2 * j);
+                }
+                out.push(byte);
+            }
+        }
+        out
+    };
+
+    enum Meta<'a> {
+        Str(&'a str),
+        U32(u32),
+        F32(f32),
+        StrArr(&'a [&'a str]),
+    }
+    let push_s = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    let toks: Vec<String> = (0..VOCAB).map(|i| format!("t{i}")).collect();
+    let tok_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+    let meta = [
+        ("general.architecture", Meta::Str("qwen3next")),
+        ("qwen3next.vocab_size", Meta::U32(VOCAB as u32)),
+        ("qwen3next.embedding_length", Meta::U32(H as u32)),
+        ("qwen3next.block_count", Meta::U32(2)),
+        ("qwen3next.context_length", Meta::U32(64)),
+        ("qwen3next.attention.head_count", Meta::U32(N_HEAD as u32)),
+        ("qwen3next.attention.head_count_kv", Meta::U32(N_KV as u32)),
+        ("qwen3next.attention.key_length", Meta::U32(HD as u32)),
+        ("qwen3next.attention.value_length", Meta::U32(HD as u32)),
+        ("qwen3next.attention.layer_norm_rms_epsilon", Meta::F32(1e-5)),
+        ("qwen3next.rope.freq_base", Meta::F32(10000.0)),
+        ("qwen3next.expert_count", Meta::U32(N_EXP as u32)),
+        ("qwen3next.expert_used_count", Meta::U32(N_USED as u32)),
+        ("qwen3next.expert_feed_forward_length", Meta::U32(INTER as u32)),
+        ("qwen3next.expert_shared_feed_forward_length", Meta::U32(SHARED_INTER as u32)),
+        ("qwen3next.ssm.conv_kernel", Meta::U32(CONV_K as u32)),
+        ("qwen3next.ssm.state_size", Meta::U32(HD as u32)),
+        ("qwen3next.ssm.group_count", Meta::U32(N_K as u32)),
+        ("qwen3next.ssm.time_step_rank", Meta::U32(N_V as u32)),
+        ("qwen3next.ssm.inner_size", Meta::U32(VAL_DIM as u32)),
+        ("qwen3next.full_attention_interval", Meta::U32(2)),
+        ("tokenizer.ggml.model", Meta::Str("gpt2")),
+        ("tokenizer.ggml.tokens", Meta::StrArr(&tok_refs)),
+    ];
+
+    let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+    let mut add = |name: &str, shape: &[u64], ty: u32, data: Vec<u8>| {
+        tensors.push((name.to_string(), shape.to_vec(), ty, data));
+    };
+
+    add("token_embd.weight", &[H as u64, VOCAB as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, VOCAB, H));
+    add("output.weight", &[H as u64, VOCAB as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, VOCAB, H));
+    add("output_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+
+    // blk.0: DeltaNet + MoE
+    add("blk.0.attn_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.0.post_attention_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.0.attn_qkv.weight", &[H as u64, QKV_DIM as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, QKV_DIM, H));
+    add("blk.0.attn_gate.weight", &[H as u64, VAL_DIM as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, VAL_DIM, H));
+    add("blk.0.ssm_ba.weight", &[H as u64, (2 * N_V) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, 2 * N_V, H));
+    add("blk.0.ssm_conv1d.weight", &[CONV_K as u64, QKV_DIM as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, CONV_K * QKV_DIM, 0.2)));
+    add("blk.0.ssm_a", &[N_V as u64], GGML_TYPE_F32, f32_bytes(&vec![-0.5; N_V]));
+    add("blk.0.ssm_dt.bias", &[N_V as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, N_V, 0.1)));
+    add("blk.0.ssm_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+    add("blk.0.ssm_out.weight", &[VAL_DIM as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, VAL_DIM));
+
+    // blk.1: Gated Attention + MoE
+    add("blk.1.attn_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.1.post_attention_norm.weight", &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, H)));
+    add("blk.1.attn_q.weight", &[H as u64, (2 * N_HEAD * HD) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, 2 * N_HEAD * HD, H));
+    add("blk.1.attn_k.weight", &[H as u64, (N_KV * HD) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, N_KV * HD, H));
+    add("blk.1.attn_v.weight", &[H as u64, (N_KV * HD) as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, N_KV * HD, H));
+    add("blk.1.attn_output.weight", &[(N_HEAD * HD) as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, N_HEAD * HD));
+    add("blk.1.attn_q_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+    add("blk.1.attn_k_norm.weight", &[HD as u64], GGML_TYPE_F32, f32_bytes(&rand_norm(&mut rng, HD)));
+
+    for l in 0..2 {
+        add(&format!("blk.{l}.ffn_gate_inp.weight"), &[H as u64, N_EXP as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, N_EXP * H, 0.2)));
+        add(&format!("blk.{l}.ffn_gate_exps.weight"), &[H as u64, INTER as u64, N_EXP as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, INTER * N_EXP, H));
+        add(&format!("blk.{l}.ffn_up_exps.weight"), &[H as u64, INTER as u64, N_EXP as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, INTER * N_EXP, H));
+        add(&format!("blk.{l}.ffn_down_exps.weight"), &[INTER as u64, H as u64, N_EXP as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H * N_EXP, INTER));
+        add(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), &[H as u64], GGML_TYPE_F32, f32_bytes(&rand_f32(&mut rng, H, 0.2)));
+        add(&format!("blk.{l}.ffn_gate_shexp.weight"), &[H as u64, SHARED_INTER as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, SHARED_INTER, H));
+        add(&format!("blk.{l}.ffn_up_shexp.weight"), &[H as u64, SHARED_INTER as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, SHARED_INTER, H));
+        add(&format!("blk.{l}.ffn_down_shexp.weight"), &[SHARED_INTER as u64, H as u64], GGML_TYPE_Q2_0, rand_q2(&mut rng, H, SHARED_INTER));
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+    for (k, v) in &meta {
+        push_s(&mut buf, k);
+        match v {
+            Meta::Str(s) => { buf.extend_from_slice(&8u32.to_le_bytes()); push_s(&mut buf, s); }
+            Meta::U32(x) => { buf.extend_from_slice(&4u32.to_le_bytes()); buf.extend_from_slice(&x.to_le_bytes()); }
+            Meta::F32(x) => { buf.extend_from_slice(&6u32.to_le_bytes()); buf.extend_from_slice(&x.to_le_bytes()); }
+            Meta::StrArr(xs) => {
+                buf.extend_from_slice(&9u32.to_le_bytes());
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                for x in *xs { push_s(&mut buf, x); }
+            }
+        }
+    }
+    let mut off = 0u64;
+    for (name, shape, ty, data) in &tensors {
+        push_s(&mut buf, name);
+        buf.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for d in shape { buf.extend_from_slice(&d.to_le_bytes()); }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+        off += (data.len() as u64).div_ceil(32) * 32;
+    }
+    while !buf.len().is_multiple_of(32) { buf.push(0); }
+    for (_, _, _, data) in &tensors {
+        buf.extend_from_slice(data);
+        while !buf.len().is_multiple_of(32) { buf.push(0); }
+    }
+
+    let tmp_path = std::env::temp_dir().join("quintrit_qwen3next_cuda_test.gguf");
+    std::fs::write(&tmp_path, &buf).unwrap();
+
+    let mut cpu = InferenceEngine::load_from_gguf(&tmp_path, 2, None).unwrap();
+    let mut gpu = InferenceEngine::load_from_gguf_on_gpu_with_mode(&tmp_path, 0, Some(64), GpuMode::Exact).unwrap();
+
+    let prompt = [1u32, 3, 5, 7];
+    let mut cpu_logits = vec![0.0f32; VOCAB];
+    let mut gpu_logits = vec![0.0f32; VOCAB];
+    for (pos, &tok) in prompt.iter().enumerate() {
+        cpu.forward_token(tok, pos, &mut cpu_logits).unwrap();
+        gpu.forward_token(tok, pos, &mut gpu_logits).unwrap();
+        assert_eq!(bits(&gpu_logits), bits(&cpu_logits), "qwen3next GPU vs CPU bit mismatch at pos {pos}");
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+}

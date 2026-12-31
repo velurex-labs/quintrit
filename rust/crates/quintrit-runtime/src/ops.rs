@@ -343,6 +343,204 @@ multiversion! {
     }
 }
 
+/// Returns the lazily initialized 65,536-entry `GGML_GELU_FP16` lookup table indexed by IEEE 754 `f16` bits.
+///
+/// Storing the rounded `f32` value of `f16(0.5 * x16 * (1 + tanh(sqrt(2/pi) * x16 * (1 + 0.044715 * x16^2))))`
+/// reproduces the scalar `GGML_GELU_FP16` path bit for bit for every possible `f16` input while removing `tanhf`
+/// from the hot loop and allowing direct SIMD gather/lookup.
+fn gelu_f16_table() -> &'static [f32; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        const GELU_COEF_A: f32 = 0.044715;
+        const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
+        let mut t = vec![0.0f32; 65536].into_boxed_slice();
+        for (bits, slot) in t.iter_mut().enumerate() {
+            let x16 = f16_to_f32(bits as u16);
+            let y = 0.5 * x16 * (1.0 + (SQRT_2_OVER_PI * x16 * (1.0 + GELU_COEF_A * x16 * x16)).tanh());
+            *slot = f16_to_f32(f32_to_f16(y));
+        }
+        t.try_into().expect("box has 65536 elements")
+    })
+}
+
+/// Element-wise GeGLU matching ggml's `GGML_GELU_FP16` path in `ggml_vec_gelu_f32` followed by multiplication by `up`.
+pub fn geglu(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    debug_assert_eq!(gate.len(), out.len());
+    let table = gelu_f16_table();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512f() {
+            // SAFETY: `has_avx512f()` verifies AVX-512F and F16C.
+            unsafe { geglu_avx512(gate, up, out, table) };
+            return;
+        }
+        if crate::dispatch::has_avx2_fma_f16c() {
+            // SAFETY: `has_avx2_fma_f16c()` verifies AVX2 and F16C.
+            unsafe { geglu_avx2(gate, up, out, table) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON and `fcvtn`/`fcvtl` are part of the AArch64 baseline.
+        unsafe { geglu_neon(gate, up, out, table) };
+        return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        if quintrit_core::simd::rvv::zvfh_supported() {
+            // SAFETY: RVV 1.0 + Zvfh are detected; slice lengths match.
+            unsafe { rvv::geglu_rvv(gate, up, out, table) };
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    geglu_scalar(gate, up, out, table);
+}
+
+multiversion! {
+    /// Portable table-driven [`geglu`]; uses hardware F16C inside the specialized x86-64 version.
+    fn geglu_scalar(gate: &[f32], up: &[f32], out: &mut [f32], table: &[f32; 65536]) {
+        for i in 0..gate.len() {
+            let x = gate[i];
+            let g = if x <= -10.0 {
+                0.0
+            } else if x >= 10.0 {
+                x
+            } else {
+                table[H::to_f16(x) as usize]
+            };
+            out[i] = g * up[i];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,f16c")]
+unsafe fn geglu_avx512(gate: &[f32], up: &[f32], out: &mut [f32], table: &[f32; 65536]) {
+    let n = gate.len();
+    let v_lo = _mm512_set1_ps(-10.0);
+    let v_hi = _mm512_set1_ps(10.0);
+    let v_zero = _mm512_setzero_ps();
+    let t_ptr = table.as_ptr();
+    let mut i = 0;
+    while i + 16 <= n {
+        let x = _mm512_loadu_ps(gate.as_ptr().add(i));
+        let u = _mm512_loadu_ps(up.as_ptr().add(i));
+        let h = _mm512_cvtps_ph::<0>(x);
+        let idx = _mm512_cvtepu16_epi32(h);
+        let lo_mask = _mm512_cmp_ps_mask(x, v_lo, _CMP_LE_OQ);
+        let hi_mask = _mm512_cmp_ps_mask(x, v_hi, _CMP_GE_OQ);
+        let tbl_mask = !(lo_mask | hi_mask);
+        let mut g = _mm512_mask_i32gather_ps::<4>(v_zero, tbl_mask, idx, t_ptr);
+        g = _mm512_mask_blend_ps(hi_mask, g, x);
+        _mm512_storeu_ps(out.as_mut_ptr().add(i), _mm512_mul_ps(g, u));
+        i += 16;
+    }
+    while i < n {
+        let x = gate[i];
+        let g = if x <= -10.0 {
+            0.0
+        } else if x >= 10.0 {
+            x
+        } else {
+            let h = _mm_extract_epi16(_mm_cvtps_ph::<0>(_mm_set_ss(x)), 0) as u16;
+            table[h as usize]
+        };
+        out[i] = g * up[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn geglu_avx2(gate: &[f32], up: &[f32], out: &mut [f32], table: &[f32; 65536]) {
+    let n = gate.len();
+    let v_lo = _mm256_set1_ps(-10.0);
+    let v_hi = _mm256_set1_ps(10.0);
+    let v_zero = _mm256_setzero_ps();
+    let t_ptr = table.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        let x = _mm256_loadu_ps(gate.as_ptr().add(i));
+        let u = _mm256_loadu_ps(up.as_ptr().add(i));
+        let h = _mm256_cvtps_ph::<0>(x);
+        let idx = _mm256_cvtepu16_epi32(h);
+        let lo_mask = _mm256_cmp_ps(x, v_lo, _CMP_LE_OQ);
+        let hi_mask = _mm256_cmp_ps(x, v_hi, _CMP_GE_OQ);
+        let tbl_mask = _mm256_andnot_ps(_mm256_or_ps(lo_mask, hi_mask), _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
+        let mut g = _mm256_mask_i32gather_ps::<4>(v_zero, t_ptr, idx, tbl_mask);
+        g = _mm256_blendv_ps(g, x, hi_mask);
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_mul_ps(g, u));
+        i += 8;
+    }
+    while i < n {
+        let x = gate[i];
+        let g = if x <= -10.0 {
+            0.0
+        } else if x >= 10.0 {
+            x
+        } else {
+            let h = _mm_extract_epi16(_mm_cvtps_ph::<0>(_mm_set_ss(x)), 0) as u16;
+            table[h as usize]
+        };
+        out[i] = g * up[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn geglu_neon(gate: &[f32], up: &[f32], out: &mut [f32], table: &[f32; 65536]) {
+    let n = gate.len();
+    let v_lo = vdupq_n_f32(-10.0);
+    let v_hi = vdupq_n_f32(10.0);
+    let v_zero = vdupq_n_f32(0.0);
+    let mut i = 0;
+    while i + 8 <= n {
+        let x0 = vld1q_f32(gate.as_ptr().add(i));
+        let x1 = vld1q_f32(gate.as_ptr().add(i + 4));
+        let u0 = vld1q_f32(up.as_ptr().add(i));
+        let u1 = vld1q_f32(up.as_ptr().add(i + 4));
+        let h = cvt_f32x4x2_to_f16x8(x0, x1);
+        let t0 = vld1q_f32(
+            [
+                table[vgetq_lane_u16::<0>(h) as usize],
+                table[vgetq_lane_u16::<1>(h) as usize],
+                table[vgetq_lane_u16::<2>(h) as usize],
+                table[vgetq_lane_u16::<3>(h) as usize],
+            ]
+            .as_ptr(),
+        );
+        let t1 = vld1q_f32(
+            [
+                table[vgetq_lane_u16::<4>(h) as usize],
+                table[vgetq_lane_u16::<5>(h) as usize],
+                table[vgetq_lane_u16::<6>(h) as usize],
+                table[vgetq_lane_u16::<7>(h) as usize],
+            ]
+            .as_ptr(),
+        );
+        let g0 = vbslq_f32(vcgeq_f32(x0, v_hi), x0, vbslq_f32(vcleq_f32(x0, v_lo), v_zero, t0));
+        let g1 = vbslq_f32(vcgeq_f32(x1, v_hi), x1, vbslq_f32(vcleq_f32(x1, v_lo), v_zero, t1));
+        vst1q_f32(out.as_mut_ptr().add(i), vmulq_f32(g0, u0));
+        vst1q_f32(out.as_mut_ptr().add(i + 4), vmulq_f32(g1, u1));
+        i += 8;
+    }
+    while i < n {
+        let x = gate[i];
+        let g = if x <= -10.0 {
+            0.0
+        } else if x >= 10.0 {
+            x
+        } else {
+            table[f32_to_f16(x) as usize]
+        };
+        out[i] = g * up[i];
+        i += 1;
+    }
+}
+
 // ============================================================================
 // SiLU & SwiGLU (matching ggml_v_silu and ggml_vec_swiglu_f32)
 // ============================================================================
@@ -1251,7 +1449,7 @@ unsafe fn ggml_vec_dot_f16_avx2(x: &[u16], y: &[u16]) -> f32 {
 /// The NEON half-precision intrinsics are not available on the stable toolchain, hence the inline assembly.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn cvt_f16x8_to_f32x4x2(h: uint16x8_t) -> (float32x4_t, float32x4_t) {
+pub(crate) unsafe fn cvt_f16x8_to_f32x4x2(h: uint16x8_t) -> (float32x4_t, float32x4_t) {
     let lo: float32x4_t;
     let hi: float32x4_t;
     core::arch::asm!(
@@ -1919,7 +2117,7 @@ unsafe fn cvt_f16x4_to_f32x4(h: uint16x4_t) -> float32x4_t {
 /// Rounds eight f32 (two vectors) to eight half-precision values with the current rounding mode (nearest even).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn cvt_f32x4x2_to_f16x8(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
+pub(crate) unsafe fn cvt_f32x4x2_to_f16x8(lo: float32x4_t, hi: float32x4_t) -> uint16x8_t {
     let r: uint16x8_t;
     core::arch::asm!(
         "fcvtn {r:v}.4h, {lo:v}.4s",
@@ -2950,4 +3148,62 @@ mod tests {
 
     /// Checksum of [`log1p_port_reproduces_x86_64_glibc`]'s sample, computed on x86-64 Linux (glibc 2.39).
     const LOG1PF_SAMPLE_CHECKSUM: u64 = 0x1f00_f479_5615_2e02;
+
+    #[test]
+    fn geglu_matches_reference_formula() {
+        const GELU_COEF_A: f32 = 0.044715;
+        const SQRT_2_OVER_PI: f32 = 0.7978845608028654;
+        // Length 37 exercises AVX-512 (16), AVX2 (8), NEON (8), and scalar tail paths.
+        let gate: Vec<f32> = [
+            -100.0, -10.5, -10.0, -9.99, -5.0, -3.14159, -1.5, -0.5, -0.01, -1e-6, -0.0, 0.0, 1e-6, 0.01,
+            0.5, 1.0, 1.5, 2.0, 3.14159, 5.0, 9.99, 10.0, 10.5, 100.0, -2.7, -1.1, -0.25, -0.001, 0.001,
+            0.25, 0.75, 1.25, 2.5, 4.0, 6.0, 8.0, 9.5,
+        ]
+        .to_vec();
+        let up: Vec<f32> = (0..gate.len()).map(|i| (i as f32 - 18.0) * 0.37).collect();
+        let expected: Vec<f32> = gate
+            .iter()
+            .zip(&up)
+            .map(|(&x, &u)| {
+                let g = if x <= -10.0 {
+                    0.0
+                } else if x >= 10.0 {
+                    x
+                } else {
+                    let x16 = f16_to_f32(f32_to_f16(x));
+                    let y = 0.5 * x16 * (1.0 + (SQRT_2_OVER_PI * x16 * (1.0 + GELU_COEF_A * x16 * x16)).tanh());
+                    f16_to_f32(f32_to_f16(y))
+                };
+                g * u
+            })
+            .collect();
+
+        let mut got = vec![0.0f32; gate.len()];
+        geglu(&gate, &up, &mut got);
+        for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "geglu[{i}] mismatch for x={}: got {a} vs want {b}", gate[i]);
+        }
+
+        let mut got_scalar = vec![0.0f32; gate.len()];
+        geglu_scalar(&gate, &up, &mut got_scalar, gelu_f16_table());
+        for (i, (a, b)) in got_scalar.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "geglu_scalar[{i}] mismatch for x={}", gate[i]);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut got_base = vec![0.0f32; gate.len()];
+            crate::dispatch::with_baseline(|| geglu_scalar(&gate, &up, &mut got_base, gelu_f16_table()));
+            for (i, (a, b)) in got_base.iter().zip(&expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "geglu_baseline[{i}] mismatch for x={}", gate[i]);
+            }
+            if crate::dispatch::has_avx2_fma_f16c() {
+                let mut got_avx2 = vec![0.0f32; gate.len()];
+                unsafe { geglu_avx2(&gate, &up, &mut got_avx2, gelu_f16_table()) };
+                for (i, (a, b)) in got_avx2.iter().zip(&expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "geglu_avx2[{i}] mismatch for x={}", gate[i]);
+                }
+            }
+        }
+    }
 }

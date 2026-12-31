@@ -194,9 +194,21 @@ __device__ __forceinline__ void gemv_body(const uint32_t* __restrict__ w, const 
                 float v;
                 if (ep.activation == 0) {
                     v = ggml_silu(g) * u;
-                } else {
+                } else if (ep.activation == 1) {
                     const float p = g > 0.0f ? g : 0.0f;
                     v = __fmul_rn(__fmul_rn(p, p), u);
+                } else {
+                    float a;
+                    if (g <= -10.0f) {
+                        a = 0.0f;
+                    } else if (g >= 10.0f) {
+                        a = g;
+                    } else {
+                        const float x16 = __half2float(__float2half_rn(g));
+                        const float y = 0.5f * x16 * (1.0f + tanhf(0.7978845608028654f * x16 * (1.0f + 0.044715f * x16 * x16)));
+                        a = __half2float(__float2half_rn(y));
+                    }
+                    v = a * u;
                 }
                 ep.v[(row0 >> 1) + pr] = v;
                 m = fmaxf(m, fabsf(v));

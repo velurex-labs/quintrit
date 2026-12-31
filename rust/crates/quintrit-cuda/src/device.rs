@@ -417,6 +417,36 @@ impl<T: Copy> DeviceBuffer<T> {
         // SAFETY: the range lies inside the allocation.
         drv::check("cuMemsetD8Async", unsafe { (api.memset_d8_async)(self.ptr, value, self.byte_len().max(1), stream.raw) })
     }
+
+    /// Copies `len` elements asynchronously on `stream` from `src[src_off..src_off + len]` into
+    /// `self[dst_off..dst_off + len]`.
+    pub fn copy_from_device_at_async(
+        &self,
+        dst_off: usize,
+        src: &DeviceBuffer<T>,
+        src_off: usize,
+        len: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if dst_off.checked_add(len).is_none_or(|e| e > self.len) || src_off.checked_add(len).is_none_or(|e| e > src.len) {
+            return Err(Error::InvalidArgument("device-to-device copy exceeds a buffer".into()));
+        }
+        let elem = std::mem::size_of::<T>();
+        self.dev.bind()?;
+        let api = drv::api()?;
+        // SAFETY: both device ranges hold at least `len` elements of size `elem`.
+        drv::check("cuMemcpyDtoDAsync", unsafe {
+            (api.memcpy_dtod_async)(
+                self.ptr + (dst_off * elem) as CuDevicePtr,
+                src.ptr + (src_off * elem) as CuDevicePtr,
+                len * elem,
+                stream.raw,
+            )
+        })
+    }
 }
 
 impl<T: Copy> Drop for DeviceBuffer<T> {

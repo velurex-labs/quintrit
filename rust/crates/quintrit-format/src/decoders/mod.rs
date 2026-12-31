@@ -5,16 +5,25 @@
 //! conforming to the [`TernaryDecoder`] trait.
 
 pub mod i2_s;
+pub mod ptq1_0;
 pub mod q2_0;
+pub mod q5_0;
 pub mod tq1_0;
 pub mod tq2_0;
+pub mod vlut;
 
 pub use i2_s::I2sDecoder;
+pub use ptq1_0::{decode_ptq1_0, decode_ptq1_0_packed};
 pub use q2_0::{decode_q2_0, decode_q2_0_packed};
-pub use tq1_0::Tq1_0Decoder;
-pub use tq2_0::Tq2_0Decoder;
+pub use q5_0::q5_0_to_q8_0;
+pub use tq1_0::{decode_tq1_0_packed, Tq1_0Decoder};
+pub use tq2_0::{decode_tq2_0_packed, Tq2_0Decoder};
+pub use vlut::{I1V2Decoder, I1VDecoder, I2V8Decoder, I2VDecoder};
 
-use crate::gguf::{GGML_TYPE_I2_S, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0};
+use crate::gguf::{
+    GGML_TYPE_I1_V, GGML_TYPE_I1_V_2, GGML_TYPE_I2_S, GGML_TYPE_I2_V, GGML_TYPE_I2_V_8, GGML_TYPE_TQ1_0,
+    GGML_TYPE_TQ2_0,
+};
 
 /// Common contract for all ternary quantization formats in GGUF.
 pub trait TernaryDecoder: Send + Sync {
@@ -60,14 +69,30 @@ pub static TQ1_0_DECODER: Tq1_0Decoder = Tq1_0Decoder;
 /// Static decoder instance for llama.cpp TQ2_0 (`GGML_TYPE_TQ2_0` = 35).
 pub static TQ2_0_DECODER: Tq2_0Decoder = Tq2_0Decoder;
 
+/// Static decoder instance for `vlut.cpp` `I1_V` (`GGML_TYPE_I1_V` = 45).
+pub static I1_V_DECODER: I1VDecoder = I1VDecoder;
+
+/// Static decoder instance for `vlut.cpp` `I1_V_2` (`GGML_TYPE_I1_V_2` = 46).
+pub static I1_V_2_DECODER: I1V2Decoder = I1V2Decoder;
+
+/// Static decoder instance for `vlut.cpp` `I2_V` (`GGML_TYPE_I2_V` = 40).
+pub static I2_V_DECODER: I2VDecoder = I2VDecoder;
+
+/// Static decoder instance for `vlut.cpp` `I2_V_8` (`GGML_TYPE_I2_V_8` = 43).
+pub static I2_V_8_DECODER: I2V8Decoder = I2V8Decoder;
+
 /// Resolves a [`TernaryDecoder`] implementation based on the GGUF `tensor_type` ID.
 pub fn get_ternary_decoder(tensor_type: u32) -> Result<&'static dyn TernaryDecoder, String> {
     match tensor_type {
         GGML_TYPE_I2_S => Ok(&I2_S_DECODER),
         GGML_TYPE_TQ1_0 => Ok(&TQ1_0_DECODER),
         GGML_TYPE_TQ2_0 => Ok(&TQ2_0_DECODER),
+        GGML_TYPE_I1_V => Ok(&I1_V_DECODER),
+        GGML_TYPE_I1_V_2 => Ok(&I1_V_2_DECODER),
+        GGML_TYPE_I2_V => Ok(&I2_V_DECODER),
+        GGML_TYPE_I2_V_8 => Ok(&I2_V_8_DECODER),
         other => Err(format!(
-            "Unsupported GGML tensor type code {} (supported ternary formats: I2_S=36, TQ1_0=34, TQ2_0=35)",
+            "Unsupported GGML tensor type code {} (supported ternary formats: I2_S=36, TQ1_0=34, TQ2_0=35, I1_V=45, I1_V_2=46, I2_V=40, I2_V_8=43)",
             other
         )),
     }
@@ -75,7 +100,16 @@ pub fn get_ternary_decoder(tensor_type: u32) -> Result<&'static dyn TernaryDecod
 
 /// Checks whether a given GGML `tensor_type` is a supported ternary format.
 pub fn is_supported_ternary_type(tensor_type: u32) -> bool {
-    matches!(tensor_type, GGML_TYPE_I2_S | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0)
+    matches!(
+        tensor_type,
+        GGML_TYPE_I2_S
+            | GGML_TYPE_TQ1_0
+            | GGML_TYPE_TQ2_0
+            | GGML_TYPE_I1_V
+            | GGML_TYPE_I1_V_2
+            | GGML_TYPE_I2_V
+            | GGML_TYPE_I2_V_8
+    )
 }
 
 /// Returns a list of all currently supported ternary formats: `(format_name, tensor_type, bpw)`.
@@ -84,6 +118,10 @@ pub fn supported_ternary_formats() -> Vec<(&'static str, u32, f32)> {
         (I2_S_DECODER.format_name(), I2_S_DECODER.tensor_type(), I2_S_DECODER.nominal_bpw()),
         (TQ1_0_DECODER.format_name(), TQ1_0_DECODER.tensor_type(), TQ1_0_DECODER.nominal_bpw()),
         (TQ2_0_DECODER.format_name(), TQ2_0_DECODER.tensor_type(), TQ2_0_DECODER.nominal_bpw()),
+        (I1_V_DECODER.format_name(), I1_V_DECODER.tensor_type(), I1_V_DECODER.nominal_bpw()),
+        (I1_V_2_DECODER.format_name(), I1_V_2_DECODER.tensor_type(), I1_V_2_DECODER.nominal_bpw()),
+        (I2_V_DECODER.format_name(), I2_V_DECODER.tensor_type(), I2_V_DECODER.nominal_bpw()),
+        (I2_V_8_DECODER.format_name(), I2_V_8_DECODER.tensor_type(), I2_V_8_DECODER.nominal_bpw()),
     ]
 }
 

@@ -35,6 +35,8 @@ pub struct InferenceScratchpad {
     pub q8_qs: Vec<i8>,
     /// `Q8_0` block scales of the input of a block-scaled projection.
     pub q8_d: Vec<f32>,
+    /// Reusable buffer for Hadamard-folded projection inputs (`prism.hadamard.*`).
+    pub hadamard_buf: Vec<f32>,
     pub attn_sub_buf: Vec<f32>,
     pub o_int8: Vec<i8>,
 
@@ -100,6 +102,7 @@ impl InferenceScratchpad {
             head_acc: vec![0.0f32; q_dim],
             q8_qs: vec![0i8; max_cols.max(q_dim)],
             q8_d: vec![0.0f32; max_cols.max(q_dim).div_ceil(32)],
+            hadamard_buf: vec![0.0f32; max_cols.max(q_dim)],
             attn_sub_buf: vec![0.0f32; q_dim],
             o_int8: vec![0i8; q_dim],
 

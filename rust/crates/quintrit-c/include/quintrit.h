@@ -233,12 +233,15 @@ typedef struct quintrit_gguf quintrit_gguf_t;
 #define QUINTRIT_GGML_F16    1
 #define QUINTRIT_GGML_Q4_0   2
 #define QUINTRIT_GGML_Q8_0   8
+#define QUINTRIT_GGML_Q4_K   12
+#define QUINTRIT_GGML_Q5_K   13
 #define QUINTRIT_GGML_Q6_K   14
 #define QUINTRIT_GGML_BF16   30
 #define QUINTRIT_GGML_TQ1_0  34
 #define QUINTRIT_GGML_TQ2_0  35
 #define QUINTRIT_GGML_I2_S   36
 #define QUINTRIT_GGML_Q2_0   42
+#define QUINTRIT_GGML_PTQ1_0 143
 
 typedef struct quintrit_gguf_info {
     uint32_t struct_size;     /* set to sizeof(quintrit_gguf_info_t) before the call */
@@ -479,6 +482,23 @@ QUINTRIT_API int quintrit_session_generate(quintrit_session_t* session, const ch
                                            const quintrit_generate_params_t* params, quintrit_token_callback callback,
                                            void* user_data, char* out, size_t out_capacity, size_t* out_len,
                                            quintrit_generate_result_t* result);
+
+/* Pooling strategies for quintrit_session_embed. */
+#define QUINTRIT_POOLING_LAST  0  /* last token hidden state (default for causal decoder-only models) */
+#define QUINTRIT_POOLING_MEAN  1  /* arithmetic mean over all token hidden states */
+#define QUINTRIT_POOLING_CLS   2  /* first token (position 0) hidden state */
+
+/*
+ * Computes a pooled (and optionally L2-normalized) embedding vector for UTF-8 text (text_len bytes).
+ *
+ * pooling: QUINTRIT_POOLING_LAST, _MEAN or _CLS. normalize: non-zero to L2-normalize to unit length.
+ * out_dim (may be NULL) receives the hidden dimension even when out_capacity < hidden_size (with
+ * QUINTRIT_ERR_BUFFER_TOO_SMALL; pass out = NULL, out_capacity = 0 to query the size). out_prompt_tokens (may be NULL)
+ * receives the number of tokens processed. Resets the session KV cache. Currently supported on CPU sessions only.
+ */
+QUINTRIT_API int quintrit_session_embed(quintrit_session_t* session, const char* text, size_t text_len,
+                                        int32_t pooling, int32_t normalize, float* out, size_t out_capacity,
+                                        size_t* out_dim, uint32_t* out_prompt_tokens);
 
 /* ----------------------------------------------------------------------------------------------------------------- */
 /* NVIDIA GPU (library built with the cargo feature `cuda`)                                                           */

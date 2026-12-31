@@ -113,6 +113,36 @@ impl KVCache {
         !self.recurrent_layout.is_empty()
     }
 
+    /// Total number of `f32` elements in the recurrent state buffer across all recurrent layers.
+    #[inline]
+    pub fn recurrent_len(&self) -> usize {
+        self.recurrent.len()
+    }
+
+    /// `(offset, conv length, ssm length)` of recurrent layer `index` within the flat recurrent buffer.
+    #[inline]
+    pub fn recurrent_layout_entry(&self, index: usize) -> (usize, usize, usize) {
+        self.recurrent_layout[index]
+    }
+
+    /// Copies the entire recurrent state into `dst` (resizing `dst` if needed).
+    pub fn save_recurrent(&self, dst: &mut Vec<f32>) {
+        dst.resize(self.recurrent.len(), 0.0);
+        dst.copy_from_slice(&self.recurrent);
+    }
+
+    /// Restores the entire recurrent state from `src`.
+    pub fn restore_recurrent(&mut self, src: &[f32]) {
+        assert_eq!(src.len(), self.recurrent.len());
+        self.recurrent.copy_from_slice(src);
+    }
+
+    /// Truncates a hybrid cache back to `len` positions while restoring the exact recurrent state captured at `len`.
+    pub fn truncate_hybrid(&mut self, len: usize, recurrent_snapshot: &[f32]) {
+        self.restore_recurrent(recurrent_snapshot);
+        self.current_len = self.current_len.min(len);
+    }
+
     /// `(convolution state, SSM state)` of recurrent layer `index`.
     pub fn recurrent_state_mut(&mut self, index: usize) -> (&mut [f32], &mut [f32]) {
         let (off, conv, ssm) = self.recurrent_layout[index];
@@ -151,14 +181,31 @@ impl KVCache {
         &self.v_buf[offset..offset + self.head_dim]
     }
 
+    /// Raw mutable base pointers for `(layer, pos=0, kv_head=0)` and token stride in `u16` elements.
+    #[inline]
+    pub(crate) fn raw_layer_kv_mut(&mut self, layer: usize) -> (*mut u16, *mut u16, usize) {
+        let offset = layer * self.layer_stride;
+        // SAFETY: `offset` points to the first element of `(layer, 0, 0)` inside `k_buf` and `v_buf`.
+        unsafe {
+            (self.k_buf.as_mut_ptr().add(offset), self.v_buf.as_mut_ptr().add(offset), self.token_stride)
+        }
+    }
+
+    /// Raw base pointers for `(layer, pos=0, kv_head)` and token stride in `u16` elements.
+    #[inline]
+    pub(crate) fn raw_layer_kv_any(&self, layer: usize, kv_head: usize) -> (*const u16, *const u16, usize) {
+        let offset = layer * self.layer_stride + kv_head * self.head_stride;
+        // SAFETY: `offset` points to the first element of `(layer, 0, kv_head)` inside `k_buf` and `v_buf`.
+        unsafe {
+            (self.k_buf.as_ptr().add(offset), self.v_buf.as_ptr().add(offset), self.token_stride)
+        }
+    }
+
     /// Raw base pointers for `(layer, pos=0, kv_head)` and token stride in `u16` elements.
     #[cfg(all(target_arch = "riscv64", feature = "spacemit-k3"))]
     #[inline]
     pub(crate) fn raw_layer_kv(&self, layer: usize, kv_head: usize) -> (*const u16, *const u16, usize) {
-        let offset = layer * self.layer_stride + kv_head * self.head_stride;
-        unsafe {
-            (self.k_buf.as_ptr().add(offset), self.v_buf.as_ptr().add(offset), self.token_stride)
-        }
+        self.raw_layer_kv_any(layer, kv_head)
     }
 
     /// Records that position `pos` has been computed, for a runtime whose keys and values live elsewhere (the GPU decoder): the cache then

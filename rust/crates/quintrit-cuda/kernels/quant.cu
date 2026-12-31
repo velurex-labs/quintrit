@@ -169,6 +169,50 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q6_k(const uint8_t* __res
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
+// Q5_K GEMV. Each group of eight lanes processes one row, reducing integer sums before
+// the scale and minimum are applied in the same order as the scalar CPU kernel.
+extern "C" __global__ void __launch_bounds__(256) gemv_q5_k(
+    const uint8_t* __restrict__ weights, const int8_t* __restrict__ qs,
+    const int16_t* __restrict__ bsums, const float* __restrict__ scales,
+    float* __restrict__ out, int rows, int cols) {
+    const int lane = threadIdx.x & 7;
+    const int row = blockIdx.x * 32 + threadIdx.x / 8;
+    const int nb = cols / 256;
+    const uint8_t* weight = weights + (size_t)min(row, rows - 1) * nb * 176;
+    float sum = 0.0f;
+    for (int b = 0; b < nb; ++b, weight += 176) {
+        const uint8_t* parameters = weight + 4;
+        const uint32_t high = *reinterpret_cast<const uint32_t*>(weight + 16 + 4 * lane);
+        const int8_t* activation = qs + (size_t)b * 256 + 4 * lane;
+        int products = 0;
+        for (int group = 0; group < 8; ++group) {
+            const uint32_t low = *reinterpret_cast<const uint32_t*>(weight + 48 + (group / 2) * 32 + 4 * lane);
+            const uint32_t codes = ((low >> (4 * (group % 2))) & 0x0F0F0F0Fu)
+                | (((high >> group) & 0x01010101u) << 4);
+            const int a = *reinterpret_cast<const int*>(activation + 32 * group);
+            const int scale = group < 4 ? parameters[group] & 63
+                : (parameters[group + 4] & 15) | ((parameters[group - 4] >> 6) << 4);
+            products += scale * __dp4a(static_cast<int>(codes), a, 0);
+        }
+        const int minimum = lane < 4 ? parameters[lane + 4] & 63
+            : (parameters[lane + 4] >> 4) | ((parameters[lane] >> 6) << 4);
+        const size_t offset = (size_t)b * 16 + 2 * lane;
+        int minima = minimum * (bsums[offset] + bsums[offset + 1]);
+        for (int shift = 4; shift > 0; shift /= 2) {
+            products += __shfl_down_sync(0xffffffffu, products, shift, 8);
+            minima += __shfl_down_sync(0xffffffffu, minima, shift, 8);
+        }
+        if (lane == 0) {
+            const __half* d = reinterpret_cast<const __half*>(weight);
+            const float scale = __fmul_rn(scales[b], __half2float(d[0]));
+            const float minimum_scale = __fmul_rn(scales[b], __half2float(d[1]));
+            sum = __fadd_rn(sum, __fsub_rn(__fmul_rn(scale, __int2float_rn(products)),
+                                          __fmul_rn(minimum_scale, __int2float_rn(minima))));
+        }
+    }
+    if (lane == 0 && row < rows) out[row] = sum;
+}
+
 // Bias, post-scaling, and ReLU^2 helpers for dense I2_S & Q2_0 unification
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -222,4 +266,247 @@ extern "C" __global__ void __launch_bounds__(256) relu2_f32_batch(const float* _
     const float g = row[i];
     const float p = g > 0.0f ? g : 0.0f;
     out[(size_t)t * inter + i] = __fmul_rn(__fmul_rn(p, p), row[inter + i]);
+}
+
+// GeGLU gated activation for [T][2 * inter] F32 buffers ([gate | up] per token), matching `GGML_GELU_FP16`.
+extern "C" __global__ void __launch_bounds__(256) geglu_f32_batch(const float* __restrict__ gate_up, float* __restrict__ out, int inter, int tokens) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= inter || t >= tokens) return;
+    const float* row = gate_up + (size_t)t * 2 * inter;
+    const float g = row[i];
+    float a;
+    if (g <= -10.0f) {
+        a = 0.0f;
+    } else if (g >= 10.0f) {
+        a = g;
+    } else {
+        const float x16 = __half2float(__float2half_rn(g));
+        const float y = 0.5f * x16 * (1.0f + tanhf(0.7978845608028654f * x16 * (1.0f + 0.044715f * x16 * x16)));
+        a = __half2float(__float2half_rn(y));
+    }
+    out[(size_t)t * inter + i] = a * row[inter + i];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Raw super-block K-quant GEMV kernels (`Q2_K`, `Q3_K`, `Q4_K`, `Q6_K`) matching CPU scalar kernels bit-for-bit.
+// Each kernel accepts `row_offset` so 3D MoE expert tensors `[cols, rows, n_exp]` can run directly without copying.
+// Grid: (ceil(rows / 32), 1, 1), block: 256 threads (8 lanes per row, or 1 thread per row for exact sequential parity).
+// Note: 1 warp per 8 rows (4 threads? No: 1 thread per row, 256 rows/block) guarantees bit-for-bit identical FP32
+// reduction order with the CPU scalar reference on every K-quant type!
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+
+extern "C" __global__ void __launch_bounds__(256) gemv_q2_k(
+    const uint8_t* __restrict__ weights, const int8_t* __restrict__ a_qs,
+    const int16_t* __restrict__ a_bsums, const float* __restrict__ a_d,
+    float* __restrict__ out, int rows, int cols, int row_offset) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int nb = cols / 256;
+    const uint8_t* blk = weights + (size_t)(row_offset + r) * nb * 84;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i, blk += 84) {
+        const uint8_t* sc = blk;
+        const uint8_t* q2 = blk + 16;
+        const float wd = __half2float(*reinterpret_cast<const __half*>(blk + 80));
+        const float wdmin = __half2float(*reinterpret_cast<const __half*>(blk + 82));
+        const int8_t* q8 = a_qs + (size_t)i * 256;
+        const int16_t* bs = a_bsums + (size_t)i * 16;
+        int summs = 0;
+        for (int j = 0; j < 16; ++j) {
+            summs += static_cast<int>(bs[j]) * static_cast<int>(sc[j] >> 4);
+        }
+        const float dall = __fmul_rn(a_d[i], wd);
+        const float dmin = __fmul_rn(a_d[i], wdmin);
+        int isum = 0;
+        int is = 0;
+        for (int k = 0; k < 2; ++k) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                const int d0 = static_cast<int>(sc[is++] & 0x0F);
+                int isuml = 0;
+                for (int l = 0; l < 16; ++l) {
+                    isuml += static_cast<int>(q8[l]) * static_cast<int>((q2[l] >> shift) & 3);
+                }
+                isum += d0 * isuml;
+                const int d1 = static_cast<int>(sc[is++] & 0x0F);
+                isuml = 0;
+                for (int l = 16; l < 32; ++l) {
+                    isuml += static_cast<int>(q8[l]) * static_cast<int>((q2[l] >> shift) & 3);
+                }
+                isum += d1 * isuml;
+                shift += 2;
+                q8 += 32;
+            }
+            q2 += 32;
+        }
+        sumf = __fadd_rn(sumf, __fsub_rn(__fmul_rn(dall, __int2float_rn(isum)), __fmul_rn(dmin, __int2float_rn(summs))));
+    }
+    out[r] = sumf;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_q3_k(
+    const uint8_t* __restrict__ weights, const int8_t* __restrict__ a_qs,
+    const float* __restrict__ a_d, float* __restrict__ out, int rows, int cols, int row_offset) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int nb = cols / 256;
+    const uint8_t* blk = weights + (size_t)(row_offset + r) * nb * 110;
+    float sums[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int i = 0; i < nb; ++i, blk += 110) {
+        const uint8_t* hm = blk;
+        const uint8_t* q3 = blk + 32;
+        const uint8_t* sc_raw = blk + 96;
+        const uint32_t a0 = static_cast<uint32_t>(sc_raw[0]) | (static_cast<uint32_t>(sc_raw[1]) << 8)
+                          | (static_cast<uint32_t>(sc_raw[2]) << 16) | (static_cast<uint32_t>(sc_raw[3]) << 24);
+        const uint32_t a1 = static_cast<uint32_t>(sc_raw[4]) | (static_cast<uint32_t>(sc_raw[5]) << 8)
+                          | (static_cast<uint32_t>(sc_raw[6]) << 16) | (static_cast<uint32_t>(sc_raw[7]) << 24);
+        const uint32_t tmp = static_cast<uint32_t>(sc_raw[8]) | (static_cast<uint32_t>(sc_raw[9]) << 8)
+                           | (static_cast<uint32_t>(sc_raw[10]) << 16) | (static_cast<uint32_t>(sc_raw[11]) << 24);
+        const uint32_t u[4] = {
+            (a0 & 0x0F0F0F0Fu) | ((tmp & 0x03030303u) << 4),
+            (a1 & 0x0F0F0F0Fu) | (((tmp >> 2) & 0x03030303u) << 4),
+            ((a0 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 4) & 0x03030303u) << 4),
+            ((a1 >> 4) & 0x0F0F0F0Fu) | (((tmp >> 6) & 0x03030303u) << 4),
+        };
+        int8_t sc[16];
+        for (int k = 0; k < 4; ++k) {
+            sc[k * 4 + 0] = static_cast<int8_t>(u[k] & 0xFFu);
+            sc[k * 4 + 1] = static_cast<int8_t>((u[k] >> 8) & 0xFFu);
+            sc[k * 4 + 2] = static_cast<int8_t>((u[k] >> 16) & 0xFFu);
+            sc[k * 4 + 3] = static_cast<int8_t>((u[k] >> 24) & 0xFFu);
+        }
+        const float wd = __half2float(*reinterpret_cast<const __half*>(blk + 108));
+        const int8_t* q8 = a_qs + (size_t)i * 256;
+        int aux32[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        uint8_t m = 1u;
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* q3h = q3 + half * 32;
+            for (int si = 0; si < 4; ++si) {
+                const int shift = si * 2;
+                const int is0 = half * 8 + si * 2;
+                const int s0 = static_cast<int>(sc[is0]) - 32;
+                const int s1 = static_cast<int>(sc[is0 + 1]) - 32;
+                const int8_t* q8_0 = q8 + (half * 4 + si) * 32;
+                for (int l = 0; l < 8; ++l) {
+                    const int v0 = static_cast<int>((q3h[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
+                    const int v1 = static_cast<int>((q3h[l + 8] >> shift) & 3) - ((hm[l + 8] & m) ? 0 : 4);
+                    const int v2 = static_cast<int>((q3h[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4);
+                    const int v3 = static_cast<int>((q3h[l + 24] >> shift) & 3) - ((hm[l + 24] & m) ? 0 : 4);
+                    aux32[l] += s0 * (static_cast<int>(q8_0[l]) * v0)
+                              + s0 * (static_cast<int>(q8_0[l + 8]) * v1)
+                              + s1 * (static_cast<int>(q8_0[l + 16]) * v2)
+                              + s1 * (static_cast<int>(q8_0[l + 24]) * v3);
+                }
+                m <<= 1;
+            }
+        }
+        const float d = __fmul_rn(wd, a_d[i]);
+        for (int l = 0; l < 8; ++l) {
+            sums[l] = __fadd_rn(sums[l], __fmul_rn(d, __int2float_rn(aux32[l])));
+        }
+    }
+    float sumf = 0.0f;
+    for (int l = 0; l < 8; ++l) sumf = __fadd_rn(sumf, sums[l]);
+    out[r] = sumf;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_q4_k(
+    const uint8_t* __restrict__ weights, const int8_t* __restrict__ a_qs,
+    const int16_t* __restrict__ a_bsums, const float* __restrict__ a_d,
+    float* __restrict__ out, int rows, int cols, int row_offset) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int nb = cols / 256;
+    const uint8_t* blk = weights + (size_t)(row_offset + r) * nb * 144;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i, blk += 144) {
+        const float wd = __half2float(*reinterpret_cast<const __half*>(blk));
+        const float wdmin = __half2float(*reinterpret_cast<const __half*>(blk + 2));
+        const uint8_t* p = blk + 4;
+        const uint8_t* qs = blk + 16;
+        const int8_t* q8 = a_qs + (size_t)i * 256;
+        const int16_t* bs = a_bsums + (size_t)i * 16;
+        const float d = __fmul_rn(a_d[i], wd);
+        const float dmin = __fmul_rn(a_d[i], wdmin);
+        int sc[8], mins[8];
+        for (int j = 0; j < 8; ++j) {
+            if (j < 4) {
+                sc[j] = p[j] & 63;
+                mins[j] = p[j + 4] & 63;
+            } else {
+                sc[j] = (p[j + 4] & 15) | ((p[j - 4] >> 6) << 4);
+                mins[j] = (p[j + 4] >> 4) | ((p[j] >> 6) << 4);
+            }
+        }
+        int sum_m = 0;
+        for (int j = 0; j < 8; ++j) {
+            sum_m += mins[j] * (static_cast<int>(bs[2 * j]) + static_cast<int>(bs[2 * j + 1]));
+        }
+        int sum_q = 0;
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t* q4 = qs + g * 32;
+            const int8_t* q8g = q8 + g * 64;
+            int s1 = 0, s2 = 0;
+            for (int l = 0; l < 32; ++l) {
+                s1 += static_cast<int>(q4[l] & 0x0F) * static_cast<int>(q8g[l]);
+                s2 += static_cast<int>(q4[l] >> 4) * static_cast<int>(q8g[32 + l]);
+            }
+            sum_q += sc[2 * g] * s1 + sc[2 * g + 1] * s2;
+        }
+        sumf = __fadd_rn(sumf, __fsub_rn(__fmul_rn(d, __int2float_rn(sum_q)), __fmul_rn(dmin, __int2float_rn(sum_m))));
+    }
+    out[r] = sumf;
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemv_q6_k_raw(
+    const uint8_t* __restrict__ weights, const int8_t* __restrict__ a_qs,
+    const int16_t* __restrict__ a_bsums, const float* __restrict__ a_d,
+    float* __restrict__ out, int rows, int cols, int row_offset) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int nb = cols / 256;
+    const uint8_t* blk = weights + (size_t)(row_offset + r) * nb * 210;
+    float acc = 0.0f;
+    for (int i = 0; i < nb; ++i, blk += 210) {
+        const uint8_t* ql_b = blk;
+        const uint8_t* qh_b = blk + 128;
+        const int8_t* sc_b = reinterpret_cast<const int8_t*>(blk + 192);
+        const float wd = __half2float(*reinterpret_cast<const __half*>(blk + 208));
+        const int8_t* q8_b = a_qs + (size_t)i * 256;
+        const int16_t* bs_b = a_bsums + (size_t)i * 16;
+        int sumi = 0;
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* ql = ql_b + half * 64;
+            const uint8_t* qh = qh_b + half * 32;
+            const int8_t* q8 = q8_b + half * 128;
+            for (int l = 0; l < 32; ++l) {
+                const int is = half * 8 + (l >> 4);
+                const int q1 = static_cast<int>((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = static_cast<int>((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = static_cast<int>((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                sumi += static_cast<int>(sc_b[is + 0]) * (q1 * static_cast<int>(q8[l + 0]));
+                sumi += static_cast<int>(sc_b[is + 2]) * (q2 * static_cast<int>(q8[l + 32]));
+                sumi += static_cast<int>(sc_b[is + 4]) * (q3 * static_cast<int>(q8[l + 64]));
+                sumi += static_cast<int>(sc_b[is + 6]) * (q4 * static_cast<int>(q8[l + 96]));
+            }
+        }
+        (void)bs_b;
+        const float d = __fmul_rn(a_d[i], wd);
+        acc = __fmaf_rn(d, __int2float_rn(sumi), acc);
+    }
+    out[r] = acc;
+}
+
+// Scatters Vortiax `output.kept` logits into the full vocabulary buffer, setting pruned positions to -inf.
+extern "C" __global__ void __launch_bounds__(256) fill_neg_inf(float* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = -INFINITY;
+}
+
+extern "C" __global__ void __launch_bounds__(256) scatter_kept_logits(
+    float* __restrict__ dst, const float* __restrict__ kept_logits, const int32_t* __restrict__ kept_ids, int n_kept) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_kept) dst[kept_ids[i]] = kept_logits[i];
 }

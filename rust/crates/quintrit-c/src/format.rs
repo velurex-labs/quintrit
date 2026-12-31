@@ -9,8 +9,9 @@ use crate::util::{
     c_str, check_handle, check_out_struct, out_slice, write_out, HasMagic, MAGIC_GGUF,
 };
 use quintrit_format::{
-    GgufFile, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0,
-    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GgufFile, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S, GGML_TYPE_I8, GGML_TYPE_PTQ1_0,
+    GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0,
+    GGML_TYPE_TQ2_0,
 };
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CString};
@@ -24,12 +25,15 @@ pub const QUINTRIT_GGML_F32: i32 = GGML_TYPE_F32 as i32;
 pub const QUINTRIT_GGML_F16: i32 = GGML_TYPE_F16 as i32;
 pub const QUINTRIT_GGML_Q4_0: i32 = GGML_TYPE_Q4_0 as i32;
 pub const QUINTRIT_GGML_Q8_0: i32 = GGML_TYPE_Q8_0 as i32;
+pub const QUINTRIT_GGML_Q4_K: i32 = GGML_TYPE_Q4_K as i32;
+pub const QUINTRIT_GGML_Q5_K: i32 = GGML_TYPE_Q5_K as i32;
 pub const QUINTRIT_GGML_Q6_K: i32 = GGML_TYPE_Q6_K as i32;
 pub const QUINTRIT_GGML_BF16: i32 = GGML_TYPE_BF16 as i32;
 pub const QUINTRIT_GGML_TQ1_0: i32 = GGML_TYPE_TQ1_0 as i32;
 pub const QUINTRIT_GGML_TQ2_0: i32 = GGML_TYPE_TQ2_0 as i32;
 pub const QUINTRIT_GGML_I2_S: i32 = GGML_TYPE_I2_S as i32;
 pub const QUINTRIT_GGML_Q2_0: i32 = GGML_TYPE_Q2_0 as i32;
+pub const QUINTRIT_GGML_PTQ1_0: i32 = GGML_TYPE_PTQ1_0 as i32;
 
 /// Description of one tensor of a GGUF file (`quintrit_tensor_info_t`).
 #[repr(C)]
@@ -94,12 +98,16 @@ fn type_name(t: u32) -> &'static [u8] {
         GGML_TYPE_F16 => b"F16\0",
         GGML_TYPE_Q4_0 => b"Q4_0\0",
         GGML_TYPE_Q8_0 => b"Q8_0\0",
+        GGML_TYPE_Q4_K => b"Q4_K\0",
+        GGML_TYPE_Q5_K => b"Q5_K\0",
         GGML_TYPE_Q6_K => b"Q6_K\0",
+        GGML_TYPE_I8 => b"I8\0",
         GGML_TYPE_BF16 => b"BF16\0",
         GGML_TYPE_TQ1_0 => b"TQ1_0\0",
         GGML_TYPE_TQ2_0 => b"TQ2_0\0",
         GGML_TYPE_I2_S => b"I2_S\0",
         GGML_TYPE_Q2_0 => b"Q2_0\0",
+        GGML_TYPE_PTQ1_0 => b"PTQ1_0\0",
         _ => b"UNKNOWN\0",
     }
 }
@@ -119,13 +127,14 @@ fn open_gguf(path: &Path) -> Res<GgufHandle> {
                 struct_size: size_of::<TensorInfo>() as u32,
                 ggml_type: t.tensor_type as i32,
                 n_dims: t.shape.len() as u32,
-                is_ternary: quintrit_format::is_supported_ternary_type(t.tensor_type) as i32,
+                is_ternary: (!t.is_sasori_tq3p && quintrit_format::is_supported_ternary_type(t.tensor_type)) as i32,
                 shape,
                 num_elements: t.num_elements() as u64,
                 offset: t.offset,
                 data_bytes: file.get_tensor_data(&t.name).map_or(0, |d| d.len() as u64),
                 name: name.as_ptr(),
-                type_name: type_name(t.tensor_type).as_ptr() as *const c_char,
+                type_name: if t.is_sasori_tq3p { b"TQ3P\0".as_ptr() } else { type_name(t.tensor_type).as_ptr() }
+                    as *const c_char,
             };
             Entry { name, info }
         })
@@ -169,11 +178,12 @@ fn tensor_scale(h: &GgufHandle, name: &str, ggml_type: u32) -> Res<f32> {
 fn load_trits(h: &GgufHandle, e: &Entry) -> Res<(Vec<i8>, usize, usize, f32)> {
     let name = e.name.to_string_lossy().into_owned();
     let ggml_type = e.info.ggml_type as u32;
-    if !quintrit_format::is_supported_ternary_type(ggml_type) {
+    if e.info.is_ternary == 0 {
+        // SAFETY: `e.info.type_name` points to a static NUL-terminated ASCII string.
+        let tname = unsafe { std::ffi::CStr::from_ptr(e.info.type_name) }.to_string_lossy();
         fail!(
             QUINTRIT_ERR_UNSUPPORTED,
-            "tensor '{name}' has type {} which is not ternary (supported: I2_S, TQ1_0, TQ2_0)",
-            String::from_utf8_lossy(&type_name(ggml_type)[..type_name(ggml_type).len() - 1])
+            "tensor '{name}' has type {tname} which is not ternary (supported: I2_S, TQ1_0, TQ2_0)"
         );
     }
     let (rows, cols) = matrix_shape(e)?;
@@ -401,7 +411,7 @@ pub unsafe extern "C" fn quintrit_gguf_tensor_layout(
         let kernel = resolve(kernel)?;
         let e = find(h, name)?;
         let ggml_type = e.info.ggml_type as u32;
-        if !quintrit_format::is_supported_ternary_type(ggml_type) {
+        if e.info.is_ternary == 0 {
             fail!(QUINTRIT_ERR_UNSUPPORTED, "tensor '{name}' is not a ternary tensor");
         }
         let (rows, cols) = matrix_shape(e)?;

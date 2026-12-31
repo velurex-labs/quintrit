@@ -18,13 +18,27 @@ use crate::ops::{
 };
 use rayon::prelude::*;
 
-/// Most tokens that go through the layers together.
-pub const CPU_PREFILL_CHUNK: usize = 64;
+/// Most tokens that go through the layers together (override with `QUINTRIT_CPU_PREFILL_CHUNK`).
+pub const CPU_PREFILL_CHUNK: usize = 256;
+
+/// Effective chunk size for the CPU batched prompt pass.
+#[inline]
+pub fn prefill_chunk_size() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("QUINTRIT_CPU_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&c| c >= 2)
+            .unwrap_or(CPU_PREFILL_CHUNK)
+    })
+}
 
 /// How many of `tokens` prompt tokens a host should hand to [`QuintritModel::prefill_batch`]: all of them, except a
 /// token left over after the last full chunk (or a prompt of one token), which is faster on its own.
 pub fn batched_len(tokens: usize) -> usize {
-    if tokens % CPU_PREFILL_CHUNK == 1 { tokens - 1 } else { tokens }
+    let chunk = prefill_chunk_size();
+    if tokens % chunk == 1 { tokens - 1 } else { tokens }
 }
 
 /// Buffers of the batched pass: every buffer holds the values of the tokens of a chunk one after the other.
@@ -33,10 +47,16 @@ pub struct BatchScratch {
     /// Hidden states and their normalized copies.
     pub(crate) x: Vec<f32>,
     pub(crate) x_norm: Vec<f32>,
+    pub(crate) norm_tmp: Vec<f32>,
+    /// Reusable buffer for Hadamard-folded projection inputs (`tokens * widest`).
+    pub(crate) had_tmp: Vec<f32>,
     /// Quantized activations of the projections (`int8` or `Q8_0` codes), their block scales and token scales.
     pub(crate) acts: Vec<i8>,
     pub(crate) block_scales: Vec<f32>,
     pub(crate) act_scales: Vec<f32>,
+    /// Extra quantized activation buffers for fused per-projection `*_norm_in` Q/K/V and gate/up passes.
+    pub(crate) acts_extra: Vec<i8>,
+    pub(crate) act_scales_extra: Vec<f32>,
     /// Projections of the attention.
     pub(crate) q: Vec<f32>,
     pub(crate) k: Vec<f32>,
@@ -59,7 +79,7 @@ pub struct BatchScratch {
     ffn_sub: Vec<f32>,
     ffn_out: Vec<f32>,
     /// The buffers of a hybrid model.
-    hybrid: crate::hybrid::HybridBatch,
+    pub(crate) hybrid: crate::hybrid::HybridBatch,
 }
 
 impl BatchScratch {
@@ -76,9 +96,13 @@ impl BatchScratch {
         }
         grow(&mut self.x, tokens * h);
         grow(&mut self.x_norm, tokens * h);
+        grow(&mut self.norm_tmp, tokens * h);
+        grow(&mut self.had_tmp, tokens * widest);
         grow(&mut self.acts, tokens * widest);
+        grow(&mut self.acts_extra, tokens * h * 2);
         grow(&mut self.block_scales, tokens * widest.div_ceil(32));
         grow(&mut self.act_scales, tokens);
+        grow(&mut self.act_scales_extra, tokens * 2);
         grow(&mut self.q, tokens * qd);
         grow(&mut self.k, tokens * kd);
         grow(&mut self.v, tokens * kd);
@@ -108,7 +132,10 @@ impl QuintritModel {
         if std::env::var("QUINTRIT_CPU_BATCH_PREFILL").is_ok_and(|v| v == "0") {
             return false;
         }
-        if self.hybrid.is_some() {
+        if let Some(hybrid) = &self.hybrid {
+            if hybrid.nemochonk.is_some() || hybrid.udream.is_some() {
+                return false;
+            }
             return quintrit_core::block_scaled::batch_is_vectorized();
         }
         if self.blocks.is_empty() {
@@ -121,6 +148,13 @@ impl QuintritModel {
             let all_q2 = projs.iter().all(|l| l.is_block_scaled() && l.supports_batch());
             let all_i8 = projs.iter().all(|l| l.is_per_tensor_ternary() && l.supports_batch());
             if !all_q2 && !all_i8 {
+                return false;
+            }
+            if all_q2
+                && (block.attn.has_norm_in()
+                    || block.ffn_gate_norm_in.is_some()
+                    || block.ffn_up_norm_in.is_some())
+            {
                 return false;
             }
             int8 |= all_i8;
@@ -147,9 +181,10 @@ impl QuintritModel {
             None => self.blocks.first().map(|b| b.gate_proj.num_threads()).unwrap_or(1),
         };
         let pool = quintrit_core::threading::get_thread_pool(threads);
-        for (c, chunk) in tokens.chunks(CPU_PREFILL_CHUNK).enumerate() {
+        let chunk_sz = prefill_chunk_size();
+        for (c, chunk) in tokens.chunks(chunk_sz).enumerate() {
             let n = chunk.len();
-            let first = pos0 + c * CPU_PREFILL_CHUNK;
+            let first = pos0 + c * chunk_sz;
             if let Some(hybrid) = &self.hybrid {
                 if scratch.x.len() < n * h {
                     scratch.x.resize(n * h, 0.0);
@@ -158,22 +193,159 @@ impl QuintritModel {
                 pool.install(|| {
                     x.par_chunks_mut(h).zip(chunk).for_each(|(x, &token)| hybrid.embed(token as usize, x));
                 });
-                hybrid.forward_layers_batch(x, first, n, kv_cache, self.config.rms_norm_eps, &mut scratch.hybrid);
+                if hybrid.nemochonk.is_some() || hybrid.udream.is_some() {
+                    let mut token_scratch = crate::hybrid::HybridScratch::default();
+                    for (offset, row) in x.chunks_exact_mut(h).enumerate() {
+                        hybrid.forward_layers(row, first + offset, kv_cache, self.config.rms_norm_eps, &mut token_scratch);
+                    }
+                } else {
+                    hybrid.forward_layers_batch(x, first, n, kv_cache, self.config.rms_norm_eps, &mut scratch.hybrid);
+                }
                 continue;
             }
             scratch.reserve(&self.config, n);
             pool.install(|| {
                 scratch.x[..n * h].par_chunks_mut(h).zip(chunk).for_each(|(x, &token)| self.embed_into(token, x));
             });
-            for (layer_idx, block) in self.blocks.iter().enumerate() {
-                block.forward_batch(layer_idx, first, n, kv_cache, scratch, threads);
+            let n_phys = self.blocks.len();
+            let n_loops = self.config.num_loops.max(1);
+            for loop_idx in 0..n_loops {
+                for (phys_idx, block) in self.blocks.iter().enumerate() {
+                    let layer_idx = loop_idx * n_phys + phys_idx;
+                    block.forward_batch(layer_idx, first, n, kv_cache, scratch, threads);
+                }
+                if loop_idx + 1 < n_loops && !self.config.skip_loop_final_norm {
+                    pool.install(|| {
+                        scratch.norm_tmp[..n * h]
+                            .par_chunks_mut(h)
+                            .zip(scratch.x[..n * h].par_chunks(h))
+                            .for_each(|(dst, src)| rms_norm(src, &self.output_norm, self.config.rms_norm_eps, dst));
+                    });
+                    scratch.x[..n * h].copy_from_slice(&scratch.norm_tmp[..n * h]);
+                }
             }
         }
     }
 
-    /// The embedding of `token` (F16 row, or dequantized quantized row).
+    /// Like [`QuintritModel::prefill_batch`], but on the final transformer layer computes only K and V
+    /// (skipping Q, attention, O projection, and FFN). Used by `PoolingType::Last` embedding extraction.
+    pub fn prefill_batch_kv_only_last_layer(
+        &self,
+        tokens: &[u32],
+        pos0: usize,
+        kv_cache: &mut KVCache,
+        scratch: &mut BatchScratch,
+    ) {
+        if self.hybrid.is_some() || self.blocks.is_empty() {
+            self.prefill_batch(tokens, pos0, kv_cache, scratch);
+            return;
+        }
+        assert!(tokens.iter().all(|&t| (t as usize) < self.config.vocab_size), "Token ID exceeds vocabulary size");
+        assert!(pos0 + tokens.len() <= kv_cache.max_seq_len(), "positions beyond the KV cache");
+        let h = self.config.hidden_size;
+        let threads = self.blocks.first().map(|b| b.gate_proj.num_threads()).unwrap_or(1);
+        let pool = quintrit_core::threading::get_thread_pool(threads);
+        let last_phys = self.blocks.len() - 1;
+        let n_phys = self.blocks.len();
+        let n_loops = self.config.num_loops.max(1);
+        let chunk_sz = prefill_chunk_size();
+        for (c, chunk) in tokens.chunks(chunk_sz).enumerate() {
+            let n = chunk.len();
+            let first = pos0 + c * chunk_sz;
+            scratch.reserve(&self.config, n);
+            pool.install(|| {
+                scratch.x[..n * h].par_chunks_mut(h).zip(chunk).for_each(|(x, &token)| self.embed_into(token, x));
+            });
+            for loop_idx in 0..n_loops {
+                let is_last_loop = loop_idx + 1 == n_loops;
+                let end_phys = if is_last_loop { last_phys } else { n_phys };
+                for (phys_idx, block) in self.blocks[..end_phys].iter().enumerate() {
+                    let layer_idx = loop_idx * n_phys + phys_idx;
+                    block.forward_batch(layer_idx, first, n, kv_cache, scratch, threads);
+                }
+                if !is_last_loop && !self.config.skip_loop_final_norm {
+                    pool.install(|| {
+                        scratch.norm_tmp[..n * h]
+                            .par_chunks_mut(h)
+                            .zip(scratch.x[..n * h].par_chunks(h))
+                            .for_each(|(dst, src)| rms_norm(src, &self.output_norm, self.config.rms_norm_eps, dst));
+                    });
+                    scratch.x[..n * h].copy_from_slice(&scratch.norm_tmp[..n * h]);
+                }
+            }
+            let last_layer = (n_loops - 1) * n_phys + last_phys;
+            let block = &self.blocks[last_phys];
+            let eps = block.rms_norm_eps;
+            pool.install(|| {
+                scratch.x_norm[..n * h]
+                    .par_chunks_mut(h)
+                    .zip(scratch.x.par_chunks(h))
+                    .for_each(|(out, x)| rms_norm(x, &block.attn_norm, eps, out));
+            });
+            block.attn.forward_batch_kv_only(last_layer, first, n, kv_cache, scratch, threads);
+        }
+    }
+
+    /// The embedding of `token` (F16 row, or dequantized quantized row), scaled for Gemma3.
     fn embed_into(&self, token: u32, x: &mut [f32]) {
         self.embed_row_f32(token, x);
+        if self.config.architecture == crate::config::ModelArchitecture::Gemma3 {
+            let scale = (self.config.hidden_size as f32).sqrt();
+            for v in x.iter_mut() {
+                *v *= scale;
+            }
+        }
+    }
+
+    /// Runs `tokens` at the positions `pos0..` through the embedding, every layer, and the final RMSNorm, writing the
+    /// `[tokens.len(), hidden_size]` normalized hidden states into `out` without running the vocabulary projection.
+    pub fn forward_hidden_normed_batch(
+        &self,
+        tokens: &[u32],
+        pos0: usize,
+        kv_cache: &mut KVCache,
+        scratch: &mut BatchScratch,
+        out: &mut [f32],
+    ) {
+        let h = self.config.hidden_size;
+        assert_eq!(out.len(), tokens.len() * h, "Hidden batch output buffer must match tokens * hidden_size");
+        assert!(tokens.iter().all(|&t| (t as usize) < self.config.vocab_size), "Token ID exceeds vocabulary size");
+        assert!(pos0 + tokens.len() <= kv_cache.max_seq_len(), "positions beyond the KV cache");
+        let threads = self.blocks.first().map(|b| b.gate_proj.num_threads()).unwrap_or(1);
+        let pool = quintrit_core::threading::get_thread_pool(threads);
+        let chunk_sz = prefill_chunk_size();
+        for (c, chunk) in tokens.chunks(chunk_sz).enumerate() {
+            let n = chunk.len();
+            let first = pos0 + c * chunk_sz;
+            scratch.reserve(&self.config, n);
+            pool.install(|| {
+                scratch.x[..n * h].par_chunks_mut(h).zip(chunk).for_each(|(x, &token)| self.embed_into(token, x));
+            });
+            let n_phys = self.blocks.len();
+            let n_loops = self.config.num_loops.max(1);
+            for loop_idx in 0..n_loops {
+                for (phys_idx, block) in self.blocks.iter().enumerate() {
+                    let layer_idx = loop_idx * n_phys + phys_idx;
+                    block.forward_batch(layer_idx, first, n, kv_cache, scratch, threads);
+                }
+                if loop_idx + 1 < n_loops && !self.config.skip_loop_final_norm {
+                    pool.install(|| {
+                        scratch.norm_tmp[..n * h]
+                            .par_chunks_mut(h)
+                            .zip(scratch.x[..n * h].par_chunks(h))
+                            .for_each(|(dst, src)| rms_norm(src, &self.output_norm, self.config.rms_norm_eps, dst));
+                    });
+                    scratch.x[..n * h].copy_from_slice(&scratch.norm_tmp[..n * h]);
+                }
+            }
+            let out_slice = &mut out[c * CPU_PREFILL_CHUNK * h..(c * CPU_PREFILL_CHUNK + n) * h];
+            pool.install(|| {
+                out_slice
+                    .par_chunks_mut(h)
+                    .zip(scratch.x[..n * h].par_chunks(h))
+                    .for_each(|(dst, src)| rms_norm(src, &self.output_norm, self.config.rms_norm_eps, dst));
+            });
+        }
     }
 }
 
@@ -212,28 +384,99 @@ impl TransformerBlock {
         });
         self.attn.forward_batch(layer_idx, pos0, tokens, kv_cache, s, threads);
         let block_scaled = self.gate_proj.is_block_scaled();
-        let levels = if block_scaled { 0.0 } else { self.gate_proj.kernel_type().activation_quant_levels() };
+        let has_gu_norm_in = self.ffn_gate_norm_in.is_some() || self.ffn_up_norm_in.is_some();
         pool.install(|| {
-            // The attention residual, then the input of the feed-forward network.
-            s.x[..tokens * h].par_chunks_mut(h).zip(s.attn_out.par_chunks(h)).for_each(|(x, a)| add_residual(x, a));
-            let norm = s.x_norm[..tokens * h].par_chunks_mut(h).zip(s.x.par_chunks(h));
-            if block_scaled {
-                norm.zip(s.acts.par_chunks_mut(h)).zip(s.block_scales.par_chunks_mut(h / 32)).for_each(
-                    |(((out, x), qs), d)| {
-                        rms_norm(x, &self.ffn_norm, eps, out);
-                        quantize_q8_0(out, qs, d);
-                    },
-                );
+            // Optional post-attention RMSNorm, then attention residual.
+            if let Some(post_norm) = &self.post_attention_norm {
+                s.x[..tokens * h]
+                    .par_chunks_mut(h)
+                    .zip(s.attn_out.par_chunks(h))
+                    .zip(s.norm_tmp.par_chunks_mut(h))
+                    .for_each(|((x, a), tmp)| {
+                        rms_norm(a, post_norm, eps, tmp);
+                        add_residual(x, tmp);
+                    });
             } else {
-                norm.zip(s.acts.par_chunks_mut(h)).zip(s.act_scales.par_iter_mut()).for_each(
-                    |(((out, x), q), scale)| {
-                        rms_norm(x, &self.ffn_norm, eps, out);
-                        *scale = quantize_activations_int8_with_range(out, q, levels);
-                    },
-                );
+                s.x[..tokens * h].par_chunks_mut(h).zip(s.attn_out.par_chunks(h)).for_each(|(x, a)| add_residual(x, a));
             }
+            // Input normalization of the feed-forward network.
+            s.x_norm[..tokens * h]
+                .par_chunks_mut(h)
+                .zip(s.x.par_chunks(h))
+                .for_each(|(out, x)| rms_norm(x, &self.ffn_norm, eps, out));
         });
-        {
+        if has_gu_norm_in && !block_scaled {
+            let g_levels = self.gate_proj.kernel_type().activation_quant_levels();
+            let u_levels = self.up_proj.kernel_type().activation_quant_levels();
+            let g_norm = self.ffn_gate_norm_in.as_deref();
+            let u_norm = self.ffn_up_norm_in.as_deref();
+            let acts_g = &mut s.acts[..tokens * h];
+            let acts_u = &mut s.acts_extra[..tokens * h];
+            let scales_g = &mut s.act_scales[..tokens];
+            let scales_u = &mut s.act_scales_extra[..tokens];
+            let x_norm = &s.x_norm[..tokens * h];
+            // Normalize and quantize both gate and up inputs in a single parallel region.
+            pool.install(|| {
+                s.norm_tmp[..tokens * h]
+                    .par_chunks_mut(h)
+                    .zip(x_norm.par_chunks(h))
+                    .zip(acts_g.par_chunks_mut(h))
+                    .zip(acts_u.par_chunks_mut(h))
+                    .zip(scales_g.par_iter_mut())
+                    .zip(scales_u.par_iter_mut())
+                    .for_each(|(((((tmp, x), qg), qu), sg), su)| {
+                        if let Some(w) = g_norm {
+                            rms_norm(x, w, eps, tmp);
+                            *sg = quantize_activations_int8_with_range(tmp, qg, g_levels);
+                        } else {
+                            *sg = quantize_activations_int8_with_range(x, qg, g_levels);
+                        }
+                        if let Some(w) = u_norm {
+                            rms_norm(x, w, eps, tmp);
+                            *su = quantize_activations_int8_with_range(tmp, qu, u_levels);
+                        } else {
+                            *su = quantize_activations_int8_with_range(x, qu, u_levels);
+                        }
+                    });
+            });
+            let outs: &mut [&mut [f32]] = &mut [&mut s.gate[..tokens * n], &mut s.up[..tokens * n]];
+            let acts_arr: [&[i8]; 2] = [&*acts_g, &*acts_u];
+            let scales_arr: [&[f32]; 2] = [&*scales_g, &*scales_u];
+            crate::layer::forward_batch_int8_multi(
+                &[&self.gate_proj, &self.up_proj],
+                outs,
+                &acts_arr,
+                &scales_arr,
+                tokens,
+                threads,
+            );
+        } else {
+            let levels = if block_scaled { 0.0 } else { self.gate_proj.kernel_type().activation_quant_levels() };
+            let gu_had = self.ffn_gu_hadamard.as_ref();
+            pool.install(|| {
+                let norm = s.x_norm[..tokens * h].par_chunks(h);
+                if block_scaled {
+                    if let Some(had) = gu_had {
+                        norm.zip(s.had_tmp[..tokens * h].par_chunks_mut(h))
+                            .zip(s.acts.par_chunks_mut(h))
+                            .zip(s.block_scales.par_chunks_mut(h / 32))
+                            .for_each(|(((out, tmp), qs), d)| {
+                                had.apply_input(out, tmp);
+                                quantize_q8_0(tmp, qs, d);
+                            });
+                    } else {
+                        norm.zip(s.acts.par_chunks_mut(h))
+                            .zip(s.block_scales.par_chunks_mut(h / 32))
+                            .for_each(|((out, qs), d)| quantize_q8_0(out, qs, d));
+                    }
+                } else {
+                    norm.zip(s.acts.par_chunks_mut(h))
+                        .zip(s.act_scales.par_iter_mut())
+                        .for_each(|((out, q), scale)| {
+                            *scale = quantize_activations_int8_with_range(out, q, levels);
+                        });
+                }
+            });
             let outs: &mut [&mut [f32]] = &mut [&mut s.gate[..tokens * n], &mut s.up[..tokens * n]];
             let layers = [&self.gate_proj, &self.up_proj];
             if block_scaled {
@@ -244,6 +487,7 @@ impl TransformerBlock {
         }
         // The activation function, the sub-layer norm and the input of the down projection.
         let down_levels = if block_scaled { 0.0 } else { self.down_proj.kernel_type().activation_quant_levels() };
+        let down_had = self.ffn_down_hadamard.as_ref();
         pool.install(|| {
             let ffn = s.inter[..tokens * n]
                 .par_chunks_mut(n)
@@ -257,26 +501,45 @@ impl TransformerBlock {
                     elementwise_mul(act_gate, up, inter);
                 }
                 ActivationType::Silu => swiglu(gate, up, inter),
+                ActivationType::Gelu => crate::ops::geglu(gate, up, inter),
             };
             if block_scaled {
-                ffn.zip(s.acts.par_chunks_mut(n)).zip(s.block_scales.par_chunks_mut(n / 32)).for_each(
-                    |((((((inter, act_gate), gate), up), sub), qs), d)| {
-                        activation(inter, act_gate, gate, up);
-                        let down_in: &[f32] = match &self.ffn_sub_norm {
-                            Some(weights) => {
-                                rms_norm(inter, weights, eps, sub);
-                                sub
-                            }
-                            None => inter,
-                        };
-                        quantize_q8_0(down_in, qs, d);
-                    },
-                );
+                if let Some(had) = down_had {
+                    ffn.zip(s.had_tmp[..tokens * n].par_chunks_mut(n))
+                        .zip(s.acts.par_chunks_mut(n))
+                        .zip(s.block_scales.par_chunks_mut(n / 32))
+                        .for_each(|(((((((inter, act_gate), gate), up), sub), tmp), qs), d)| {
+                            activation(inter, act_gate, gate, up);
+                            let down_in: &[f32] = match self.ffn_sub_norm.as_ref().or(self.ffn_down_norm_in.as_ref()) {
+                                Some(weights) => {
+                                    rms_norm(inter, weights, eps, sub);
+                                    sub
+                                }
+                                None => inter,
+                            };
+                            had.apply_input(down_in, tmp);
+                            quantize_q8_0(tmp, qs, d);
+                        });
+                } else {
+                    ffn.zip(s.acts.par_chunks_mut(n)).zip(s.block_scales.par_chunks_mut(n / 32)).for_each(
+                        |((((((inter, act_gate), gate), up), sub), qs), d)| {
+                            activation(inter, act_gate, gate, up);
+                            let down_in: &[f32] = match self.ffn_sub_norm.as_ref().or(self.ffn_down_norm_in.as_ref()) {
+                                Some(weights) => {
+                                    rms_norm(inter, weights, eps, sub);
+                                    sub
+                                }
+                                None => inter,
+                            };
+                            quantize_q8_0(down_in, qs, d);
+                        },
+                    );
+                }
             } else {
                 ffn.zip(s.acts.par_chunks_mut(n)).zip(s.act_scales.par_iter_mut()).for_each(
                     |((((((inter, act_gate), gate), up), sub), q), scale)| {
                         activation(inter, act_gate, gate, up);
-                        let down_in: &[f32] = match &self.ffn_sub_norm {
+                        let down_in: &[f32] = match self.ffn_sub_norm.as_ref().or(self.ffn_down_norm_in.as_ref()) {
                             Some(weights) => {
                                 rms_norm(inter, weights, eps, sub);
                                 sub
@@ -298,7 +561,18 @@ impl TransformerBlock {
             }
         }
         pool.install(|| {
-            s.x[..tokens * h].par_chunks_mut(h).zip(s.ffn_out.par_chunks(h)).for_each(|(x, f)| add_residual(x, f));
+            if let Some(post_norm) = &self.post_ffw_norm {
+                s.x[..tokens * h]
+                    .par_chunks_mut(h)
+                    .zip(s.ffn_out.par_chunks(h))
+                    .zip(s.norm_tmp.par_chunks_mut(h))
+                    .for_each(|((x, f), tmp)| {
+                        rms_norm(f, post_norm, eps, tmp);
+                        add_residual(x, tmp);
+                    });
+            } else {
+                s.x[..tokens * h].par_chunks_mut(h).zip(s.ffn_out.par_chunks(h)).for_each(|(x, f)| add_residual(x, f));
+            }
         });
     }
 }

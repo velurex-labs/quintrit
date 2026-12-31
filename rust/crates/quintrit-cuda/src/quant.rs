@@ -51,6 +51,26 @@ pub struct Q6KMatrix {
 }
 
 impl Q6KMatrix {
+    /// Uploads a matrix in the original GGUF `Q6_K` block layout.
+    pub fn from_gguf(device: &impl Upload, data: &[u8], rows: usize, cols: usize) -> Result<Self> {
+        let count = rows.checked_mul(cols / 256)
+            .ok_or_else(|| Error::InvalidArgument("Q6_K matrix dimensions overflow".into()))?;
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(256) || count.checked_mul(210) != Some(data.len()) {
+            return Err(Error::InvalidArgument("invalid GGUF Q6_K tensor dimensions or payload".into()));
+        }
+        let mut ql = Vec::with_capacity(count * 128);
+        let mut qh = Vec::with_capacity(count * 64);
+        let mut scales = Vec::with_capacity(count * 16);
+        let mut d = Vec::with_capacity(count);
+        for b in data.chunks_exact(210) {
+            ql.extend_from_slice(&b[0..128]);
+            qh.extend_from_slice(&b[128..192]);
+            scales.extend(b[192..208].iter().map(|&v| v as i8));
+            d.push(u16::from_le_bytes([b[208], b[209]]));
+        }
+        Self::new(device, &ql, &qh, &scales, &d, rows, cols)
+    }
+
     /// Uploads a `Q6_K` matrix (`cols % 256 == 0`).
     pub fn new(
         device: &impl Upload,
@@ -96,10 +116,18 @@ pub struct QuantKernels {
     gemv_q4_0: Function,
     q8_k_quant: Function,
     gemv_q6_k: Function,
+    gemv_q5_k: Function,
+    gemv_q2_k: Function,
+    gemv_q3_k: Function,
+    gemv_q4_k: Function,
+    gemv_q6_k_raw: Function,
+    fill_neg_inf: Function,
+    scatter_kept_logits: Function,
     add_bias_f32_batch: Function,
     post_scale_bias_qkv_batch: Function,
     residual_add_bias_batch: Function,
     relu2_f32_batch: Function,
+    geglu_f32_batch: Function,
 }
 
 impl QuantKernels {
@@ -109,10 +137,18 @@ impl QuantKernels {
             gemv_q4_0: module.function("gemv_q4_0")?,
             q8_k_quant: module.function("q8_k_quant")?,
             gemv_q6_k: module.function("gemv_q6_k")?,
+            gemv_q5_k: module.function("gemv_q5_k")?,
+            gemv_q2_k: module.function("gemv_q2_k")?,
+            gemv_q3_k: module.function("gemv_q3_k")?,
+            gemv_q4_k: module.function("gemv_q4_k")?,
+            gemv_q6_k_raw: module.function("gemv_q6_k_raw")?,
+            fill_neg_inf: module.function("fill_neg_inf")?,
+            scatter_kept_logits: module.function("scatter_kept_logits")?,
             add_bias_f32_batch: module.function("add_bias_f32_batch")?,
             post_scale_bias_qkv_batch: module.function("post_scale_bias_qkv_batch")?,
             residual_add_bias_batch: module.function("residual_add_bias_batch")?,
             relu2_f32_batch: module.function("relu2_f32_batch")?,
+            geglu_f32_batch: module.function("geglu_f32_batch")?,
         })
     }
 
@@ -162,6 +198,29 @@ impl QuantKernels {
         a.buf(&m.ql).buf(&m.qh).buf(&m.scales).buf(&m.d).buf(qs).buf(bsums).buf(d).buf(out).push(m.rows as i32).push(m.cols as i32);
         // SAFETY: arguments match `gemv_q6_k`.
         unsafe { self.gemv_q6_k.launch(stream, (m.rows.div_ceil(32) as u32, 1, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Multiplies raw GGUF `Q5_K` rows by one `Q8_K` activation row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q5_k(
+        &self, stream: &Stream, weights: &DeviceBuffer<u8>, rows: usize, cols: usize,
+        qs: &DeviceBuffer<i8>, bsums: &DeviceBuffer<i16>, scales: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(256) {
+            return Err(Error::InvalidArgument("Q5_K requires rows and a nonzero multiple of 256 columns".into()));
+        }
+        let nb = cols / 256;
+        let bytes = rows.checked_mul(nb).and_then(|n| n.checked_mul(176))
+            .ok_or_else(|| Error::InvalidArgument("Q5_K matrix size overflows".into()))?;
+        check_len(weights, bytes, "Q5_K weights")?;
+        check_len(qs, cols, "Q8_K activations")?;
+        check_len(bsums, nb * 16, "Q8_K bsums")?;
+        check_len(scales, nb, "Q8_K scales")?;
+        check_len(out, rows, "Q5_K output")?;
+        let mut a = Args::new();
+        a.buf(weights).buf(qs).buf(bsums).buf(scales).buf(out).push(rows as i32).push(cols as i32);
+        // SAFETY: the geometry and buffers were checked above, and arguments match the kernel signature.
+        unsafe { self.gemv_q5_k.launch(stream, (rows.div_ceil(32) as u32, 1, 1), (256, 1, 1), 0, &a) }
     }
 
     /// Adds a 1D bias `[rows]` to `tokens` rows of `x` (`[tokens][rows]`).
@@ -237,5 +296,146 @@ impl QuantKernels {
         a.buf(gate_up).buf(out).push(inter as i32).push(tokens as i32);
         // SAFETY: arguments match `relu2_f32_batch`.
         unsafe { self.relu2_f32_batch.launch(stream, (inter.div_ceil(256) as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// `out[t][i] = gelu_fp16(gate[t][i]) * up[t][i]` for `[tokens][2 * inter]`.
+    pub fn geglu_f32(&self, stream: &Stream, gate_up: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, inter: usize, tokens: usize) -> Result<()> {
+        check_len(gate_up, tokens * 2 * inter, "geglu_f32 gate_up")?;
+        check_len(out, tokens * inter, "geglu_f32 out")?;
+        let mut a = Args::new();
+        a.buf(gate_up).buf(out).push(inter as i32).push(tokens as i32);
+        // SAFETY: arguments match `geglu_f32_batch`.
+        unsafe { self.geglu_f32_batch.launch(stream, (inter.div_ceil(256) as u32, tokens as u32, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Multiplies raw GGUF `Q2_K` rows (`row_offset..row_offset + rows`) by one `Q8_K` activation row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q2_k(
+        &self,
+        stream: &Stream,
+        weights: &DeviceBuffer<u8>,
+        rows: usize,
+        cols: usize,
+        row_offset: usize,
+        qs: &DeviceBuffer<i8>,
+        bsums: &DeviceBuffer<i16>,
+        scales: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        self.gemv_k_raw(&self.gemv_q2_k, 84, true, stream, weights, rows, cols, row_offset, qs, Some(bsums), scales, out)
+    }
+
+    /// Multiplies raw GGUF `Q3_K` rows (`row_offset..row_offset + rows`) by one `Q8_K` activation row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q3_k(
+        &self,
+        stream: &Stream,
+        weights: &DeviceBuffer<u8>,
+        rows: usize,
+        cols: usize,
+        row_offset: usize,
+        qs: &DeviceBuffer<i8>,
+        scales: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        self.gemv_k_raw(&self.gemv_q3_k, 110, false, stream, weights, rows, cols, row_offset, qs, None, scales, out)
+    }
+
+    /// Multiplies raw GGUF `Q4_K` rows (`row_offset..row_offset + rows`) by one `Q8_K` activation row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q4_k(
+        &self,
+        stream: &Stream,
+        weights: &DeviceBuffer<u8>,
+        rows: usize,
+        cols: usize,
+        row_offset: usize,
+        qs: &DeviceBuffer<i8>,
+        bsums: &DeviceBuffer<i16>,
+        scales: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        self.gemv_k_raw(&self.gemv_q4_k, 144, true, stream, weights, rows, cols, row_offset, qs, Some(bsums), scales, out)
+    }
+
+    /// Multiplies raw GGUF `Q6_K` rows (`row_offset..row_offset + rows`) by one `Q8_K` activation row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q6_k_raw(
+        &self,
+        stream: &Stream,
+        weights: &DeviceBuffer<u8>,
+        rows: usize,
+        cols: usize,
+        row_offset: usize,
+        qs: &DeviceBuffer<i8>,
+        bsums: &DeviceBuffer<i16>,
+        scales: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        self.gemv_k_raw(&self.gemv_q6_k_raw, 210, true, stream, weights, rows, cols, row_offset, qs, Some(bsums), scales, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_k_raw(
+        &self,
+        func: &Function,
+        block_bytes: usize,
+        needs_bsums: bool,
+        stream: &Stream,
+        weights: &DeviceBuffer<u8>,
+        rows: usize,
+        cols: usize,
+        row_offset: usize,
+        qs: &DeviceBuffer<i8>,
+        bsums: Option<&DeviceBuffer<i16>>,
+        scales: &DeviceBuffer<f32>,
+        out: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(256) {
+            return Err(Error::InvalidArgument("K-quant GEMV requires rows and a nonzero multiple of 256 columns".into()));
+        }
+        let nb = cols / 256;
+        let bytes = row_offset
+            .checked_add(rows)
+            .and_then(|r| r.checked_mul(nb))
+            .and_then(|n| n.checked_mul(block_bytes))
+            .ok_or_else(|| Error::InvalidArgument("K-quant matrix size overflows".into()))?;
+        check_len(weights, bytes, "K-quant weights")?;
+        check_len(qs, cols, "Q8_K activations")?;
+        check_len(scales, nb, "Q8_K scales")?;
+        check_len(out, rows, "K-quant output")?;
+        let mut a = Args::new();
+        a.buf(weights).buf(qs);
+        if needs_bsums {
+            let b = bsums.ok_or_else(|| Error::InvalidArgument("missing Q8_K bsums".into()))?;
+            check_len(b, nb * 16, "Q8_K bsums")?;
+            a.buf(b);
+        }
+        a.buf(scales).buf(out).push(rows as i32).push(cols as i32).push(row_offset as i32);
+        // SAFETY: geometry and buffers verified above; matches `gemv_q{2,3,4,6}_k*`.
+        unsafe { func.launch(stream, (rows.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, &a) }
+    }
+
+    /// Fills `logits[0..vocab]` with `-inf` and scatters `kept_logits[0..n_kept]` into `logits[kept_ids[i]]`.
+    pub fn scatter_kept_logits(
+        &self,
+        stream: &Stream,
+        logits: &DeviceBuffer<f32>,
+        vocab: usize,
+        kept_logits: &DeviceBuffer<f32>,
+        kept_ids: &DeviceBuffer<i32>,
+        n_kept: usize,
+    ) -> Result<()> {
+        check_len(logits, vocab, "logits")?;
+        check_len(kept_logits, n_kept, "kept_logits")?;
+        check_len(kept_ids, n_kept, "kept_ids")?;
+        let mut a = Args::new();
+        a.buf(logits).push(vocab as i32);
+        // SAFETY: arguments match `fill_neg_inf`.
+        unsafe { self.fill_neg_inf.launch(stream, (vocab.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, &a)? };
+        let mut b = Args::new();
+        b.buf(logits).buf(kept_logits).buf(kept_ids).push(n_kept as i32);
+        // SAFETY: arguments match `scatter_kept_logits`.
+        unsafe { self.scatter_kept_logits.launch(stream, (n_kept.div_ceil(256) as u32, 1, 1), (256, 1, 1), 0, &b) }
     }
 }

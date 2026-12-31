@@ -196,6 +196,7 @@ fn main() {
                     elementwise_mul(&sp.act_gate[..inter], &sp.up[..inter], &mut sp.inter[..inter]);
                 }
                 ActivationType::Silu => swiglu(&sp.gate[..inter], &sp.up[..inter], &mut sp.inter[..inter]),
+                ActivationType::Gelu => quintrit_runtime::ops::geglu(&sp.gate[..inter], &sp.up[..inter], &mut sp.inter[..inter]),
             }
             ph.act += t.elapsed().as_secs_f64();
             let t = Instant::now();

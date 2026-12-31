@@ -311,6 +311,7 @@ fn projection_epilogues_match_the_cpu() {
                 relu2(&gv, &mut a);
                 elementwise_mul(&a, &uv, &mut want);
             }
+            Activation::Gelu => quintrit_runtime::ops::geglu(&gv, &uv, &mut want),
         }
         let rb = row_bytes(cols);
         let packed = g.device.upload(&interleave_rows(&pack_planar(&gate, inter, cols), &pack_planar(&up, inter, cols), rb)).unwrap();
@@ -388,7 +389,7 @@ fn attention_matches_the_cpu_including_the_split_kv_axis() {
         let out = g.device.alloc_zeroed::<f32>(q_heads * hd).unwrap();
         let pos_dev = g.device.alloc_zeroed::<i32>(1).unwrap();
         let scale = 1.0 / (hd as f32).sqrt();
-        let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len: cache_len };
+        let layout = AttentionLayout { q_heads, kv_heads, head_dim: hd, cache_len, max_len: cache_len, sliding_window: 0 };
         let ws = AttentionWorkspace::new(&g.device, q_heads, hd).unwrap();
         for &len in contexts.iter().filter(|&&l| l <= fill) {
             pos_dev.copy_from_host(&[(len - 1) as i32]).unwrap();
@@ -415,16 +416,16 @@ fn invalid_layer_launches_are_rejected() {
     let (sum, scale) = (g.device.alloc_zeroed::<i32>(1).unwrap(), g.device.alloc_zeroed::<f32>(1).unwrap());
     // Buffer too small, a norm over too many columns, a residual without a norm.
     assert!(g.layer.rms_quant(&g.stream, &x, None, &act, &sum, &scale, 4000, 1e-5, None, None).is_err());
-    let big = g.device.alloc_zeroed::<f32>(8000).unwrap();
-    let big_act = g.device.alloc_zeroed::<i8>(act_entries(8000) * 8).unwrap();
-    let gamma = g.device.alloc_zeroed::<f32>(8000).unwrap();
-    assert!(g.layer.rms_quant(&g.stream, &big, Some(&gamma), &big_act, &sum, &scale, 8000, 1e-5, None, None).is_err());
+    let big = g.device.alloc_zeroed::<f32>(10000).unwrap();
+    let big_act = g.device.alloc_zeroed::<i8>(act_entries(10000) * 8).unwrap();
+    let gamma = g.device.alloc_zeroed::<f32>(10000).unwrap();
+    assert!(g.layer.rms_quant(&g.stream, &big, Some(&gamma), &big_act, &sum, &scale, 10000, 1e-5, None, None).is_err());
     let delta = g.device.alloc_zeroed::<i32>(100).unwrap();
     assert!(g.layer.rms_quant(&g.stream, &x, None, &act, &sum, &scale, 100, 1e-5, Some((&delta, 1.0)), None).is_err());
     let kv = g.device.alloc_zeroed::<u16>(10).unwrap();
     let q = g.device.alloc_zeroed::<f32>(10).unwrap();
     let pos = g.device.alloc_zeroed::<i32>(1).unwrap();
-    let bad_head = AttentionLayout { q_heads: 2, kv_heads: 1, head_dim: 96, cache_len: 4, max_len: 4 };
-    let ws = AttentionWorkspace::new(&g.device, 2, 96).unwrap();
+    let bad_head = AttentionLayout { q_heads: 2, kv_heads: 1, head_dim: 95, cache_len: 4, max_len: 4, sliding_window: 0 };
+    let ws = AttentionWorkspace::new(&g.device, 2, 95).unwrap();
     assert!(g.layer.attention(&g.stream, bad_head, 0.1, &kv, &kv, &q, &q, &pos, &ws).is_err());
 }

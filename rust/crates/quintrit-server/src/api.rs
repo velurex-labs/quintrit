@@ -161,10 +161,34 @@ pub(crate) struct ModelList {
     pub(crate) data: Vec<ModelCard>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct ModelCard {
     pub(crate) id: String,
     pub(crate) object: &'static str,
     pub(crate) created: u64,
     pub(crate) owned_by: &'static str,
+    /// Supported reasoning effort levels for model catalogs (e.g. AnythingLLM's `GET /v1/models?detailed=true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_efforts: Option<Vec<&'static str>>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct EmbeddingData {
+    pub(crate) object: &'static str,
+    pub(crate) embedding: Vec<f32>,
+    pub(crate) index: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(crate) struct EmbeddingUsage {
+    pub(crate) prompt_tokens: usize,
+    pub(crate) total_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct EmbeddingResponse {
+    pub(crate) object: &'static str,
+    pub(crate) data: Vec<EmbeddingData>,
+    pub(crate) model: String,
+    pub(crate) usage: EmbeddingUsage,
 }

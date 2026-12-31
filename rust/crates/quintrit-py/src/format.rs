@@ -8,8 +8,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use quintrit_format::decoders::get_ternary_decoder;
 use quintrit_format::{
-    GgufFile, GgufMetadataValue, GgufTensorInfo, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I2_S,
-    GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
+    GgufFile, GgufMetadataValue, GgufTensorInfo, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32,
+    GGML_TYPE_I2_S, GGML_TYPE_I8, GGML_TYPE_PTQ1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+    GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,12 +23,16 @@ fn type_name(t: u32) -> String {
         GGML_TYPE_Q4_0 => "Q4_0".to_string(),
         GGML_TYPE_Q4_1 => "Q4_1".to_string(),
         GGML_TYPE_Q8_0 => "Q8_0".to_string(),
+        GGML_TYPE_Q4_K => "Q4_K".to_string(),
+        GGML_TYPE_Q5_K => "Q5_K".to_string(),
         GGML_TYPE_Q6_K => "Q6_K".to_string(),
+        GGML_TYPE_I8 => "I8".to_string(),
         GGML_TYPE_BF16 => "BF16".to_string(),
         GGML_TYPE_TQ1_0 => "TQ1_0".to_string(),
         GGML_TYPE_TQ2_0 => "TQ2_0".to_string(),
         GGML_TYPE_I2_S => "I2_S".to_string(),
         GGML_TYPE_Q2_0 => "Q2_0".to_string(),
+        GGML_TYPE_PTQ1_0 => "PTQ1_0".to_string(),
         other => format!("UNKNOWN({other})"),
     }
 }
@@ -42,6 +47,7 @@ pub struct TensorInfo {
     name: String,
     ggml_shape: Vec<usize>,
     ggml_type: u32,
+    is_sasori_tq3p: bool,
     offset: u64,
     nbytes: Option<usize>,
 }
@@ -52,6 +58,7 @@ impl TensorInfo {
             name: t.name.clone(),
             ggml_shape: t.shape.clone(),
             ggml_type: t.tensor_type,
+            is_sasori_tq3p: t.is_sasori_tq3p,
             offset: t.offset,
             nbytes: t.byte_len(),
         }
@@ -87,13 +94,17 @@ impl TensorInfo {
     /// GGML type name, for example `"I2_S"`, `"F16"` or `"UNKNOWN(12)"`.
     #[getter]
     fn dtype(&self) -> String {
-        type_name(self.ggml_type)
+        if self.is_sasori_tq3p {
+            "TQ3P".to_string()
+        } else {
+            type_name(self.ggml_type)
+        }
     }
 
     /// True for the ternary types the SDK can read (`I2_S`, `TQ1_0`, `TQ2_0`).
     #[getter]
     fn is_ternary(&self) -> bool {
-        is_ternary(self.ggml_type)
+        !self.is_sasori_tq3p && is_ternary(self.ggml_type)
     }
 
     /// Number of elements.
@@ -119,7 +130,7 @@ impl TensorInfo {
             "TensorInfo(name={:?}, shape={:?}, dtype={:?})",
             self.name,
             self.ggml_shape.iter().rev().collect::<Vec<_>>(),
-            type_name(self.ggml_type)
+            self.dtype()
         )
     }
 }
@@ -184,13 +195,15 @@ impl PyGguf {
     /// Decodes a ternary tensor to row-major trits.
     fn trits(file: &GgufFile, name: &str) -> QResult<(Vec<i8>, usize, usize)> {
         let info = Self::info(file, name)?;
-        if !is_ternary(info.tensor_type) {
+        if info.is_sasori_tq3p || !is_ternary(info.tensor_type) {
+            let tname = if info.is_sasori_tq3p {
+                "TQ3P".to_string()
+            } else {
+                type_name(info.tensor_type)
+            };
             return Err(QError::new(
                 Kind::Format,
-                format!(
-                    "tensor {name:?} has type {} and is not a ternary type (I2_S, TQ1_0 or TQ2_0)",
-                    type_name(info.tensor_type)
-                ),
+                format!("tensor {name:?} has type {tname} and is not a ternary type (I2_S, TQ1_0 or TQ2_0)"),
             ));
         }
         if info.shape.len() != 2 {

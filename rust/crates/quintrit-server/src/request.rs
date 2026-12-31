@@ -7,10 +7,10 @@
 use crate::error::ApiError;
 use crate::prompt::{chat_prompt, ChatOptions};
 use crate::tools::{
-    parse_reasoning_effort, parse_tool_choice, parse_tools, resolve_thinking, tool_dialect, ToolChoice, ToolDialect,
-    ToolSpec,
+    parse_reasoning_effort, parse_tool_choice, parse_tools, resolve_thinking, tool_dialect, ThinkingMode, ToolChoice,
+    ToolDialect, ToolSpec,
 };
-use quintrit_runtime::{ModelArchitecture, SamplingConfig};
+use quintrit_runtime::{EmbeddingOptions, ModelArchitecture, PoolingType, SamplingConfig};
 use serde_json::{Map, Value};
 
 /// Largest number of stop sequences of a request.
@@ -37,6 +37,8 @@ pub(crate) struct GenerationRequest {
     pub(crate) tool_dialect: Option<ToolDialect>,
     /// Declared tools for schema-aware XML parameter coercion.
     pub(crate) tools: Vec<ToolSpec>,
+    /// Whether the assistant may emit more than one tool call in a single turn.
+    pub(crate) parallel_tool_calls: bool,
 }
 
 /// What a request takes from the server.
@@ -45,6 +47,8 @@ pub(crate) struct Defaults {
     pub(crate) max_tokens: usize,
     /// Seed of a request that brings none.
     pub(crate) seed: u64,
+    /// Default policy for `<think>...</think>` blocks when the request does not set one.
+    pub(crate) thinking: ThinkingMode,
 }
 
 /// A request of `/v1/chat/completions`.
@@ -57,17 +61,23 @@ pub(crate) fn chat(body: &Value, arch: ModelArchitecture, defaults: Defaults) ->
     }
     let tools = parse_tools(fields.get("tools"))?;
     let tool_choice = parse_tool_choice(fields.get("tool_choice"), &tools)?;
-    if let Some(parallel) = present(fields, "parallel_tool_calls")
-        && !parallel.is_boolean()
-    {
-        return Err(ApiError::invalid("'parallel_tool_calls' must be true or false"));
-    }
+    let parallel_tool_calls = match present(fields, "parallel_tool_calls") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("'parallel_tool_calls' must be true or false")),
+    };
     let effort = parse_reasoning_effort(fields.get("reasoning_effort"))?;
     let enable_thinking = parse_enable_thinking(fields)?;
     let tools_active = !tools.is_empty() && tool_choice != ToolChoice::None;
-    let (thinking_open, reasoning_effort) = resolve_thinking(effort, enable_thinking, tools_active);
+    let (thinking_open, reasoning_effort) = resolve_thinking(effort, enable_thinking, tools_active, defaults.thinking);
     let thinking_open = thinking_open && tool_dialect(arch).is_some();
-    let options = ChatOptions { tools: &tools, tool_choice: &tool_choice, thinking_open, reasoning_effort };
+    let options = ChatOptions {
+        tools: &tools,
+        tool_choice: &tool_choice,
+        parallel_tool_calls,
+        thinking_open,
+        reasoning_effort,
+    };
     let chat = chat_prompt(fields.get("messages"), arch, &options)?;
     let mut stops = chat.stops;
     stops.extend(parameters.stops);
@@ -81,7 +91,66 @@ pub(crate) fn chat(body: &Value, arch: ModelArchitecture, defaults: Defaults) ->
         thinking_open: chat.thinking_open,
         tool_dialect: chat.tool_dialect,
         tools,
+        parallel_tool_calls,
     })
+}
+
+/// A checked embedding request for `POST /v1/embeddings`.
+#[derive(Debug)]
+pub(crate) struct EmbeddingRequest {
+    pub(crate) inputs: Vec<String>,
+    pub(crate) options: EmbeddingOptions,
+}
+
+/// Parses and validates a `POST /v1/embeddings` request body.
+pub(crate) fn embedding(body: &Value) -> Result<EmbeddingRequest, ApiError> {
+    let fields = object(body)?;
+    if let Some(fmt) = present(fields, "encoding_format") {
+        match fmt.as_str() {
+            Some("float") => {}
+            Some(other) => {
+                return Err(ApiError::unsupported(format!(
+                    "'encoding_format' '{other}' is not supported; only 'float' is supported"
+                )));
+            }
+            None => return Err(ApiError::invalid("'encoding_format' must be a string")),
+        }
+    }
+    if present(fields, "dimensions").is_some() {
+        return Err(ApiError::unsupported("'dimensions' is not supported; the model hidden size is returned"));
+    }
+    let inputs = match present(fields, "input") {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(ApiError::invalid("'input' must not be empty"));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(text) => out.push(text.clone()),
+                    _ => {
+                        return Err(ApiError::unsupported(
+                            "'input' must be a string or an array of strings; token arrays are not supported",
+                        ));
+                    }
+                }
+            }
+            out
+        }
+        _ => return Err(ApiError::invalid("'input' must be a string or an array of strings")),
+    };
+    let pooling = match present(fields, "pooling") {
+        None => PoolingType::Last,
+        Some(Value::String(name)) => PoolingType::parse(name).map_err(ApiError::invalid)?,
+        Some(_) => return Err(ApiError::invalid("'pooling' must be a string ('last', 'mean', or 'cls')")),
+    };
+    let normalize = match present(fields, "normalize") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("'normalize' must be true or false")),
+    };
+    Ok(EmbeddingRequest { inputs, options: EmbeddingOptions { pooling, normalize } })
 }
 
 /// A request of `/v1/completions`: the prompt is continued as it is.
@@ -111,6 +180,7 @@ pub(crate) fn completion(body: &Value, defaults: Defaults) -> Result<GenerationR
         thinking_open: false,
         tool_dialect: None,
         tools: Vec::new(),
+        parallel_tool_calls: true,
     })
 }
 
@@ -264,7 +334,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const DEFAULTS: Defaults = Defaults { max_tokens: 99, seed: 1234 };
+    const DEFAULTS: Defaults = Defaults { max_tokens: 99, seed: 1234, thinking: ThinkingMode::Auto };
 
     fn parse(extra: Value) -> Result<GenerationRequest, ApiError> {
         let mut body = json!({"prompt": "p"});
@@ -372,5 +442,37 @@ mod tests {
         let body = json!({"messages": [{"role": "tool", "content": "x"}], "tools": [{}]});
         let error = chat(&body, ModelArchitecture::BitNet, DEFAULTS).unwrap_err();
         assert!(error.message.starts_with("'tools'"), "{}", error.message);
+    }
+
+    #[test]
+    fn embedding_requests_parse_and_validate() {
+        let single = embedding(&json!({"input": "hello"})).unwrap();
+        assert_eq!(single.inputs, ["hello"]);
+        assert_eq!(single.options.pooling, PoolingType::Last);
+        assert!(single.options.normalize);
+
+        let batch = embedding(&json!({
+            "input": ["a", "b"],
+            "pooling": "mean",
+            "normalize": false,
+            "encoding_format": "float",
+            "model": "ignored",
+        }))
+        .unwrap();
+        assert_eq!(batch.inputs, ["a", "b"]);
+        assert_eq!(batch.options.pooling, PoolingType::Mean);
+        assert!(!batch.options.normalize);
+
+        for bad in [
+            json!({}),
+            json!({"input": []}),
+            json!({"input": [1, 2, 3]}),
+            json!({"input": "ok", "pooling": "max"}),
+            json!({"input": "ok", "normalize": "yes"}),
+            json!({"input": "ok", "encoding_format": "base64"}),
+            json!({"input": "ok", "dimensions": 128}),
+        ] {
+            assert!(embedding(&bad).is_err(), "{bad}");
+        }
     }
 }

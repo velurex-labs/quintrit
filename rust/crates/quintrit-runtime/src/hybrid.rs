@@ -8,6 +8,10 @@
 //! of the PrismML Hadamard-folded weights (`prism.hadamard.*`), and flash attention with FP32 value accumulators.
 
 mod batch;
+pub(crate) mod nemochonk;
+pub(crate) mod qwen3next;
+pub(crate) mod udream;
+pub mod vortiax;
 pub use batch::HybridBatch;
 
 use crate::attention::{attend_heads, HeadsLayout};
@@ -21,8 +25,9 @@ use crate::ops::{
 };
 pub use crate::quant::{dot_q8_0, dot_q8_0_scalar};
 use quintrit_format::{
-    GgufFile, GgufMetadataValue, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0,
-    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    GgufFile, GgufMetadataValue, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_PTQ1_0,
+    GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -200,6 +205,12 @@ pub enum Weights {
     Q8 { qs: Vec<i8>, d: Vec<f32>, threads: usize },
     /// `Q4_0` rows (4-bit nibbles and one scale per 32 values).
     Q4_0(crate::quant::Q4_0Layer),
+    /// `Q2_K` rows (256-weight super-blocks).
+    Q2K(crate::quant::Q2KLayer),
+    /// `Q3_K` rows (256-weight super-blocks).
+    Q3K(crate::quant::Q3KLayer),
+    /// `Q4_K` rows (256-weight super-blocks).
+    Q4K(crate::quant::Q4KLayer),
     /// `Q6_K` rows (256-weight super-blocks).
     Q6K(crate::quant::Q6KLayer),
     /// `F16` rows (`ggml_vec_dot_f16`).
@@ -365,6 +376,9 @@ impl Proj {
                 }
             }
             Weights::Q4_0(l) => l.forward_f32(x, out),
+            Weights::Q2K(l) => l.forward_f32(x, out),
+            Weights::Q3K(l) => l.forward_f32(x, out),
+            Weights::Q4K(l) => l.forward_f32(x, out),
             Weights::Q6K(l) => l.forward_f32(x, out),
             Weights::F16(l) => l.forward_f32(x, out),
         }
@@ -388,6 +402,9 @@ impl Proj {
                 }
             }
             Weights::Q4_0(l) => l.dequantize_row(r, out),
+            Weights::Q2K(l) => l.dequantize_row(r, out),
+            Weights::Q3K(l) => l.dequantize_row(r, out),
+            Weights::Q4K(l) => l.dequantize_row(r, out),
             Weights::Q6K(l) => l.dequantize_row(r, out),
             Weights::F16(l) => l.dequantize_row(r, out),
         }
@@ -399,6 +416,9 @@ impl Proj {
             Weights::Ternary(l) => l.num_threads(),
             Weights::Q8 { threads, .. } => *threads,
             Weights::Q4_0(l) => l.num_threads(),
+            Weights::Q2K(l) => l.num_threads(),
+            Weights::Q3K(l) => l.num_threads(),
+            Weights::Q4K(l) => l.num_threads(),
             Weights::Q6K(l) => l.num_threads(),
             Weights::F16(l) => l.num_threads(),
             _ => 1,
@@ -410,6 +430,9 @@ impl Proj {
             Weights::Ternary(l) => l.set_num_threads(threads),
             Weights::Q8 { threads: t, .. } => *t = threads.max(1),
             Weights::Q4_0(l) => l.set_num_threads(threads),
+            Weights::Q2K(l) => l.set_num_threads(threads),
+            Weights::Q3K(l) => l.set_num_threads(threads),
+            Weights::Q4K(l) => l.set_num_threads(threads),
             Weights::Q6K(l) => l.set_num_threads(threads),
             Weights::F16(l) => l.set_num_threads(threads),
             _ => {}
@@ -424,6 +447,9 @@ impl Proj {
             Weights::Bf16(w) => w.len() * 2,
             Weights::Q8 { qs, d, .. } => qs.len() + d.len() * 4,
             Weights::Q4_0(l) => l.memory_bytes(),
+            Weights::Q2K(l) => l.memory_bytes(),
+            Weights::Q3K(l) => l.memory_bytes(),
+            Weights::Q4K(l) => l.memory_bytes(),
             Weights::Q6K(l) => l.memory_bytes(),
             Weights::F16(l) => l.memory_bytes(),
         }
@@ -795,31 +821,34 @@ fn relu_sqr(v: &mut [f32]) {
     }
 }
 
+fn select_sigmoid_experts(logits: &[f32], bias: &[f32], used: usize, norm: bool, scale: f32) -> (Vec<usize>, Vec<f32>) {
+    let probs: Vec<f32> = logits.iter().map(|&l| sigmoid_f32(l)).collect();
+    let sel: Vec<f32> = probs.iter().zip(bias).map(|(p, b)| p + b).collect();
+    // ggml_argsort (descending) runs std::sort; ties are broken exactly like the reference's standard library.
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    crate::refsort::reference_sort(&mut order, &|a: usize, b: usize| sel[a] > sel[b]);
+    order.truncate(used);
+    let chosen = order;
+    let mut w: Vec<f32> = chosen.iter().map(|&e| probs[e]).collect();
+    if norm {
+        let sum = w.iter().map(|&v| v as f64).sum::<f64>() as f32;
+        let sum = sum.max(6.103515625e-5);
+        for v in w.iter_mut() {
+            *v /= sum;
+        }
+    }
+    if scale != 0.0 && scale != 1.0 {
+        for v in w.iter_mut() {
+            *v *= scale;
+        }
+    }
+    (chosen, w)
+}
+
 impl Moe {
     /// The experts that the router logits of one token select, in the reference's order, and their weights.
     fn select(&self, logits: &[f32]) -> (Vec<usize>, Vec<f32>) {
-        let ne = logits.len();
-        let probs: Vec<f32> = logits.iter().map(|&l| sigmoid_f32(l)).collect();
-        let sel: Vec<f32> = probs.iter().zip(&self.probs_bias).map(|(p, b)| p + b).collect();
-        // ggml_argsort (descending) runs std::sort; ties are broken exactly like the reference's standard library.
-        let mut order: Vec<usize> = (0..ne).collect();
-        crate::refsort::reference_sort(&mut order, &|a: usize, b: usize| sel[a] > sel[b]);
-        order.truncate(self.n_used);
-        let chosen = order;
-        let mut w: Vec<f32> = chosen.iter().map(|&e| probs[e]).collect();
-        if self.norm_weights {
-            let sum = w.iter().map(|&v| v as f64).sum::<f64>() as f32;
-            let sum = sum.max(6.103515625e-5);
-            for v in w.iter_mut() {
-                *v /= sum;
-            }
-        }
-        if self.weights_scale != 0.0 && self.weights_scale != 1.0 {
-            for v in w.iter_mut() {
-                *v *= self.weights_scale;
-            }
-        }
-        (chosen, w)
+        select_sigmoid_experts(logits, &self.probs_bias, self.n_used, self.norm_weights, self.weights_scale)
     }
 
     fn forward(&self, x: &[f32], out: &mut [f32], s: &mut HybridScratch) {
@@ -892,7 +921,7 @@ pub struct HybridScratch {
     k16: Vec<u16>,
     v16: Vec<u16>,
     vkq16: Vec<u16>,
-    proj: ProjScratch,
+    pub(crate) proj: ProjScratch,
 }
 
 impl HybridScratch {
@@ -916,6 +945,131 @@ pub struct HybridModel {
     pub attn_layers: usize,
     /// `(conv, ssm)` state lengths of every recurrent layer, in order.
     pub recurrent_lens: Vec<(usize, usize)>,
+    /// Optional Multi-Token Prediction (MTP / NextN) draft head (`qwen35.nextn_predict_layers = 1`).
+    pub mtp: Option<MtpHead>,
+    pub(crate) nemochonk: Option<nemochonk::Decoder>,
+    pub(crate) qwen3next: Option<qwen3next::Decoder>,
+    pub(crate) udream: Option<udream::Decoder>,
+    /// Optional Vortiax Flow extensions (`output.kept` pruned head and `VPR1` expert predictors).
+    pub vortiax: Option<vortiax::VortiaxExtras>,
+}
+
+/// Multi-Token Prediction (MTP / NextN) draft head for Qwen3.5 (`blk.{n_layer}`).
+///
+/// Matches `llama_model_qwen35::graph_mtp`: normalizes the token embedding (`enorm`) and the previous hidden state
+/// (`hnorm`), concatenates `[e_norm, h_norm]`, projects through `eh_proj` (`2 * hidden -> hidden`), runs one full
+/// gated-attention + SwiGLU decoder block with its own 1-layer KV cache, and projects through `shared_head_norm` (or
+/// `output_norm`) and `shared_head_head` (or the trunk's `output`).
+#[derive(Clone)]
+pub struct MtpHead {
+    pub eh_proj: Proj,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub attn_norm: Vec<f32>,
+    pub attn: GatedAttention,
+    pub post_norm: Vec<f32>,
+    pub ffn: Swiglu,
+    pub shared_head_norm: Option<Vec<f32>>,
+    pub embed_tokens: Option<Proj>,
+    pub shared_head_head: Option<Proj>,
+}
+
+impl MtpHead {
+    fn projections_mut(&mut self) -> Vec<&mut Proj> {
+        let mut v = vec![
+            &mut self.eh_proj,
+            &mut self.attn.q,
+            &mut self.attn.k,
+            &mut self.attn.v,
+            &mut self.attn.o,
+            &mut self.ffn.gate,
+            &mut self.ffn.up,
+            &mut self.ffn.down,
+        ];
+        if let Some(p) = &mut self.embed_tokens {
+            v.push(p);
+        }
+        if let Some(p) = &mut self.shared_head_head {
+            v.push(p);
+        }
+        v
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        let mut total = self.eh_proj.memory_bytes()
+            + self.attn.q.memory_bytes()
+            + self.attn.k.memory_bytes()
+            + self.attn.v.memory_bytes()
+            + self.attn.o.memory_bytes()
+            + self.ffn.gate.memory_bytes()
+            + self.ffn.up.memory_bytes()
+            + self.ffn.down.memory_bytes();
+        if let Some(p) = &self.embed_tokens {
+            total += p.memory_bytes();
+        }
+        if let Some(p) = &self.shared_head_head {
+            total += p.memory_bytes();
+        }
+        total
+    }
+
+    /// Runs one MTP draft step at `pos` for token `tok_id` and previous hidden state `h_prev`.
+    ///
+    /// Writes the post-`head_norm` MTP hidden state into `h_out`, and when `logits` is `Some`, projects `h_out`
+    /// through the LM head.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_token(
+        &self,
+        model: &HybridModel,
+        tok_id: usize,
+        h_prev: &[f32],
+        pos: usize,
+        mtp_kv: &mut KVCache,
+        output_norm: &[f32],
+        eps: f32,
+        s: &mut HybridScratch,
+        h_out: &mut [f32],
+        logits: Option<&mut [f32]>,
+    ) {
+        let h = h_prev.len();
+        let mut e_buf = vec![0.0f32; h];
+        if let Some(emb) = &self.embed_tokens {
+            emb.dequantize_row(tok_id, &mut e_buf);
+        } else {
+            model.embed(tok_id, &mut e_buf);
+        }
+        let mut concat = vec![0.0f32; 2 * h];
+        rms_norm(&e_buf, &self.enorm, eps, &mut concat[..h]);
+        rms_norm(h_prev, &self.hnorm, eps, &mut concat[h..]);
+
+        let mut cur = vec![0.0f32; h];
+        self.eh_proj.forward(&concat, &mut cur, &mut s.proj);
+
+        let mut xn = std::mem::take(&mut s.xn);
+        let mut mix = std::mem::take(&mut s.mix);
+        xn.resize(h, 0.0);
+        mix.resize(h, 0.0);
+
+        rms_norm(&cur, &self.attn_norm, eps, &mut xn);
+        self.attn.forward(&xn, pos, mtp_kv, &mut mix, s);
+        for (a, &m) in cur.iter_mut().zip(&mix) {
+            *a = m + *a;
+        }
+        rms_norm(&cur, &self.post_norm, eps, &mut xn);
+        self.ffn.forward(&xn, &mut mix, s);
+        add_residual(&mut cur, &mix);
+
+        s.xn = xn;
+        s.mix = mix;
+
+        let head_norm = self.shared_head_norm.as_deref().unwrap_or(output_norm);
+        rms_norm(&cur, head_norm, eps, h_out);
+
+        if let Some(logits_out) = logits {
+            let head = self.shared_head_head.as_ref().unwrap_or(&model.output);
+            head.forward(h_out, logits_out, &mut s.proj);
+        }
+    }
 }
 
 impl HybridModel {
@@ -937,7 +1091,24 @@ impl HybridModel {
                 v.extend([&mut f.gate, &mut f.up, &mut f.down]);
             }
         }
+        if let Some(mtp) = &mut self.mtp {
+            v.extend(mtp.projections_mut());
+        }
         v
+    }
+
+    /// Whether this hybrid model carries an MTP / NextN speculative draft head.
+    #[inline]
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Allocates the 1-layer attention KV cache for the MTP draft head, or `None` if the model has no MTP head.
+    pub fn new_mtp_kv_cache(&self, config: &ModelConfig, positions: usize) -> Result<Option<KVCache>, String> {
+        if self.mtp.is_none() {
+            return Ok(None);
+        }
+        KVCache::try_new(1, positions, config.num_key_value_heads, config.head_dim).map(Some)
     }
 
     /// An empty cache of `positions` positions for this stack: the keys and values of its attention layers and the
@@ -947,6 +1118,15 @@ impl HybridModel {
     }
 
     pub fn set_num_threads(&mut self, threads: usize) {
+        if let Some(decoder) = &mut self.nemochonk {
+            decoder.set_num_threads(threads);
+        }
+        if let Some(decoder) = &mut self.udream {
+            decoder.set_num_threads(threads);
+        }
+        if let Some(decoder) = &mut self.qwen3next {
+            decoder.set_num_threads(threads);
+        }
         for p in self.projections_mut() {
             p.set_num_threads(threads);
         }
@@ -957,6 +1137,21 @@ impl HybridModel {
     pub fn memory_bytes(&self) -> usize {
         let sum = |ps: &[&Proj]| ps.iter().map(|p| p.memory_bytes()).sum::<usize>();
         let mut total = self.output.memory_bytes();
+        if let Some(decoder) = &self.nemochonk {
+            total += decoder.memory_bytes();
+        }
+        if let Some(decoder) = &self.udream {
+            total += decoder.memory_bytes();
+        }
+        if let Some(decoder) = &self.qwen3next {
+            total += decoder.memory_bytes();
+        }
+        if let Some(vx) = &self.vortiax {
+            total += vx.memory_bytes();
+        }
+        if let Some(mtp) = &self.mtp {
+            total += mtp.memory_bytes();
+        }
         for l in &self.layers {
             total += match &l.mixer {
                 Mixer::DeltaNet(m) => sum(&[&m.qkv, &m.z, &m.beta, &m.alpha, &m.out]),
@@ -983,6 +1178,19 @@ impl HybridModel {
         }
     }
 
+    /// Evaluates the vocabulary output head, using the Vortiax pruned `output.kept` head when present and not
+    /// overridden by `QUINTRIT_VOCAB_FULL_HEAD=1`.
+    pub fn forward_output(&self, x: &[f32], logits: &mut [f32], scratch: &mut ProjScratch) {
+        if let Some(vx) = &self.vortiax
+            && vx.use_kept_output
+            && let Some(kept) = &vx.kept_output
+        {
+            kept.forward(x, logits, scratch);
+            return;
+        }
+        self.output.forward(x, logits, scratch);
+    }
+
     /// Runs the stack on `x` (the embedding of the token at `pos`, replaced by the final hidden state before the
     /// output norm).
     pub fn forward_layers(&self, x: &mut [f32], pos: usize, kv: &mut KVCache, eps: f32, s: &mut HybridScratch) {
@@ -1000,6 +1208,18 @@ impl HybridModel {
         s: &mut HybridScratch,
         observer: &mut dyn FnMut(usize, &[f32]),
     ) {
+        if let Some(decoder) = &self.nemochonk {
+            decoder.forward(x, pos, kv, eps, &mut s.proj, observer);
+            return;
+        }
+        if let Some(decoder) = &self.udream {
+            decoder.forward(x, pos, kv, eps, &mut s.proj, observer);
+            return;
+        }
+        if let Some(decoder) = &self.qwen3next {
+            decoder.forward(x, pos, kv, eps, &mut s.proj, observer);
+            return;
+        }
         let h = x.len();
         let mut xn = std::mem::take(&mut s.xn);
         let mut mix = std::mem::take(&mut s.mix);
@@ -1056,6 +1276,10 @@ impl Loader<'_> {
         if info.shape.len() != 2 || info.shape[0] != cols || info.shape[1] != rows {
             return Err(format!("tensor '{name}' has shape {:?}, expected [{cols}, {rows}]", info.shape));
         }
+        // Dense quantized projections (the MTP head of Qwen3.5 files) share the loader of the tables.
+        if matches!(info.tensor_type, GGML_TYPE_Q8_0 | GGML_TYPE_Q4_0 | GGML_TYPE_Q5_0 | GGML_TYPE_F16) {
+            return self.table(name, rows, cols);
+        }
         let data = self.g.get_tensor_data(name).ok_or_else(|| format!("Failed to read tensor '{name}'"))?;
         let weights = match info.tensor_type {
             GGML_TYPE_Q2_0 => {
@@ -1063,6 +1287,29 @@ impl Loader<'_> {
                 let layer = crate::layer::BlockScaledLayer::from_q2_0(data, rows, cols, block, self.threads).map_err(|e| format!("{name}: {e}"))?;
                 Weights::Ternary(LinearLayer::BlockScaled(layer))
             }
+            GGML_TYPE_PTQ1_0 => {
+                let layer = crate::layer::BlockScaledLayer::from_ptq1_0(data, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?;
+                Weights::Ternary(LinearLayer::BlockScaled(layer))
+            }
+            GGML_TYPE_TQ1_0 => {
+                let layer = crate::layer::BlockScaledLayer::from_tq1_0(data, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?;
+                Weights::Ternary(LinearLayer::BlockScaled(layer))
+            }
+            GGML_TYPE_TQ2_0 => {
+                let layer = crate::layer::BlockScaledLayer::from_tq2_0(data, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?;
+                Weights::Ternary(LinearLayer::BlockScaled(layer))
+            }
+            GGML_TYPE_Q2_K => {
+                let mapped = self.g.map_tensor(name).ok_or_else(|| format!("Failed to map tensor '{name}'"))?;
+                Weights::Q2K(crate::quant::Q2KLayer::from_q2_k_mapped(mapped, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?)
+            }
+            GGML_TYPE_Q3_K => {
+                let mapped = self.g.map_tensor(name).ok_or_else(|| format!("Failed to map tensor '{name}'"))?;
+                Weights::Q3K(crate::quant::Q3KLayer::from_q3_k_mapped(mapped, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?)
+            }
+            GGML_TYPE_Q4_K => Weights::Q4K(crate::quant::Q4KLayer::from_q4_k(data, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?),
+            GGML_TYPE_Q5_K => Weights::Q4K(crate::quant::K45Layer::from_q5_k(data, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?),
+            GGML_TYPE_Q6_K => Weights::Q6K(crate::quant::Q6KLayer::from_q6_k(data, rows, cols, self.threads).map_err(|e| format!("{name}: {e}"))?),
             GGML_TYPE_F32 => Weights::F32(data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()),
             GGML_TYPE_BF16 => Weights::Bf16(data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()),
             other => return Err(format!("tensor '{name}' has type {other}, which this architecture does not support")),
@@ -1074,7 +1321,7 @@ impl Loader<'_> {
         Ok(Proj { weights, rows, cols, hadamard })
     }
 
-    /// An embedding table or output head: `Q2_0`, `Q8_0`, `Q4_0`, `Q6_K`, `F16`, `BF16`, or `F32`.
+    /// An embedding table or output head: `Q2_0`, `Q8_0`, `Q5_0`, `Q4_0`, `Q6_K`, `F16`, `BF16`, or `F32`.
     fn table(&self, name: &str, rows: usize, cols: usize) -> Result<Proj, String> {
         let info = self.g.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
         if info.shape.len() != 2 || info.shape[0] != cols || info.shape[1] != rows {
@@ -1086,9 +1333,20 @@ impl Loader<'_> {
             _ => None,
         };
         let weights = match info.tensor_type {
-            GGML_TYPE_Q8_0 => {
+            GGML_TYPE_Q8_0 | GGML_TYPE_Q5_0 => {
                 if !cols.is_multiple_of(32) {
-                    return Err(format!("tensor '{name}' has cols = {cols}, expected multiple of 32 for Q8_0"));
+                    return Err(format!("tensor '{name}' has cols = {cols}, expected multiple of 32 for Q8_0 or Q5_0"));
+                }
+                // `Q5_0` codes (-16..=15) fit `int8` exactly, so the tensor is held as `Q8_0` with the same scales.
+                let converted;
+                let data = if info.tensor_type == GGML_TYPE_Q5_0 {
+                    converted = quintrit_format::q5_0_to_q8_0(data).map_err(|e| format!("{name}: {e}"))?;
+                    &converted[..]
+                } else {
+                    data
+                };
+                if data.len() != rows * cols / 32 * 34 {
+                    return Err(format!("tensor '{name}' has {} bytes, expected {}", data.len(), rows * cols / 32 * 34));
                 }
                 let mut qs = Vec::with_capacity(rows * cols);
                 let mut d = Vec::with_capacity(rows * cols / 32);
@@ -1099,6 +1357,16 @@ impl Loader<'_> {
                 Weights::Q8 { qs, d, threads: self.threads }
             }
             GGML_TYPE_Q4_0 => Weights::Q4_0(crate::quant::Q4_0Layer::from_q4_0(data, rows, cols, self.threads)?),
+            GGML_TYPE_Q2_K => {
+                let mapped = self.g.map_tensor(name).ok_or_else(|| format!("Failed to map tensor '{name}'"))?;
+                Weights::Q2K(crate::quant::Q2KLayer::from_q2_k_mapped(mapped, rows, cols, self.threads)?)
+            }
+            GGML_TYPE_Q3_K => {
+                let mapped = self.g.map_tensor(name).ok_or_else(|| format!("Failed to map tensor '{name}'"))?;
+                Weights::Q3K(crate::quant::Q3KLayer::from_q3_k_mapped(mapped, rows, cols, self.threads)?)
+            }
+            GGML_TYPE_Q5_K => Weights::Q4K(crate::quant::K45Layer::from_q5_k(data, rows, cols, self.threads)?),
+            GGML_TYPE_Q4_K => Weights::Q4K(crate::quant::Q4KLayer::from_q4_k(data, rows, cols, self.threads)?),
             GGML_TYPE_Q6_K => Weights::Q6K(crate::quant::Q6KLayer::from_q6_k(data, rows, cols, self.threads)?),
             GGML_TYPE_F16 => Weights::F16(crate::quant::F16Layer::from_f16_bytes(data, rows, cols, self.threads)?),
             _ => return self.proj(name, rows, cols),
@@ -1109,17 +1377,73 @@ impl Loader<'_> {
     /// The `n` experts of a 3-D expert tensor `[cols, rows, n]`, one projection each.
     fn experts(&self, name: &str, n: usize, rows: usize, cols: usize) -> Result<Vec<Proj>, String> {
         let info = self.g.tensors.get(name).ok_or_else(|| format!("Missing {name}"))?;
-        if info.shape != [cols, rows, n] || info.tensor_type != GGML_TYPE_Q2_0 {
-            return Err(format!("tensor '{name}' has shape {:?} and type {}, expected Q2_0 [{cols}, {rows}, {n}]", info.shape, info.tensor_type));
+        if info.shape != [cols, rows, n]
+            || !matches!(
+                info.tensor_type,
+                GGML_TYPE_Q2_0 | GGML_TYPE_PTQ1_0 | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0 | GGML_TYPE_Q2_K | GGML_TYPE_Q3_K
+            )
+        {
+            return Err(format!("tensor '{name}' has shape {:?} and type {}, expected Q2_0, PTQ1_0, TQ1_0, TQ2_0, Q2_K or Q3_K [{cols}, {rows}, {n}]", info.shape, info.tensor_type));
         }
-        let block = info.block_size.ok_or_else(|| format!("{name}: unknown Q2_0 block size"))?;
+        if matches!(info.tensor_type, GGML_TYPE_Q2_K | GGML_TYPE_Q3_K) {
+            let mapped = self.g.map_tensor(name).ok_or_else(|| format!("Failed to map tensor '{name}'"))?;
+            let per = mapped.as_ref().len() / n;
+            let ty = info.tensor_type;
+            return (0..n)
+                .map(|e| {
+                    let slice = mapped.slice(e * per..(e + 1) * per).ok_or_else(|| format!("{name}[{e}]: slice out of range"))?;
+                    let weights = if ty == GGML_TYPE_Q2_K {
+                        Weights::Q2K(
+                            crate::quant::Q2KLayer::from_q2_k_mapped(slice, rows, cols, self.threads)
+                                .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                        )
+                    } else {
+                        Weights::Q3K(
+                            crate::quant::Q3KLayer::from_q3_k_mapped(slice, rows, cols, self.threads)
+                                .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                        )
+                    };
+                    Ok(Proj { weights, rows, cols, hadamard: None })
+                })
+                .collect();
+        }
         let data = self.g.get_tensor_data(name).ok_or_else(|| format!("Failed to read tensor '{name}'"))?;
         let per = data.len() / n;
+        let ty = info.tensor_type;
+        let block = info.block_size;
         (0..n)
             .map(|e| {
-                let layer = crate::layer::BlockScaledLayer::from_q2_0(&data[e * per..(e + 1) * per], rows, cols, block, self.threads)
-                    .map_err(|err| format!("{name}[{e}]: {err}"))?;
-                Ok(Proj { weights: Weights::Ternary(LinearLayer::BlockScaled(layer)), rows, cols, hadamard: None })
+                let slice = &data[e * per..(e + 1) * per];
+                let weights = match ty {
+                    GGML_TYPE_PTQ1_0 => Weights::Ternary(LinearLayer::BlockScaled(
+                        crate::layer::BlockScaledLayer::from_ptq1_0(slice, rows, cols, self.threads)
+                            .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                    )),
+                    GGML_TYPE_TQ1_0 => Weights::Ternary(LinearLayer::BlockScaled(
+                        crate::layer::BlockScaledLayer::from_tq1_0(slice, rows, cols, self.threads)
+                            .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                    )),
+                    GGML_TYPE_TQ2_0 => Weights::Ternary(LinearLayer::BlockScaled(
+                        crate::layer::BlockScaledLayer::from_tq2_0(slice, rows, cols, self.threads)
+                            .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                    )),
+                    GGML_TYPE_Q2_K => Weights::Q2K(
+                        crate::quant::Q2KLayer::from_q2_k(slice, rows, cols, self.threads)
+                            .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                    ),
+                    GGML_TYPE_Q3_K => Weights::Q3K(
+                        crate::quant::Q3KLayer::from_q3_k(slice, rows, cols, self.threads)
+                            .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                    ),
+                    _ => {
+                        let b = block.ok_or_else(|| format!("{name}: unknown Q2_0 block size"))?;
+                        Weights::Ternary(LinearLayer::BlockScaled(
+                            crate::layer::BlockScaledLayer::from_q2_0(slice, rows, cols, b, self.threads)
+                                .map_err(|err| format!("{name}[{e}]: {err}"))?,
+                        ))
+                    }
+                };
+                Ok(Proj { weights, rows, cols, hadamard: None })
             })
             .collect()
     }
@@ -1227,8 +1551,65 @@ pub fn load_qwen35(
         _ => None,
     };
 
+    let mtp = if config.num_nextn_predict_layers > 0 {
+        let l = config.num_hidden_layers;
+        let eh_proj = ld.table(&format!("blk.{l}.nextn.eh_proj.weight"), h, 2 * h)?;
+        let enorm = ld.f32(&format!("blk.{l}.nextn.enorm.weight"), h)?;
+        let hnorm = ld.f32(&format!("blk.{l}.nextn.hnorm.weight"), h)?;
+        let attn_norm = ld.f32(&format!("blk.{l}.attn_norm.weight"), h)?;
+        let post_norm = ld.f32(&format!("blk.{l}.post_attention_norm.weight"), h)?;
+        let attn = GatedAttention {
+            q: ld.table(&format!("blk.{l}.attn_q.weight"), 2 * nq * hd, h)?,
+            k: ld.table(&format!("blk.{l}.attn_k.weight"), nkv * hd, h)?,
+            v: ld.table(&format!("blk.{l}.attn_v.weight"), nkv * hd, h)?,
+            o: ld.table(&format!("blk.{l}.attn_output.weight"), h, nq * hd)?,
+            q_norm: ld.f32(&format!("blk.{l}.attn_q_norm.weight"), hd)?,
+            k_norm: ld.f32(&format!("blk.{l}.attn_k_norm.weight"), hd)?,
+            n_head: nq,
+            n_kv: nkv,
+            head_dim: hd,
+            rope: config.rope,
+            eps,
+            attn_index: 0,
+        };
+        let ffn = Swiglu {
+            gate: ld.table(&format!("blk.{l}.ffn_gate.weight"), config.intermediate_size, h)?,
+            up: ld.table(&format!("blk.{l}.ffn_up.weight"), config.intermediate_size, h)?,
+            down: ld.table(&format!("blk.{l}.ffn_down.weight"), h, config.intermediate_size)?,
+        };
+        let shared_head_norm = if g.tensors.contains_key(&format!("blk.{l}.nextn.shared_head_norm.weight")) {
+            Some(ld.f32(&format!("blk.{l}.nextn.shared_head_norm.weight"), h)?)
+        } else {
+            None
+        };
+        let embed_tokens = if g.tensors.contains_key(&format!("blk.{l}.nextn.embed_tokens.weight")) {
+            Some(ld.table(&format!("blk.{l}.nextn.embed_tokens.weight"), config.vocab_size, h)?)
+        } else {
+            None
+        };
+        let shared_head_head = if g.tensors.contains_key(&format!("blk.{l}.nextn.shared_head_head.weight")) {
+            Some(ld.table(&format!("blk.{l}.nextn.shared_head_head.weight"), config.vocab_size, h)?)
+        } else {
+            None
+        };
+        Some(MtpHead {
+            eh_proj,
+            enorm,
+            hnorm,
+            attn_norm,
+            attn,
+            post_norm,
+            ffn,
+            shared_head_norm,
+            embed_tokens,
+            shared_head_head,
+        })
+    } else {
+        None
+    };
+
     let embedding = ld.table("token_embd.weight", config.vocab_size, h)?;
-    let model = HybridModel { layers, embedding, embedding_inverse, output, attn_layers, recurrent_lens };
+    let model = HybridModel { layers, embedding, embedding_inverse, output, attn_layers, recurrent_lens, mtp, nemochonk: None, qwen3next: None, udream: None, vortiax: None };
     let kv = model.new_kv_cache(config, context_len(config))?;
     Ok((model, kv))
 }
@@ -1347,7 +1728,8 @@ pub fn load_nemotron_h_moe(g: &GgufFile, config: &ModelConfig, threads: usize) -
     let output_name = if g.tensors.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
     let output = ld.table(output_name, config.vocab_size, h)?;
     let embedding = ld.table("token_embd.weight", config.vocab_size, h)?;
-    let model = HybridModel { layers, embedding, embedding_inverse: None, output, attn_layers, recurrent_lens };
+    let vortiax = vortiax::VortiaxExtras::load(g, config, threads)?;
+    let model = HybridModel { layers, embedding, embedding_inverse: None, output, attn_layers, recurrent_lens, mtp: None, nemochonk: None, qwen3next: None, udream: None, vortiax };
     // All attention layers have the same number of KV heads, which is the largest entry of the per-layer list and so the count of the configuration.
     let kv = model.new_kv_cache(config, context_len(config))?;
     Ok((model, kv))

@@ -238,9 +238,21 @@ extern "C" __global__ void __launch_bounds__(256) act_q8_quant_fast(
         const float g = row[i], u = row[cols + i];
         if (mode == 1) {
             v = (g / (1.0f + __expf(-g))) * u;
-        } else {
+        } else if (mode == 2) {
             const float p = g > 0.0f ? g : 0.0f;
             v = (p * p) * u;
+        } else {
+            float a;
+            if (g <= -10.0f) {
+                a = 0.0f;
+            } else if (g >= 10.0f) {
+                a = g;
+            } else {
+                const float x16 = __half2float(__float2half_rn(g));
+                const float y = 0.5f * x16 * (1.0f + tanhf(0.7978845608028654f * x16 * (1.0f + 0.044715f * x16 * x16)));
+                a = __half2float(__float2half_rn(y));
+            }
+            v = a * u;
         }
     }
     float amax = fabsf(v);
@@ -481,6 +493,7 @@ __device__ __forceinline__ void fast_prefetch_rows(const char* __restrict__ base
 FAST_RMS_QUANT_ENTRY(6)
 FAST_RMS_QUANT_ENTRY(8)
 FAST_RMS_QUANT_ENTRY(14)
+FAST_RMS_QUANT_ENTRY(18)
 
 #define FAST_RMS_QUANT_NAT_ENTRY(MAXPT)                                                                                                                   \
     extern "C" __global__ void __launch_bounds__(1024) rms_quant_nat_i2s_fast_p##MAXPT(                                                                   \
@@ -495,3 +508,4 @@ FAST_RMS_QUANT_ENTRY(14)
 FAST_RMS_QUANT_NAT_ENTRY(12)
 FAST_RMS_QUANT_NAT_ENTRY(16)
 FAST_RMS_QUANT_NAT_ENTRY(28)
+FAST_RMS_QUANT_NAT_ENTRY(36)
